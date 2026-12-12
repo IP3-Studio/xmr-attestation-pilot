@@ -1,0 +1,48 @@
+== 12:09:35 dry run (no coins)
+already set up: alpha/run/stagenet
+observer-1: ok                           main monerodevs-1 at 2268857, cross-check boldsuck at 2268857
+observer-2: ok                           main monerodevs-2 at 2268857, cross-check kernal at 2268857
+observer-3: ok                           main monerodevs-3 at 2268857, cross-check boldsuck at 2268857
+observer-4: ok                           main boldsuck at 2268857, cross-check monerodevs-1 at 2268857
+observer-5: ok                           main kernal at 2268857, cross-check monerodevs-2 at 2268857
+bootstrap: {'observer-1': 'ok', 'observer-2': 'ok', 'observer-3': 'ok', 'observer-4': 'ok', 'observer-5': 'ok'}
+no recent transaction found
+dry-run exit=0
+12:10:42 height:   2268857 -> 2268857 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:12:48 height:   2268857 -> 2268858 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:14:53 height:   2268858 -> 2268859 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:16:58 height:   2268859 -> 2268860 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:19:04 height:   2268861 -> 2268861 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:21:11 height:   2268861 -> 2268861 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:23:16 height:   2268861 -> 2268861 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:25:19 height:   2268861 -> 2268861 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:27:24 height:   2268862 -> 2268862 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:29:40 height:   2268862 -> 2268863 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:31:45 height:   2268863 -> 2268865 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:33:49 height:   2268866 -> 2268866 balance:  100000000000 (0.100000 sXMR), unlocked 0.000000 
+12:35:54 height:   2268866 -> 2268868 balance:  100000000000 (0.100000 sXMR), unlocked 0.100000 
+== 12:35:54 real run: the funder pays 0.05 sXMR to a fresh agreement
+already set up: alpha/run/stagenet
+observer-1: ok                           main monerodevs-1 at 2268868, cross-check boldsuck at 2268868
+observer-2: ok                           main monerodevs-2 at 2268868, cross-check kernal at 2268868
+observer-3: ok                           main monerodevs-3 at 2268868, cross-check boldsuck at 2268868
+observer-4: ok                           main boldsuck at 2268868, cross-check monerodevs-1 at 2268868
+observer-5: ok                           main kernal at 2268868, cross-check monerodevs-2 at 2268868
+bootstrap: {'observer-1': 'ok', 'observer-2': 'ok', 'observer-3': 'ok', 'observer-4': 'ok', 'observer-5': 'ok'}
+paid: caade6eed723e988508ef66873c7dd6d3410fff67db82952eff8e4ab80c94d1a
+candidate: {'output_index': '1', 'txid': 'caade6eed723e988508ef66873c7dd6d3410fff67db82952eff8e4ab80c94d1a'}
+attest: {
+ "agreement_id": "8df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc0",
+ "package": "alpha/run/stagenet/coordinator/agreements/8df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc0/attestation.json",
+ "replies": {
+  "observer-1": "signed",
+  "observer-2": "signed",
+  "observer-3": "signed",
+  "observer-4": "signed",
+  "observer-5": "signed"
+ },
+ "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de",
+ "status": "attested",
+ "verified_approvals": 5
+}
+run exit=0 at 13:19:39

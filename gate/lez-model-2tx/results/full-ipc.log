@@ -1,0 +1,18 @@
+# 2026-12-10T12:50:35Z $TMPDIR/gate-verify-semantics/target-host/release/xmr_attest_full_bench results/xmr_attest_full.elf <alpha>/vectors/v1-alpha.json results/full-ipc.json (r0vm IPC, sandbox disabled for this run only)
+off-guest: registry 227 bytes, statement 264 bytes, hash a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397, 5/5 verify, forged [ok, ok, bad], not_after_lez_height 920000
+program image id [c0b9dce3, 4d49c11d, 734d62d7, 5d2f71de, 854c8b38, f34de070, 6cd2e72c, ac580df2]; user ELF 293396 bytes; ProgramBinary 325820 bytes; PT_LOAD 4; loadable 204672; gas limit 10000000; prove feature false
+null message to the observer-set record actor                  appr 0  LEZ charge      7272  gas charged      7272  [success]
+    direct T1 Some(7272) (exit "Halted(0)"), direct T2 None (exit null), T1+T2 None; tx 228 bytes; record -
+1 approval: BelowThreshold, exit 24                            appr 1  LEZ charge    491603  gas charged    491603  [Program exited with non-zero code 24 after 491603 cycles]
+    direct T1 Some(491603) (exit "Halted(24)"), direct T2 None (exit null), T1+T2 None; tx 578 bytes; record -
+3 approvals: accepted, VerifiedPayment written                 appr 3  LEZ charge   1110128  gas charged   1110128  [success]
+    direct T1 Some(1075427) (exit "Halted(0)"), direct T2 Some(32823) (exit "Halted(0)"), T1+T2 Some(1108250); tx 734 bytes; record a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e3974e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a003
+5 approvals: accepted, VerifiedPayment written                 appr 5  LEZ charge   1686425  gas charged   1686425  [success]
+    direct T1 Some(1651724) (exit "Halted(0)"), direct T2 Some(32823) (exit "Halted(0)"), T1+T2 Some(1684547); tx 890 bytes; record a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e3974e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a005
+3 approvals, 3rd forged: BadSignature, exit 23                 appr 3  LEZ charge   1069543  gas charged   1069543  [Program exited with non-zero code 23 after 1069543 cycles]
+    direct T1 Some(1069543) (exit "Halted(23)"), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+replay of the 3-approval publication: write-once, exit 32      appr 3  LEZ charge   1107543  gas charged   1107543  [Program exited with non-zero code 32 after 32116 cycles]
+    direct T1 Some(1075427) (exit "Halted(0)"), direct T2 Some(30592) (exit "Halted(32)"), T1+T2 Some(1106019); tx 734 bytes; record -
+3 approvals at block not_after+1: expired (validity window)    appr 3  LEZ charge  10000000  gas charged  10000000  [Execution outside of the validity window]
+    direct T1 Some(1075427) (exit "Halted(0)"), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+wrote $TMPDIR/gate-verify-semantics/results/full-ipc.json

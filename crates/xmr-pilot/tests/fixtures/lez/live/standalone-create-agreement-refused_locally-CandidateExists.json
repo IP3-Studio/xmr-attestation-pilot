@@ -1,0 +1,11 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[101]",
+ "stdout": {
+  "code_name": "CandidateExists",
+  "command": "create-agreement",
+  "deployment": "it-final-a",
+  "detail": "the coordinator has a candidate payment for this agreement",
+  "stage": "refused_locally"
+ }
+}

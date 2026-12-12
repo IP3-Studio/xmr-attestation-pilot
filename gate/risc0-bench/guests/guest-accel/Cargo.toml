@@ -1,0 +1,36 @@
+[package]
+name = "xmr-gate-accel"
+version = "0.1.0"
+description = "Phase B gate guest, built against RISC Zero's accelerated k256, sha2 and crypto-bigint forks"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace, so its Cargo.lock and [patch] apply to this guest only.
+[workspace]
+
+[dependencies]
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+xmr-gate-guest-core = { path = "../guest-core" }
+
+# RISC Zero 3.1 documentation, "Precompiles" > "Patched Crates"
+# (risc0/risc0 main: website/api_versioned_docs/version-3.1/zkvm/precompiles.md):
+#   k256 0.13.4         -> github.com/risc0/RustCrypto-elliptic-curves tag k256/v0.13.4-risczero.1
+#   sha2 0.10.9         -> github.com/risc0/RustCrypto-hashes          tag sha2-v0.10.9-risczero.0
+#   crypto-bigint 0.5.5 -> github.com/risc0/RustCrypto-crypto-bigint   tag v0.5.5-risczero.0
+#                          (= rev 3ab63a6f, the same commit LEZ v0.4.1 patches in)
+# Patched by path to the tag commits' source (codeload tarballs in ../../vendor, SHA-256s in
+# ../../README.md): cargo's own git checkout is refused by the agent sandbox here (it cannot
+# write .git/hooks), so `git = ..., tag = ...` could not be fetched.
+#   k256/v0.13.4-risczero.1  = 7d4a8d6477e258ce4169ee4669cf92aee0582c39
+#   sha2-v0.10.9-risczero.0  = 8631fabdea7bdffa97b11868e04e73491d8e5bcf
+#   v0.5.5-risczero.0        = 3ab63a6f1048833f7047d5a50532e4a4cc789384
+[patch.crates-io]
+k256 = { path = "../../vendor/k256-v0.13.4-risczero.1/k256" }
+sha2 = { path = "../../vendor/sha2-v0.10.9-risczero.0/sha2" }
+crypto-bigint = { path = "../../vendor/crypto-bigint-v0.5.5-risczero.0" }
+
+# LEZ v0.4.1's [profile.release] (root Cargo.toml): fat LTO, one codegen unit.
+[profile.release]
+lto = "fat"
+codegen-units = 1

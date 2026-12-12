@@ -1,0 +1,155 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[173]",
+ "stdout": {
+  "accounts": {
+   "act": "3kCQTw98gKpGQjkeXTZynGFXNiEcntEZp8zfTua7grWu",
+   "agr": "2yGmWDRbvHnYZrknqKArh2APXTAV4ufVWfsoivD2TRxM",
+   "used": "Ftz3MWGCoDNa5MXtHgztdZiEmsdHE8Kv99DKiU4U2QpE",
+   "vp": "7SWEtVcWeboCA5K1APkDKUXUo9VDhpDpEgssxbBC7RHz"
+  },
+  "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "command": "status",
+  "consume": {
+   "code": 82,
+   "code_name": "AgreementBlocked",
+   "shown_as": "blocked by the operator after review; will not be consumed",
+   "stage": "blocked"
+  },
+  "deployment": "it-final-a",
+  "height": "124",
+  "out_key": {
+   "account": "2tWtTuJerUn4TXww5tSzBbnueimz5qVgJfNWjDQ3QrRL",
+   "block": "122",
+   "from": "getTransaction",
+   "output_index": "1",
+   "read": true,
+   "txid": "27d9cc1b0347e1535ec13181fd27e4d6a25e7f8e25940bc32f0338458ef7403b"
+  },
+  "publish": {
+   "block": "122",
+   "depth": "3",
+   "logged_at": "2026-12-11T12:29:26Z",
+   "logged_stage": "published",
+   "shown_as": "accepted by LEZ (one sequencer on this Mac), block 122",
+   "stage": "published",
+   "tx": "9ca66fb9532c61d8a76c28c9b7a912b352272961da4a5cbad8dffa6270434684"
+  },
+  "records": {
+   "act": null,
+   "agr": {
+    "action_reference": "34d66b6c6bdc6ef240b6c0a95e3b1a5f4141e63f825713f31e17ad3c07e73005",
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "amount_atomic": "1000000000000",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "Gns2EC6M5SJNMTzASEYy9KrCQSVYRuoXDnXQe5FpyGG3",
+    "confirmations_required": "10",
+    "created_at_lez_height": "121",
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+    "recipient_commitment": "b35a0b5a56beea4a1942806ed00b99efc8c3e6fa03d3a23c15293cdba0a4e2d4",
+    "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+    "xmr_network": 1
+   },
+   "app": {
+    "app_id": "xmr-attestation-pilot-alpha",
+    "paused": false,
+    "sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ]
+   },
+   "cfg": {
+    "allowed_sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ],
+    "app_id": "xmr-attestation-pilot-alpha",
+    "max_amount_atomic": "10000000000000",
+    "min_threshold": 3,
+    "paused": false
+   },
+   "out": {
+    "statement_hash": "8cc1a5c235edb5f458e80baad92fafd7212068d1981937d4561ab80d757c6685",
+    "vp_account": "7SWEtVcWeboCA5K1APkDKUXUo9VDhpDpEgssxbBC7RHz"
+   },
+   "used": {
+    "blocked": true
+   },
+   "vp": {
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "approval_count": 3,
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+    "protocol_version": "xmr-lez-attestation-pilot/0.1",
+    "published_at_lez_height": "122",
+    "statement_hash": "8cc1a5c235edb5f458e80baad92fafd7212068d1981937d4561ab80d757c6685",
+    "threshold": 3
+   }
+  },
+  "sequencer": "ok",
+  "tx_log": [
+   {
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "block": "121",
+    "declared_gas": "57352",
+    "fee": {
+     "fee_base": "374088",
+     "gas_exec": "45881",
+     "gas_stor": "880",
+     "refund": "91768",
+     "tip": "0"
+    },
+    "op": "CreateAgreement",
+    "stage": "applied",
+    "time": "2026-12-11T12:29:23Z",
+    "tx": "718b2d7733c3667fc698a9416a6affcc48373f0849d1fdf3cc11060bdbb06658"
+   },
+   {
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "block": "122",
+    "declared_gas": "1347390",
+    "fee": {
+     "fee_base": "8633472",
+     "gas_exec": "1077912",
+     "gas_stor": "1272",
+     "refund": "2155824",
+     "tip": "0"
+    },
+    "op": "Publish",
+    "stage": "published",
+    "time": "2026-12-11T12:29:26Z",
+    "tx": "9ca66fb9532c61d8a76c28c9b7a912b352272961da4a5cbad8dffa6270434684"
+   },
+   {
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "block": "123",
+    "declared_gas": "17124",
+    "fee": {
+     "fee_base": "114664",
+     "gas_exec": "13699",
+     "gas_stor": "634",
+     "refund": "27400",
+     "tip": "0"
+    },
+    "op": "BlockAgreement",
+    "stage": "applied",
+    "time": "2026-12-11T12:29:28Z",
+    "tx": "52301606c36c68bcb17ed04076db6584fba7754a0025b08df75d04758c6ea6e6"
+   },
+   {
+    "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "code": 82,
+    "code_name": "AgreementBlocked",
+    "note": "USED holds the admin's block (BlockAgreement); this agreement will never be consumed; nothing sent",
+    "op": "Consume",
+    "stage": "blocked",
+    "time": "2026-12-11T12:29:28Z"
+   }
+  ]
+ }
+}

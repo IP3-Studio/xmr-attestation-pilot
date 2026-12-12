@@ -1,0 +1,43 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[165]",
+ "stdout": {
+  "app_id": "adm5-app",
+  "cfg": {
+   "allowed_sets": [
+    "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+   ],
+   "app_id": "adm5-app",
+   "max_amount_atomic": "1000000000000",
+   "min_threshold": 3,
+   "paused": true
+  },
+  "command": "consumer-pause",
+  "deployment": "it-final-a",
+  "mode_warnings": [],
+  "outcome": {
+   "block": "119",
+   "dry_run": {
+    "declared_gas": "18269",
+    "fee_at_head": "121072",
+    "height": "118",
+    "metered_cycles": "14615",
+    "reserve_at_head": "150304",
+    "wire_bytes": "519"
+   },
+   "fee": {
+    "fee_base": "121072",
+    "gas_exec": "14615",
+    "gas_stor": "519",
+    "refund": "29232",
+    "tip": "0"
+   },
+   "op": "SetPaused",
+   "stage": "applied",
+   "tx": "a1b1012d3a37443fb62be1d891408951712711c0a530bc17de7ae4ba722bea80"
+  },
+  "paused": true,
+  "reason": "adm5",
+  "stage": "applied"
+ }
+}

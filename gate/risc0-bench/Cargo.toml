@@ -1,0 +1,11 @@
+# Host workspace. The guests under guests/ are separate workspaces (each with its
+# own Cargo.lock), built by build-guests.sh with the RISC Zero toolchain.
+[workspace]
+resolver = "2"
+members = ["host"]
+exclude = ["guests/guest-accel", "guests/guest-plain", "guests/guest-core"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false

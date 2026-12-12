@@ -1,0 +1,12 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[107]",
+ "stdout": {
+  "code": 80,
+  "code_name": "AgreementExists",
+  "command": "create-agreement",
+  "deployment": "it-final-a",
+  "detail": "an AGR record with other fields exists; agreements are never changed (CON-007)",
+  "stage": "refused_locally"
+ }
+}

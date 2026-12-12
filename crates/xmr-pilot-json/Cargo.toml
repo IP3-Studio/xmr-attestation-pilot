@@ -1,0 +1,12 @@
+[package]
+name = "xmr-pilot-json"
+version = "0.1.0"
+description = "Strict JSON (ADDENDUM section 7), agreement fields and deployment observer sets for the XMR attestation pilot's off-chain services"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+serde = "1"
+serde_json = "1"

@@ -1,0 +1,137 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-smoke-2026-12-11.json commands[24]",
+ "stdout": {
+  "accounts": {
+   "act": "3Th2UHcJWBy2KyxRGMgnQisU43G8yoFiyv8dyvNnBdn1",
+   "agr": "3otfJ2buvRkNhTab6qDEZQciLS28DMxDzW3FX67CvN2c",
+   "used": "6PTZ5V4aoYapVWFvFrgFyHZ8qYkqDcYE8ACfeZaVw3GU",
+   "vp": "HAcJiAKmgtjoPmJP23Y1rnJPy8s1Fe8zMD2WkCZcQGqj"
+  },
+  "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "command": "status",
+  "consume": {
+   "block": "139",
+   "depth": "6",
+   "logged_at": "2026-12-11T11:04:21Z",
+   "logged_stage": "already_consumed",
+   "shown_as": "accepted by LEZ (one sequencer on this Mac), block 139",
+   "stage": "consumed"
+  },
+  "deployment": "smoke",
+  "height": "144",
+  "out_key": {
+   "account": "C6D9UncaG8YCGQ2W9oqXg2XhENbWMK7T3TfjxviUApyK",
+   "block": "115",
+   "from": "getTransaction",
+   "output_index": "1",
+   "read": true,
+   "txid": "a905d6c5148c15abb597ce7a291c4db719b42c317648b9954e4144d7fe4a2026"
+  },
+  "publish": {
+   "block": "115",
+   "depth": "30",
+   "logged_at": "2026-12-11T11:04:06Z",
+   "logged_stage": "already_published",
+   "shown_as": "accepted by LEZ (one sequencer on this Mac), block 115",
+   "stage": "published"
+  },
+  "records": {
+   "act": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "6dxgR7yyGSz2JYiPgT5KDExPwPDjCVoXfU3vHcpfEtMf",
+    "completed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   },
+   "agr": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "amount_atomic": "1000000000000",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "6dxgR7yyGSz2JYiPgT5KDExPwPDjCVoXfU3vHcpfEtMf",
+    "confirmations_required": "10",
+    "created_at_lez_height": "109",
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+    "recipient_commitment": "c4934bccf74dbb04a57380840b6b755d60dbe00e02bf4a97da97ac83e4d1395b",
+    "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+    "xmr_network": 1
+   },
+   "app": {
+    "app_id": "xmr-attestation-pilot-alpha",
+    "paused": false,
+    "sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ]
+   },
+   "cfg": {
+    "allowed_sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ],
+    "app_id": "xmr-attestation-pilot-alpha",
+    "max_amount_atomic": "10000000000000",
+    "min_threshold": 3,
+    "paused": false
+   },
+   "out": {
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2",
+    "vp_account": "HAcJiAKmgtjoPmJP23Y1rnJPy8s1Fe8zMD2WkCZcQGqj"
+   },
+   "used": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "consumed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   },
+   "vp": {
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "approval_count": 3,
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+    "protocol_version": "xmr-lez-attestation-pilot/0.1",
+    "published_at_lez_height": "115",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2",
+    "threshold": 3
+   }
+  },
+  "sequencer": "ok",
+  "tx_log": [
+   {
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "block": "109",
+    "declared_gas": "57342",
+    "fee": {
+     "fee_base": "374024",
+     "gas_exec": "45873",
+     "gas_stor": "880",
+     "refund": "91752",
+     "tip": "0"
+    },
+    "op": "CreateAgreement",
+    "stage": "applied",
+    "time": "2026-12-11T11:03:11Z",
+    "tx": "64bdce3394e8428fa2c9a3d0f9241f9eb3f125b079e028e0e247efcb988876e8"
+   },
+   {
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "note": "VP already holds this statement's hash; nothing sent",
+    "op": "Publish",
+    "stage": "already_published",
+    "time": "2026-12-11T11:04:06Z"
+   },
+   {
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "note": "USED and ACT already hold this statement's hash; nothing sent",
+    "op": "Consume",
+    "stage": "already_consumed",
+    "time": "2026-12-11T11:04:21Z"
+   }
+  ]
+ }
+}

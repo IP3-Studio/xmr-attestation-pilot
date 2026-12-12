@@ -1,0 +1,21 @@
+# 2026-12-10T12:31:11Z $TMPDIR/lezbench/target/release/xmr_attest_lez_bench results/elf/xmr_attest_bench-plain-k256.elf ../../vectors/v1-alpha.json results/lez-ipc-plain-k256.json
+off-guest: registry 3-of-5 ok, statement 264 bytes ok, hash a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397, 5/5 signatures verify, forged case [ok, ok, bad]
+program: image id [2e6e3154, cef10a33, 99ff6b59, 44f77163, f3784df0, fca3aaa2, 177f79d7, 692ed8c8], full binary 336316 bytes, user ELF 303892 bytes, PT_LOAD segments 4, loadable memory 215644 bytes
+gas limit used: fee_core::market::MAX_GAS_EXEC = 10000000
+lee prove feature: false
+
+case                                                           appr   LEZ cycles  gas charged   success  revert / error
+null message                                                      0         5929         5929      true  
+                                                                    direct executor: info.cycles() = 5929, sum(segment user cycles) = 5929, sum(2^po2) = 65536, segments = [(16, 5929)], exit = Halted(0)
+1 approval (valid, below threshold 3: rejected, exit code)        1      6710790      6710790     false  Program exited with non-zero code 24 after 6710790 cycles
+                                                                    direct executor: info.cycles() = 6710790, sum(segment user cycles) = 6710790, sum(2^po2) = 7340032, segments = [(20, 994578), (20, 977938), (20, 1000578), (20, 1003567), (20, 1003567), (20, 1003567), (20, 726995)], exit = Halted(24)
+3 approvals (valid, accepted)                                     3     10000000     10000000     false  Execution exceeded its cycle budget of 10000000 cycles
+                                                                    direct executor: error: Session limit exceeded: 10000000 >= 10000000
+5 approvals (valid, accepted)                                     5     10000000     10000000     false  Execution exceeded its cycle budget of 10000000 cycles
+                                                                    direct executor: error: Session limit exceeded: 10000000 >= 10000000
+forged: 3rd of 3 signatures forged (rejected, exit code)          3     10000000     10000000     false  Execution exceeded its cycle budget of 10000000 cycles
+                                                                    direct executor: error: Session limit exceeded: 10000000 >= 10000000
+forged: same, rejected by panic                                   3     10000000     10000000     false  Execution exceeded its cycle budget of 10000000 cycles
+                                                                    direct executor: error: Session limit exceeded: 10000000 >= 10000000
+
+wrote results/lez-ipc-plain-k256.json

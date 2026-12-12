@@ -1,0 +1,54 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-smoke-2026-12-11.json commands[21]",
+ "stdout": {
+  "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+  "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "block": "139",
+  "command": "consume",
+  "deployment": "smoke",
+  "dry_run": {
+   "declared_gas": "239454",
+   "fee_at_head": "1542072",
+   "height": "138",
+   "metered_cycles": "191563",
+   "reserve_at_head": "1925200",
+   "wire_bytes": "1196"
+  },
+  "expiry": {
+   "earliest_block": "139",
+   "last_block": "138",
+   "margin": "3",
+   "not_after_lez_height": "100000000"
+  },
+  "fee": {
+   "fee_base": "1542072",
+   "gas_exec": "191563",
+   "gas_stor": "1196",
+   "refund": "383128",
+   "tip": "0"
+  },
+  "op": "Consume",
+  "records": {
+   "act": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "6dxgR7yyGSz2JYiPgT5KDExPwPDjCVoXfU3vHcpfEtMf",
+    "completed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   },
+   "used": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "consumed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   }
+  },
+  "sequencer": "ok",
+  "shown_as": "accepted by LEZ (one sequencer on this Mac), block 139",
+  "stage": "consumed",
+  "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2",
+  "tx": "cf1c068813004b506dc0408b9369e81ba764d0a3070f73fb54a749469b3a8438"
+ }
+}

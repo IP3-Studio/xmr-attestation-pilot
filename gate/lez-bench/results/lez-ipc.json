@@ -1,0 +1,175 @@
+{
+  "cases": [
+    {
+      "approvals": 0,
+      "case": "null message",
+      "direct_executor": {
+        "exit_code": "Halted(0)",
+        "info_cycles": 5929,
+        "segments": [
+          {
+            "po2": 15,
+            "user_cycles": 5929
+          }
+        ],
+        "sum_pow2_segment_sizes": 32768,
+        "sum_segment_user_cycles": 5929
+      },
+      "gas_charged": 5929,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 5929,
+      "message_bytes": 1,
+      "native_expected": "Ok(0)",
+      "record_written": "",
+      "revert_or_error": "",
+      "success": true,
+      "vector": "-",
+      "wall_ms_lez_call": 42.904458
+    },
+    {
+      "approvals": 1,
+      "case": "1 approval (valid, below threshold 3: rejected, exit code)",
+      "direct_executor": {
+        "exit_code": "Halted(24)",
+        "info_cycles": 489725,
+        "segments": [
+          {
+            "po2": 20,
+            "user_cycles": 489725
+          }
+        ],
+        "sum_pow2_segment_sizes": 1048576,
+        "sum_segment_user_cycles": 489725
+      },
+      "gas_charged": 489725,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 489725,
+      "message_bytes": 583,
+      "native_expected": "Err(BelowThreshold)",
+      "record_written": "",
+      "revert_or_error": "Program exited with non-zero code 24 after 489725 cycles",
+      "success": false,
+      "vector": "approvals-valid-exactly-t-3-of-5, first approval only",
+      "wall_ms_lez_call": 29.572792
+    },
+    {
+      "approvals": 3,
+      "case": "3 approvals (valid, accepted)",
+      "direct_executor": {
+        "exit_code": "Halted(0)",
+        "info_cycles": 1070661,
+        "segments": [
+          {
+            "po2": 20,
+            "user_cycles": 979967
+          },
+          {
+            "po2": 17,
+            "user_cycles": 90694
+          }
+        ],
+        "sum_pow2_segment_sizes": 1179648,
+        "sum_segment_user_cycles": 1070661
+      },
+      "gas_charged": 1070661,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1070661,
+      "message_bytes": 739,
+      "native_expected": "Ok(3)",
+      "record_written": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e39703",
+      "revert_or_error": "",
+      "success": true,
+      "vector": "approvals-valid-exactly-t-3-of-5",
+      "wall_ms_lez_call": 40.384291000000005
+    },
+    {
+      "approvals": 5,
+      "case": "5 approvals (valid, accepted)",
+      "direct_executor": {
+        "exit_code": "Halted(0)",
+        "info_cycles": 1646919,
+        "segments": [
+          {
+            "po2": 20,
+            "user_cycles": 979278
+          },
+          {
+            "po2": 20,
+            "user_cycles": 667641
+          }
+        ],
+        "sum_pow2_segment_sizes": 2097152,
+        "sum_segment_user_cycles": 1646919
+      },
+      "gas_charged": 1646919,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1646919,
+      "message_bytes": 895,
+      "native_expected": "Ok(5)",
+      "record_written": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e39705",
+      "revert_or_error": "",
+      "success": true,
+      "vector": "approvals-valid-all-n-5-of-5",
+      "wall_ms_lez_call": 51.503042
+    },
+    {
+      "approvals": 3,
+      "case": "forged: 3rd of 3 signatures forged (rejected, exit code)",
+      "direct_executor": {
+        "exit_code": "Halted(23)",
+        "info_cycles": 1067661,
+        "segments": [
+          {
+            "po2": 20,
+            "user_cycles": 979955
+          },
+          {
+            "po2": 17,
+            "user_cycles": 87706
+          }
+        ],
+        "sum_pow2_segment_sizes": 1179648,
+        "sum_segment_user_cycles": 1067661
+      },
+      "gas_charged": 1067661,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1067661,
+      "message_bytes": 739,
+      "native_expected": "Err(BadSignature)",
+      "record_written": "",
+      "revert_or_error": "Program exited with non-zero code 23 after 1067661 cycles",
+      "success": false,
+      "vector": "approvals-bad-signature-s-bit-flipped",
+      "wall_ms_lez_call": 39.787333000000004
+    },
+    {
+      "approvals": 3,
+      "case": "forged: same, rejected by panic",
+      "direct_executor": {
+        "error": "Guest panicked: attestation rejected, code 23"
+      },
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "message_bytes": 739,
+      "native_expected": "Err(BadSignature)",
+      "record_written": "",
+      "revert_or_error": "Failed to execute program: Guest panicked: attestation rejected, code 23",
+      "success": false,
+      "vector": "approvals-bad-signature-s-bit-flipped",
+      "wall_ms_lez_call": 40.491082999999996
+    }
+  ],
+  "gas_limit": 10000000,
+  "lee_prove_feature": false,
+  "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+  "program": {
+    "image_id": "[6ee82447, 4bb0ba8d, 1a74bf2a, 583faedf, 3047bc74, 510994e8, 8acb7164, b0eb94f8]",
+    "loadable_memory_bytes": 195800,
+    "program_binary_bytes": 316648,
+    "pt_load_segments": 4,
+    "user_elf_bytes": 284224,
+    "user_elf_path": "results/elf/xmr_attest_bench-lez.elf"
+  },
+  "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397"
+}

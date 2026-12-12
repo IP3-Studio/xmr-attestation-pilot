@@ -1,0 +1,29 @@
+# Verifier's model of the alpha attestation program (two LEZ transitions),
+# same dependency set, patches and profile as gate/lez-bench/bench/guest.
+[package]
+name = "xmr_attest_full_guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "xmr_attest_full"
+path = "src/bin/xmr_attest_full.rs"
+
+[dependencies]
+lee_core = { path = "../../../../gate/lez-bench/lez-src/lee/state_machine/core" }
+borsh = { version = "1.5.7", features = ["derive"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+xmr-attest-protocol = { path = "../../../../crates/xmr-attest-protocol", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[patch.crates-io]
+keccak = { path = "../../../../gate/lez-bench/vendor/sponges/keccak" }
+curve25519-dalek = { path = "../../../../gate/lez-bench/vendor/curve25519-dalek/curve25519-dalek" }
+crypto-bigint = { path = "../../../../gate/lez-bench/vendor/crypto-bigint" }
+k256 = { path = "../../../../gate/lez-bench/vendor/elliptic-curves/k256" }

@@ -1,0 +1,291 @@
+{
+  "cases": [
+    {
+      "approvals": 0,
+      "block_id": 1,
+      "case": "null message to the observer-set record actor",
+      "direct_t1": {
+        "exit": "Halted(0)",
+        "info_cycles": 7272,
+        "input_frame_bytes": 309,
+        "segments": [
+          [
+            16,
+            7272
+          ]
+        ],
+        "sum_2pow_po2": 65536
+      },
+      "direct_t2": null,
+      "gas_charged": 7272,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 7272,
+      "record_written": "",
+      "status": "success",
+      "tx_borsh_bytes": 228
+    },
+    {
+      "approvals": 1,
+      "block_id": 1,
+      "case": "1 approval: BelowThreshold, exit 24",
+      "direct_t1": {
+        "exit": "Halted(24)",
+        "info_cycles": 491603,
+        "input_frame_bytes": 659,
+        "segments": [
+          [
+            20,
+            491603
+          ]
+        ],
+        "sum_2pow_po2": 1048576
+      },
+      "direct_t2": null,
+      "gas_charged": 491603,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 491603,
+      "record_written": "",
+      "status": "Program exited with non-zero code 24 after 491603 cycles",
+      "tx_borsh_bytes": 578
+    },
+    {
+      "approvals": 3,
+      "block_id": 1,
+      "case": "3 approvals: accepted, VerifiedPayment written",
+      "direct_t1": {
+        "exit": "Halted(0)",
+        "info_cycles": 1075427,
+        "input_frame_bytes": 815,
+        "segments": [
+          [
+            20,
+            976519
+          ],
+          [
+            18,
+            98908
+          ]
+        ],
+        "sum_2pow_po2": 1310720
+      },
+      "direct_t2": {
+        "exit": "Halted(0)",
+        "info_cycles": 34701,
+        "input_frame_bytes": 511,
+        "segments": [
+          [
+            17,
+            34701
+          ]
+        ],
+        "sum_2pow_po2": 131072
+      },
+      "gas_charged": 1110128,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1110128,
+      "record_written": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e3974e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a003",
+      "status": "success",
+      "tx_borsh_bytes": 734
+    },
+    {
+      "approvals": 5,
+      "block_id": 1,
+      "case": "5 approvals: accepted, VerifiedPayment written",
+      "direct_t1": {
+        "exit": "Halted(0)",
+        "info_cycles": 1651724,
+        "input_frame_bytes": 971,
+        "segments": [
+          [
+            20,
+            975853
+          ],
+          [
+            20,
+            675871
+          ]
+        ],
+        "sum_2pow_po2": 2097152
+      },
+      "direct_t2": {
+        "exit": "Halted(0)",
+        "info_cycles": 34701,
+        "input_frame_bytes": 511,
+        "segments": [
+          [
+            17,
+            34701
+          ]
+        ],
+        "sum_2pow_po2": 131072
+      },
+      "gas_charged": 1686425,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1686425,
+      "record_written": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e3974e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a005",
+      "status": "success",
+      "tx_borsh_bytes": 890
+    },
+    {
+      "approvals": 3,
+      "block_id": 1,
+      "case": "3 approvals, 3rd forged: BadSignature, exit 23",
+      "direct_t1": {
+        "exit": "Halted(23)",
+        "info_cycles": 1069543,
+        "input_frame_bytes": 815,
+        "segments": [
+          [
+            20,
+            976522
+          ],
+          [
+            17,
+            93021
+          ]
+        ],
+        "sum_2pow_po2": 1179648
+      },
+      "direct_t2": null,
+      "gas_charged": 1069543,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1069543,
+      "record_written": "",
+      "status": "Program exited with non-zero code 23 after 1069543 cycles",
+      "tx_borsh_bytes": 734
+    },
+    {
+      "approvals": 3,
+      "block_id": 1,
+      "case": "replay of the 3-approval publication: write-once, exit 32",
+      "direct_t1": {
+        "exit": "Halted(0)",
+        "info_cycles": 1075427,
+        "input_frame_bytes": 815,
+        "segments": [
+          [
+            20,
+            976519
+          ],
+          [
+            18,
+            98908
+          ]
+        ],
+        "sum_2pow_po2": 1310720
+      },
+      "direct_t2": {
+        "exit": "Halted(32)",
+        "info_cycles": 32116,
+        "input_frame_bytes": 576,
+        "segments": [
+          [
+            17,
+            32116
+          ]
+        ],
+        "sum_2pow_po2": 131072
+      },
+      "gas_charged": 1107543,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 1107543,
+      "record_written": "",
+      "status": "Program exited with non-zero code 32 after 32116 cycles",
+      "tx_borsh_bytes": 734
+    },
+    {
+      "approvals": 3,
+      "block_id": 920001,
+      "case": "3 approvals at block not_after+1: expired (validity window)",
+      "direct_t1": {
+        "exit": "Halted(0)",
+        "info_cycles": 1075427,
+        "input_frame_bytes": 815,
+        "segments": [
+          [
+            20,
+            976519
+          ],
+          [
+            18,
+            98908
+          ]
+        ],
+        "sum_2pow_po2": 1310720
+      },
+      "direct_t2": null,
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "record_written": "",
+      "status": "Execution outside of the validity window",
+      "tx_borsh_bytes": 734
+    }
+  ],
+  "gas_limit": 10000000,
+  "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+  "max_size_cases": [
+    {
+      "approvals": 3,
+      "gas_charged": 1151342,
+      "lez_charge_cycles": 1151342,
+      "n": 5,
+      "record_written": "d4e89b050f8f1342b9f94d4f4580f422f8b5c528c3eba9413c741ade9f852a51204d49d563d119f45ad31236b369784f34f12a83f1e1e37fa08235e21de1f6b603",
+      "registry_bytes": 497,
+      "statement_bytes": 365,
+      "statement_hash": "d4e89b050f8f1342b9f94d4f4580f422f8b5c528c3eba9413c741ade9f852a51",
+      "status": "success",
+      "t": 3,
+      "tx_borsh_bytes": 997
+    },
+    {
+      "approvals": 5,
+      "gas_charged": 1726991,
+      "lez_charge_cycles": 1726991,
+      "n": 5,
+      "record_written": "d4e89b050f8f1342b9f94d4f4580f422f8b5c528c3eba9413c741ade9f852a51204d49d563d119f45ad31236b369784f34f12a83f1e1e37fa08235e21de1f6b605",
+      "registry_bytes": 497,
+      "statement_bytes": 365,
+      "statement_hash": "d4e89b050f8f1342b9f94d4f4580f422f8b5c528c3eba9413c741ade9f852a51",
+      "status": "success",
+      "t": 3,
+      "tx_borsh_bytes": 1261
+    },
+    {
+      "approvals": 9,
+      "gas_charged": 3286484,
+      "lez_charge_cycles": 3286484,
+      "n": 16,
+      "record_written": "bf7121624409f5a8141b54bd6d13b887d8ae053caf768cb457aaa4e571c9e175903282f0b0bc554a0fef9f4ad28aa801d1963c94519125986bdec8fbcce86fb509",
+      "registry_bytes": 1564,
+      "statement_bytes": 365,
+      "statement_hash": "bf7121624409f5a8141b54bd6d13b887d8ae053caf768cb457aaa4e571c9e175",
+      "status": "success",
+      "t": 9,
+      "tx_borsh_bytes": 1789
+    },
+    {
+      "approvals": 16,
+      "gas_charged": 5306761,
+      "lez_charge_cycles": 5306761,
+      "n": 16,
+      "record_written": "bf7121624409f5a8141b54bd6d13b887d8ae053caf768cb457aaa4e571c9e175903282f0b0bc554a0fef9f4ad28aa801d1963c94519125986bdec8fbcce86fb510",
+      "registry_bytes": 1564,
+      "statement_bytes": 365,
+      "statement_hash": "bf7121624409f5a8141b54bd6d13b887d8ae053caf768cb457aaa4e571c9e175",
+      "status": "success",
+      "t": 9,
+      "tx_borsh_bytes": 2713
+    }
+  ],
+  "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+  "program": {
+    "image_id": "[c0b9dce3, 4d49c11d, 734d62d7, 5d2f71de, 854c8b38, f34de070, 6cd2e72c, ac580df2]",
+    "loadable_memory": 204672,
+    "program_binary_bytes": 325820,
+    "pt_load": 4,
+    "user_elf_bytes": 293396
+  },
+  "prove_feature": true,
+  "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397"
+}

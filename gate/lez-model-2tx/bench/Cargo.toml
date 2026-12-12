@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["host"]
+exclude = ["guest"]
+
+[patch.crates-io]
+keccak = { path = "../../../gate/lez-bench/vendor/sponges/keccak" }
+curve25519-dalek = { path = "../../../gate/lez-bench/vendor/curve25519-dalek/curve25519-dalek" }
+crypto-bigint = { path = "../../../gate/lez-bench/vendor/crypto-bigint" }

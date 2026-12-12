@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[270]",
+ "stdout": {
+  "agreement_id": "6b5ac4c67a80e6be61338436a8d2257ecf5049aa7a0056d8d7487bd2f4889b89",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 77,
+  "code_name": "BelowConsumerMinimum",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "VP.threshold 3 / approval_count 3 below CFG.min_threshold 4",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: BelowConsumerMinimum",
+  "stage": "refused_locally",
+  "statement_hash": "c53e88dbc6fc776c6055c651b0eeb4a41b759dfcefc5d7336a9ea50ceb64dbad"
+ }
+}

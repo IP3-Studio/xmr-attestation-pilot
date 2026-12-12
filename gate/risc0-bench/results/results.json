@@ -1,0 +1,2001 @@
+{
+  "cases": [
+    {
+      "case": "0 approvals",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [],
+        "threshold": 3,
+        "verify_approvals": {
+          "err": "BelowThreshold"
+        }
+      },
+      "note": "3-of-5 registry; cost up to the BelowThreshold rejection",
+      "provenance": {
+        "approvals_vector": "approvals-below-threshold-zero-approvals",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "1 approval",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "err": "BelowThreshold"
+        }
+      },
+      "note": "3-of-5 registry; 1 verification, then BelowThreshold",
+      "provenance": {
+        "approvals_vector": "approvals-below-threshold-1-of-3",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "3 approvals",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-2",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-3",
+            "valid": true
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "ok": 3
+        }
+      },
+      "note": "3-of-5 registry; accepted (what the relayer submits)",
+      "provenance": {
+        "approvals_vector": "approvals-valid-exactly-t-3-of-5",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "4 approvals",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-3",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-4",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-5",
+            "valid": true
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "ok": 4
+        }
+      },
+      "note": "3-of-5 registry; accepted",
+      "provenance": {
+        "approvals_vector": "approvals-valid-t-plus-1",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "5 approvals",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-2",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-3",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-4",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-5",
+            "valid": true
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "ok": 5
+        }
+      },
+      "note": "3-of-5 registry; accepted (the spec's maximum)",
+      "provenance": {
+        "approvals_vector": "approvals-valid-all-n-5-of-5",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "3 approvals, 3rd forged (s bit flipped)",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-2",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-3",
+            "valid": false
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "err": "BadSignature"
+        }
+      },
+      "note": "must fail BadSignature after 2 valid verifications",
+      "provenance": {
+        "approvals_vector": "approvals-bad-signature-s-bit-flipped",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    },
+    {
+      "case": "3 approvals, 3rd signs another hash",
+      "native": {
+        "observers": 5,
+        "signatures_individually": [
+          {
+            "observer_id": "observer-1",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-2",
+            "valid": true
+          },
+          {
+            "observer_id": "observer-3",
+            "valid": false
+          }
+        ],
+        "threshold": 3,
+        "verify_approvals": {
+          "err": "BadSignature"
+        }
+      },
+      "note": "must fail BadSignature after 2 valid verifications",
+      "provenance": {
+        "approvals_vector": "approvals-bad-signature-over-other-statement-hash",
+        "observer_set_id": "4e6a246ff6c7ec7395721e5b6fe8ab39159f247941f98b3ceae0630c531255a0",
+        "registry_vector": "reg-valid-pilot-n5-t3-unsorted-input-epoch-1",
+        "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397",
+        "statement_vector": "stmt-valid-stage-a-typical-app-id-len-27"
+      }
+    }
+  ],
+  "lez_height": 900000,
+  "risc0_zkvm": "3.1.0 (default_executor, r0vm over IPC; RISC0_EXECUTOR unset)",
+  "variants": {
+    "accelerated": {
+      "cases": [
+        {
+          "case": "0 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 158960,
+                "parse": 900,
+                "policy": 152040,
+                "read": 741,
+                "registry": 148397,
+                "set_id": 156653,
+                "start": 365,
+                "stmt_decode": 151721,
+                "verify": 159066
+              },
+              "guest_step_cycles": {
+                "01_read": 376,
+                "02_parse": 159,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 106
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                18
+              ],
+              "segment_user_cycles": [
+                162264
+              ],
+              "segments": 1,
+              "total_cycles": 262144,
+              "user_cycles": 162264
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 158960,
+                "parse": 900,
+                "policy": 152040,
+                "read": 741,
+                "registry": 148397,
+                "set_id": 156653,
+                "start": 365,
+                "stmt_decode": 151721,
+                "verify": 159063
+              },
+              "guest_step_cycles": {
+                "01_read": 376,
+                "02_parse": 159,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 103
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                18
+              ],
+              "segment_user_cycles": [
+                162261
+              ],
+              "segments": 1,
+              "total_cycles": 262144,
+              "user_cycles": 162261
+            }
+          }
+        },
+        {
+          "case": "1 approval",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3250,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 159221,
+                "parse": 1161,
+                "policy": 152301,
+                "read": 708,
+                "registry": 148658,
+                "set_id": 156914,
+                "start": 365,
+                "stmt_decode": 151982,
+                "verify": 430398
+              },
+              "guest_step_cycles": {
+                "01_read": 343,
+                "02_parse": 453,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 271177
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                }
+              ],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                19
+              ],
+              "segment_user_cycles": [
+                433648
+              ],
+              "segments": 1,
+              "total_cycles": 524288,
+              "user_cycles": 433648
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 159221,
+                "parse": 1161,
+                "policy": 152301,
+                "read": 708,
+                "registry": 148658,
+                "set_id": 156914,
+                "start": 365,
+                "stmt_decode": 151982,
+                "verify": 430136
+              },
+              "guest_step_cycles": {
+                "01_read": 343,
+                "02_parse": 453,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 270915
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                19
+              ],
+              "segment_user_cycles": [
+                433334
+              ],
+              "segments": 1,
+              "total_cycles": 524288,
+              "user_cycles": 433334
+            }
+          }
+        },
+        {
+          "case": "3 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3310,
+              "count": 3,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 975799
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 815764
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                },
+                {
+                  "cycles": 273148,
+                  "valid": true
+                },
+                {
+                  "cycles": 270576,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                979109
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 979109
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 3,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 975189
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 815154
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                978386
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 978386
+            }
+          }
+        },
+        {
+          "case": "4 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3352,
+              "count": 4,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160411,
+                "parse": 2351,
+                "policy": 153491,
+                "read": 760,
+                "registry": 149848,
+                "set_id": 158104,
+                "start": 365,
+                "stmt_decode": 153172,
+                "verify": 1245123
+              },
+              "guest_step_cycles": {
+                "01_read": 395,
+                "02_parse": 1591,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 1084712
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                },
+                {
+                  "cycles": 270576,
+                  "valid": true
+                },
+                {
+                  "cycles": 270191,
+                  "valid": true
+                },
+                {
+                  "cycles": 270993,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                988626,
+                259849
+              ],
+              "segments": 2,
+              "total_cycles": 1572864,
+              "user_cycles": 1248475
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 4,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160411,
+                "parse": 2351,
+                "policy": 153491,
+                "read": 760,
+                "registry": 149848,
+                "set_id": 158104,
+                "start": 365,
+                "stmt_decode": 153172,
+                "verify": 1244339
+              },
+              "guest_step_cycles": {
+                "01_read": 395,
+                "02_parse": 1591,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 1083928
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                988971,
+                258565
+              ],
+              "segments": 2,
+              "total_cycles": 1572864,
+              "user_cycles": 1247536
+            }
+          }
+        },
+        {
+          "case": "5 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3563,
+              "count": 5,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160652,
+                "parse": 2592,
+                "policy": 153732,
+                "read": 727,
+                "registry": 150089,
+                "set_id": 158345,
+                "start": 365,
+                "stmt_decode": 153413,
+                "verify": 1519267
+              },
+              "guest_step_cycles": {
+                "01_read": 362,
+                "02_parse": 1865,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 1358615
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                },
+                {
+                  "cycles": 273148,
+                  "valid": true
+                },
+                {
+                  "cycles": 270576,
+                  "valid": true
+                },
+                {
+                  "cycles": 270191,
+                  "valid": true
+                },
+                {
+                  "cycles": 270993,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                989296,
+                533534
+              ],
+              "segments": 2,
+              "total_cycles": 2097152,
+              "user_cycles": 1522830
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 5,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 160652,
+                "parse": 2592,
+                "policy": 153732,
+                "read": 727,
+                "registry": 150089,
+                "set_id": 158345,
+                "start": 365,
+                "stmt_decode": 153413,
+                "verify": 1518146
+              },
+              "guest_step_cycles": {
+                "01_read": 362,
+                "02_parse": 1865,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 1357494
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                989641,
+                531702
+              ],
+              "segments": 2,
+              "total_cycles": 2097152,
+              "user_cycles": 1521343
+            }
+          }
+        },
+        {
+          "case": "3 approvals, 3rd forged (s bit flipped)",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3311,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 975992
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 815957
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                },
+                {
+                  "cycles": 273148,
+                  "valid": true
+                },
+                {
+                  "cycles": 270775,
+                  "valid": false
+                }
+              ],
+              "result": "BadSignature",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                979303
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 979303
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 975382
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 815347
+              },
+              "per_signature_cycles": [],
+              "result": "BadSignature",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                978580
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 978580
+            }
+          }
+        },
+        {
+          "case": "3 approvals, 3rd signs another hash",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3311,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 976734
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 816699
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 270797,
+                  "valid": true
+                },
+                {
+                  "cycles": 273148,
+                  "valid": true
+                },
+                {
+                  "cycles": 271517,
+                  "valid": false
+                }
+              ],
+              "result": "BadSignature",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                980045
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 980045
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 160035,
+                "parse": 1975,
+                "policy": 153115,
+                "read": 761,
+                "registry": 149472,
+                "set_id": 157728,
+                "start": 365,
+                "stmt_decode": 152796,
+                "verify": 976124
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 147497,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 4613,
+                "07_hash": 2307,
+                "08_verify": 816089
+              },
+              "per_signature_cycles": [],
+              "result": "BadSignature",
+              "segment_po2": [
+                20
+              ],
+              "segment_user_cycles": [
+                979322
+              ],
+              "segments": 1,
+              "total_cycles": 1048576,
+              "user_cycles": 979322
+            }
+          }
+        }
+      ],
+      "elf": {
+        "fits": true,
+        "image_id": "7c94029d17bfd8f61ad8fc141bdb31762ed7466c6f5573272894ce7983cd1a72",
+        "limits": {
+          "MAX_LOADABLE_MEMORY": 4194304,
+          "MAX_LOAD_SEGMENTS": 8,
+          "MAX_PROGRAM_SEGMENTS": 20,
+          "MAX_SEGMENT_DATA_LEN": 98304
+        },
+        "loadable_memory_bytes": 146924,
+        "loader_segment_accounts_at_96KiB": 3,
+        "program_binary_bytes_with_v1compat_kernel": 252664,
+        "pt_load_segments": 4,
+        "user_elf_bytes": 220240
+      },
+      "lez_cap_check": [
+        {
+          "case": "3 approvals",
+          "exit_code": "Halted(0)",
+          "outcome": "ran to completion",
+          "session_limit": 10000000,
+          "user_cycles": 978386
+        },
+        {
+          "case": "5 approvals",
+          "exit_code": "Halted(0)",
+          "outcome": "ran to completion",
+          "session_limit": 10000000,
+          "user_cycles": 1521343
+        }
+      ],
+      "user_elf": "$TMPDIR/risc0-bench-target/riscv-guest/guest-accel/riscv32im-risc0-zkvm-elf/release/xmr-gate-accel"
+    },
+    "plain": {
+      "cases": [
+        {
+          "case": "0 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 1296065,
+                "parse": 900,
+                "policy": 1250185,
+                "read": 741,
+                "registry": 1246542,
+                "set_id": 1274305,
+                "start": 365,
+                "stmt_decode": 1249866,
+                "verify": 1296171
+              },
+              "guest_step_cycles": {
+                "01_read": 376,
+                "02_parse": 159,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 106
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                998315,
+                301054
+              ],
+              "segments": 2,
+              "total_cycles": 1572864,
+              "user_cycles": 1299369
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 1296065,
+                "parse": 900,
+                "policy": 1250185,
+                "read": 741,
+                "registry": 1246542,
+                "set_id": 1274305,
+                "start": 365,
+                "stmt_decode": 1249866,
+                "verify": 1296168
+              },
+              "guest_step_cycles": {
+                "01_read": 376,
+                "02_parse": 159,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 103
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                998315,
+                301051
+              ],
+              "segments": 2,
+              "total_cycles": 1572864,
+              "user_cycles": 1299366
+            }
+          }
+        },
+        {
+          "case": "1 approval",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3250,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 1296326,
+                "parse": 1161,
+                "policy": 1250446,
+                "read": 708,
+                "registry": 1246803,
+                "set_id": 1274566,
+                "start": 365,
+                "stmt_decode": 1250127,
+                "verify": 6705978
+              },
+              "guest_step_cycles": {
+                "01_read": 343,
+                "02_parse": 453,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 5409652
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                }
+              ],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                998985,
+                976387,
+                1001030,
+                1003658,
+                1003658,
+                1003658,
+                721852
+              ],
+              "segments": 7,
+              "total_cycles": 7340032,
+              "user_cycles": 6709228
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(5)",
+              "guest_cycle_count_at": {
+                "hash": 1296326,
+                "parse": 1161,
+                "policy": 1250446,
+                "read": 708,
+                "registry": 1246803,
+                "set_id": 1274566,
+                "start": 365,
+                "stmt_decode": 1250127,
+                "verify": 6705716
+              },
+              "guest_step_cycles": {
+                "01_read": 343,
+                "02_parse": 453,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 5409390
+              },
+              "per_signature_cycles": [],
+              "result": "BelowThreshold",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                998985,
+                976052,
+                1001030,
+                1003658,
+                1003658,
+                1003658,
+                721873
+              ],
+              "segments": 7,
+              "total_cycles": 7340032,
+              "user_cycles": 6708914
+            }
+          }
+        },
+        {
+          "case": "3 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3310,
+              "count": 3,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17526199
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16229059
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976387,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                983783,
+                988996,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                980189,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                563225
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17529509
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 3,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17525589
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16228449
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976052,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                988053,
+                992694,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                983441,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                551617
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17528786
+            }
+          }
+        },
+        {
+          "case": "4 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3352,
+              "count": 4,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297516,
+                "parse": 2351,
+                "policy": 1251636,
+                "read": 760,
+                "registry": 1247993,
+                "set_id": 1275756,
+                "start": 365,
+                "stmt_decode": 1251317,
+                "verify": 22936759
+              },
+              "guest_step_cycles": {
+                "01_read": 395,
+                "02_parse": 1591,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 21639243
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976709,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                983783,
+                988996,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                980189,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                978888,
+                996727,
+                1003658,
+                1003658,
+                1003658,
+                986916
+              ],
+              "segments": 23,
+              "total_cycles": 24117248,
+              "user_cycles": 22940111
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 4,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297516,
+                "parse": 2351,
+                "policy": 1251636,
+                "read": 760,
+                "registry": 1247993,
+                "set_id": 1275756,
+                "start": 365,
+                "stmt_decode": 1251317,
+                "verify": 22935975
+              },
+              "guest_step_cycles": {
+                "01_read": 395,
+                "02_parse": 1591,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 21638459
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976374,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                988053,
+                992694,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                983441,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                982140,
+                996727,
+                1003658,
+                1003658,
+                1003658,
+                971840
+              ],
+              "segments": 23,
+              "total_cycles": 24117248,
+              "user_cycles": 22939172
+            }
+          }
+        },
+        {
+          "case": "5 approvals",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3563,
+              "count": 5,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297757,
+                "parse": 2592,
+                "policy": 1251877,
+                "read": 727,
+                "registry": 1248234,
+                "set_id": 1275997,
+                "start": 365,
+                "stmt_decode": 1251558,
+                "verify": 28347027
+              },
+              "guest_step_cycles": {
+                "01_read": 362,
+                "02_parse": 1865,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 27049270
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                }
+              ],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                998341,
+                976709,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                983448,
+                988996,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                979854,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                978553,
+                996727,
+                1003658,
+                1003658,
+                1003658,
+                993885,
+                984446,
+                1003658,
+                1003658,
+                1003658,
+                1003658,
+                404767
+              ],
+              "segments": 29,
+              "total_cycles": 29884416,
+              "user_cycles": 28350590
+            },
+            "protocol": {
+              "after_last_checkpoint": 3197,
+              "count": 5,
+              "exit_code": "Halted(0)",
+              "guest_cycle_count_at": {
+                "hash": 1297757,
+                "parse": 2592,
+                "policy": 1251877,
+                "read": 727,
+                "registry": 1248234,
+                "set_id": 1275997,
+                "start": 365,
+                "stmt_decode": 1251558,
+                "verify": 28345906
+              },
+              "guest_step_cycles": {
+                "01_read": 362,
+                "02_parse": 1865,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 27048149
+              },
+              "per_signature_cycles": [],
+              "result": "accepted",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                19
+              ],
+              "segment_user_cycles": [
+                998341,
+                976374,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                988053,
+                993351,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                983441,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                982140,
+                996727,
+                1003658,
+                1003658,
+                1003658,
+                997576,
+                984768,
+                1003658,
+                1003658,
+                1003658,
+                1003658,
+                383468
+              ],
+              "segments": 29,
+              "total_cycles": 29884416,
+              "user_cycles": 28349103
+            }
+          }
+        },
+        {
+          "case": "3 approvals, 3rd forged (s bit flipped)",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3311,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17526193
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16229053
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": false
+                }
+              ],
+              "result": "BadSignature",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976387,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                983783,
+                988996,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                980189,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                563220
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17529504
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17525583
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16228443
+              },
+              "per_signature_cycles": [],
+              "result": "BadSignature",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976052,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                988053,
+                992694,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                983441,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                551612
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17528781
+            }
+          }
+        },
+        {
+          "case": "3 approvals, 3rd signs another hash",
+          "runs": {
+            "per_signature": {
+              "after_last_checkpoint": 3311,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17525794
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16228654
+              },
+              "per_signature_cycles": [
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5409272,
+                  "valid": true
+                },
+                {
+                  "cycles": 5408873,
+                  "valid": false
+                }
+              ],
+              "result": "BadSignature",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976387,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                983783,
+                988996,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                980189,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                562821
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17529105
+            },
+            "protocol": {
+              "after_last_checkpoint": 3198,
+              "count": 0,
+              "exit_code": "Halted(4)",
+              "guest_cycle_count_at": {
+                "hash": 1297140,
+                "parse": 1975,
+                "policy": 1251260,
+                "read": 761,
+                "registry": 1247617,
+                "set_id": 1275380,
+                "start": 365,
+                "stmt_decode": 1250941,
+                "verify": 17525184
+              },
+              "guest_step_cycles": {
+                "01_read": 396,
+                "02_parse": 1214,
+                "03_registry": 1245642,
+                "04_stmt_decode": 3324,
+                "05_policy": 319,
+                "06_set_id": 24120,
+                "07_hash": 21760,
+                "08_verify": 16228044
+              },
+              "per_signature_cycles": [],
+              "result": "BadSignature",
+              "segment_po2": [
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20,
+                20
+              ],
+              "segment_user_cycles": [
+                997671,
+                976052,
+                1000695,
+                1003658,
+                1003658,
+                1003658,
+                988053,
+                992694,
+                1003658,
+                1003658,
+                1003658,
+                1002305,
+                983441,
+                1003336,
+                1003658,
+                1003658,
+                1003658,
+                551213
+              ],
+              "segments": 18,
+              "total_cycles": 18874368,
+              "user_cycles": 17528382
+            }
+          }
+        }
+      ],
+      "elf": {
+        "fits": true,
+        "image_id": "98080ddf7e1f4b168abc185116f244a45c45402bc35aa86f2684eeeea4244898",
+        "limits": {
+          "MAX_LOADABLE_MEMORY": 4194304,
+          "MAX_LOAD_SEGMENTS": 8,
+          "MAX_PROGRAM_SEGMENTS": 20,
+          "MAX_SEGMENT_DATA_LEN": 98304
+        },
+        "loadable_memory_bytes": 182404,
+        "loader_segment_accounts_at_96KiB": 3,
+        "program_binary_bytes_with_v1compat_kernel": 287984,
+        "pt_load_segments": 4,
+        "user_elf_bytes": 255560
+      },
+      "lez_cap_check": [
+        {
+          "case": "3 approvals",
+          "outcome": "error: Session limit exceeded: 10000000 >= 10000000",
+          "session_limit": 10000000
+        },
+        {
+          "case": "5 approvals",
+          "outcome": "error: Session limit exceeded: 10000000 >= 10000000",
+          "session_limit": 10000000
+        }
+      ],
+      "user_elf": "$TMPDIR/risc0-bench-target/riscv-guest/guest-plain/riscv32im-risc0-zkvm-elf/release/xmr-gate-plain"
+    }
+  }
+}

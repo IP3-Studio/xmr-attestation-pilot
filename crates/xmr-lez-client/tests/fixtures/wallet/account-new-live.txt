@@ -1,0 +1,2 @@
+Generated new account with account_id Public/GZcxQF3zou131tLBXDoDi7wXkNSeuDb6BQwohEKWgaZe at path /0
+With initial key 0086ddc10199f7e3274efca7fbf4ef59386bf553d36d061797a54f4522f7bf3cee

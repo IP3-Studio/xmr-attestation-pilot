@@ -1,0 +1,42 @@
+# Program workspace of phase D (spec/LEZ-PROGRAMS-v1-alpha.md section 1,
+# "Two workspaces"): the logic crate and the two guests, with lee_core,
+# clock_core and RISC Zero's patched crypto crates. Its own Cargo.lock.
+#
+# Dependencies, patches and release profile as gate/lez-model-2tx/bench/guest,
+# with relative paths. build.sh copies this tree, the alpha crates it needs,
+# lez-src and the vendored forks to a build root, makes the top of that copy
+# the workspace root (see build.sh) and builds there.
+[workspace]
+resolver = "2"
+members = ["logic", "guest", "image-id"]
+# `cargo test` builds the logic crate only: the guest's build.rs refuses to
+# build without the XMR_LEZ_* parameters (design 2.5), which tests do not set.
+# image-id is build.sh's host tool (the image id of a .bin).
+default-members = ["logic"]
+
+[workspace.dependencies]
+lee_core = { path = "../../gate/lez-bench/lez-src/lee/state_machine/core" }
+clock_core = { path = "../../gate/lez-bench/lez-src/lez/programs/clock/core" }
+xmr-attest-protocol = { path = "../../crates/xmr-attest-protocol", default-features = false }
+xmr-lez-wire = { path = "../../crates/xmr-lez-wire" }
+xmr-lez-logic = { path = "logic" }
+borsh = { version = "1.5.7", features = ["derive"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Gate rule 1 (gate/README.md; design 4.8 row 1): RISC Zero's accelerated
+# k256 fork with LEZ's crypto-bigint patch and LEZ's keccak and
+# curve25519-dalek patches from gate/lez-bench/vendor, and RISC Zero's sha2
+# fork sha2-v0.10.9-risczero.0 (8631fabd) from gate/risc0-bench/vendor.
+# build.sh refuses to build unless cargo metadata resolves k256, crypto-bigint
+# and sha2 to these paths. Nothing in the graph uses curve25519-dalek (cargo
+# warns that the patch is unused); it is kept as the 2tx guest has it.
+[patch.crates-io]
+keccak = { path = "../../gate/lez-bench/vendor/sponges/keccak" }
+curve25519-dalek = { path = "../../gate/lez-bench/vendor/curve25519-dalek/curve25519-dalek" }
+crypto-bigint = { path = "../../gate/lez-bench/vendor/crypto-bigint" }
+k256 = { path = "../../gate/lez-bench/vendor/elliptic-curves/k256" }
+sha2 = { path = "../../gate/risc0-bench/vendor/sha2-v0.10.9-risczero.0/sha2" }

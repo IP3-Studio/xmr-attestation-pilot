@@ -1,0 +1,38 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[52]",
+ "stdout": {
+  "agreement_id": "8d3307b1cd05e232c891d4767d6120f398414db786dd75edef63bbe6340d9dd4",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "approvals": {
+   "invalid": [],
+   "submitted": [
+    "observer-1",
+    "observer-2",
+    "observer-3"
+   ],
+   "threshold": 3,
+   "unused": []
+  },
+  "code": 51,
+  "code_name": "OutputAlreadyAttested",
+  "command": "publish",
+  "deployment": "it-final-a",
+  "detail": "an OUT marker exists for this output; it names the VP account 65Mh4MWEvXVte71JZPBDwSEZHULJCmcKR1xR2wDunxJF",
+  "expiry": {
+   "earliest_block": "51",
+   "last_block": "50",
+   "margin": "3",
+   "not_after_lez_height": "100000000"
+  },
+  "op": "Publish",
+  "out": {
+   "statement_hash": "455a78682bf00856468ba30e574c6e34447492e08535bb6e7a40b405717fbdc1",
+   "vp_account": "65Mh4MWEvXVte71JZPBDwSEZHULJCmcKR1xR2wDunxJF"
+  },
+  "sequencer": "ok",
+  "shown_as": "refused before sending: OutputAlreadyAttested",
+  "stage": "refused_locally",
+  "statement_hash": "f125b7ac14466cbcd5ca4890a83e81c345ac64591849562720fda4ed898650df"
+ }
+}

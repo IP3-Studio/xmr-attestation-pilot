@@ -1,0 +1,38 @@
+# The bench's LEZ program (a lee_core guest). Its own workspace, so that its
+# patches and release profile are exactly what a program built in LEZ
+# v0.4.1's workspace gets (lez-src/Cargo.toml), plus RISC Zero's accelerated
+# k256 fork, which the attestation program will use.
+[package]
+name = "xmr_attest_lez_bench_guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "xmr_attest_bench"
+path = "src/bin/xmr_attest_bench.rs"
+
+[dependencies]
+lee_core = { path = "../../lez-src/lee/state_machine/core" }
+borsh = { version = "1.5.7", features = ["derive"] }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+xmr-attest-protocol = { path = "../../../../crates/xmr-attest-protocol", default-features = false }
+
+# LEZ v0.4.1's guest profile (lez-src/Cargo.toml: "The guests are built with this profile").
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[patch.crates-io]
+# LEZ v0.4.1's three patches (lez-src/Cargo.toml), at the same commits, vendored
+# by ../../setup-lez.sh and patched in by path (the sandbox stops cargo
+# checking git dependencies out into the shared CARGO_HOME).
+keccak = { path = "../../vendor/sponges/keccak" }                              # logos-blockchain/sponges 3a56e997
+curve25519-dalek = { path = "../../vendor/curve25519-dalek/curve25519-dalek" } # risc0/curve25519-dalek 385adda1
+crypto-bigint = { path = "../../vendor/crypto-bigint" }                        # risc0/RustCrypto-crypto-bigint 3ab63a6f
+# RISC Zero's accelerated k256 fork for the version the protocol crate pins (=0.13.4):
+# risc0/RustCrypto-elliptic-curves tag k256/v0.13.4-risczero.1 = 7d4a8d64.
+#k256 = { path = "../../vendor/elliptic-curves/k256" }
+#SHA2_VARIANT# sha2 = { path = "../../vendor/hashes/sha2" }                 # risc0/RustCrypto-hashes sha2-v0.10.9-risczero.0 = 8631fabd

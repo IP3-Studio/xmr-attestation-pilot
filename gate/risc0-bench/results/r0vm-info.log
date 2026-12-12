@@ -1,0 +1,676 @@
+vectors: <repo>/gate/risc0-bench/host/../../../vectors/v1-alpha.json (format "xmr-attest-vectors/v1-alpha", generator "python-reference")
+native  0 approvals                                {"err":"BelowThreshold"} | []
+native  1 approval                                 {"err":"BelowThreshold"} | [{"observer_id":"observer-1","valid":true}]
+native  3 approvals                                {"ok":3} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":true}]
+native  4 approvals                                {"ok":4} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-3","valid":true},{"observer_id":"observer-4","valid":true},{"observer_id":"observer-5","valid":true}]
+native  5 approvals                                {"ok":5} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":true},{"observer_id":"observer-4","valid":true},{"observer_id":"observer-5","valid":true}]
+native  3 approvals, 3rd forged (s bit flipped)    {"err":"BadSignature"} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":false}]
+native  3 approvals, 3rd signs another hash        {"err":"BadSignature"} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":false}]
+
+== accelerated: $TMPDIR/risc0-bench-target/riscv-guest/guest-accel/riscv32im-risc0-zkvm-elf/release/xmr-gate-accel
+   ELF {"fits":true,"image_id":"7c94029d17bfd8f61ad8fc141bdb31762ed7466c6f5573272894ce7983cd1a72","limits":{"MAX_LOADABLE_MEMORY":4194304,"MAX_LOAD_SEGMENTS":8,"MAX_PROGRAM_SEGMENTS":20,"MAX_SEGMENT_DATA_LEN":98304},"loadable_memory_bytes":146924,"loader_segment_accounts_at_96KiB":3,"program_binary_bytes_with_v1compat_kernel":252664,"pt_load_segments":4,"user_elf_bytes":220240}
+2026-12-10T12:31:46.315536Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 3.618416ms
+2026-12-10T12:31:46.315705Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.315708Z  INFO risc0_zkvm::host::server::session: 262144 total cycles
+2026-12-10T12:31:46.315711Z  INFO risc0_zkvm::host::server::session: 162261 user cycles (61.90%)
+2026-12-10T12:31:46.315724Z  INFO risc0_zkvm::host::server::session: 28288 paging cycles (10.79%)
+2026-12-10T12:31:46.315726Z  INFO risc0_zkvm::host::server::session: 71595 reserved cycles (27.31%)
+2026-12-10T12:31:46.315729Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.315858Z  INFO risc0_zkvm::host::server::session: 	1355 BigInt calls, 46070 cycles, (17.57%)
+2026-12-10T12:31:46.315988Z  INFO risc0_zkvm::host::server::session: 	12 Sha2 calls, 1092 cycles, (0.42%)
+2026-12-10T12:31:46.315991Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 103 cycles, (0.04%)
+2026-12-10T12:31:46.315994Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.315996Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.315998Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.316001Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.316003Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.316005Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.316021Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.316022Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.316024Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.316025Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.316026Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   0 approvals                                mode protocol  BelowThreshold   user 162261  total 262144  segs 1 po2 [18]  steps {"01_read":376,"02_parse":159,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":103}  per-sig []
+2026-12-10T12:31:46.337085Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 3.588042ms
+2026-12-10T12:31:46.337108Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.337111Z  INFO risc0_zkvm::host::server::session: 262144 total cycles
+2026-12-10T12:31:46.337113Z  INFO risc0_zkvm::host::server::session: 162264 user cycles (61.90%)
+2026-12-10T12:31:46.337117Z  INFO risc0_zkvm::host::server::session: 28288 paging cycles (10.79%)
+2026-12-10T12:31:46.337119Z  INFO risc0_zkvm::host::server::session: 71592 reserved cycles (27.31%)
+2026-12-10T12:31:46.337121Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.337125Z  INFO risc0_zkvm::host::server::session: 	1355 BigInt calls, 46070 cycles, (17.57%)
+2026-12-10T12:31:46.337128Z  INFO risc0_zkvm::host::server::session: 	12 Sha2 calls, 1092 cycles, (0.42%)
+2026-12-10T12:31:46.337129Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 103 cycles, (0.04%)
+2026-12-10T12:31:46.337131Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.337132Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.337134Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.337135Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.337136Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.337138Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.337141Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.337142Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.337144Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.337145Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.337147Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   0 approvals                                mode per-sig   BelowThreshold   user 162264  total 262144  segs 1 po2 [18]  steps {"01_read":376,"02_parse":159,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":106}  per-sig []
+2026-12-10T12:31:46.362883Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 9.008333ms
+2026-12-10T12:31:46.362897Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.362906Z  INFO risc0_zkvm::host::server::session: 524288 total cycles
+2026-12-10T12:31:46.362908Z  INFO risc0_zkvm::host::server::session: 433334 user cycles (82.65%)
+2026-12-10T12:31:46.362911Z  INFO risc0_zkvm::host::server::session: 34871 paging cycles (6.65%)
+2026-12-10T12:31:46.362913Z  INFO risc0_zkvm::host::server::session: 56083 reserved cycles (10.70%)
+2026-12-10T12:31:46.362915Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.362918Z  INFO risc0_zkvm::host::server::session: 	3208 BigInt calls, 184417 cycles, (35.17%)
+2026-12-10T12:31:46.362920Z  INFO risc0_zkvm::host::server::session: 	16 Sha2 calls, 1388 cycles, (0.26%)
+2026-12-10T12:31:46.362922Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 108 cycles, (0.02%)
+2026-12-10T12:31:46.362923Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.362925Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.362926Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.362927Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.362929Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.362930Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.362932Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.362934Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.362935Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.362937Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.362938Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   1 approval                                 mode protocol  BelowThreshold   user 433334  total 524288  segs 1 po2 [19]  steps {"01_read":343,"02_parse":453,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":270915}  per-sig []
+2026-12-10T12:31:46.388533Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 9.215916ms
+2026-12-10T12:31:46.388553Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.388555Z  INFO risc0_zkvm::host::server::session: 524288 total cycles
+2026-12-10T12:31:46.388558Z  INFO risc0_zkvm::host::server::session: 433648 user cycles (82.71%)
+2026-12-10T12:31:46.388561Z  INFO risc0_zkvm::host::server::session: 34871 paging cycles (6.65%)
+2026-12-10T12:31:46.388563Z  INFO risc0_zkvm::host::server::session: 55769 reserved cycles (10.64%)
+2026-12-10T12:31:46.388564Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.388568Z  INFO risc0_zkvm::host::server::session: 	3208 BigInt calls, 184417 cycles, (35.17%)
+2026-12-10T12:31:46.388571Z  INFO risc0_zkvm::host::server::session: 	16 Sha2 calls, 1388 cycles, (0.26%)
+2026-12-10T12:31:46.388573Z  INFO risc0_zkvm::host::server::session: 	32 Read calls, 118 cycles, (0.02%)
+2026-12-10T12:31:46.388575Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.388583Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.388584Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.388585Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.388587Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.388588Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.388591Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.388592Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.388593Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.388595Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.388596Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   1 approval                                 mode per-sig   BelowThreshold   user 433648  total 524288  segs 1 po2 [19]  steps {"01_read":343,"02_parse":453,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":271177}  per-sig [{"cycles":270797,"valid":true}]
+2026-12-10T12:31:46.425195Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 19.825875ms
+2026-12-10T12:31:46.425211Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.425214Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.425216Z  INFO risc0_zkvm::host::server::session: 978386 user cycles (93.31%)
+2026-12-10T12:31:46.425220Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.425222Z  INFO risc0_zkvm::host::server::session: 33953 reserved cycles (3.24%)
+2026-12-10T12:31:46.425224Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.425227Z  INFO risc0_zkvm::host::server::session: 	6925 BigInt calls, 462649 cycles, (44.12%)
+2026-12-10T12:31:46.425229Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.425231Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.01%)
+2026-12-10T12:31:46.425232Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.425234Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.425235Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.425236Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.425238Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.425240Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.425242Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.425244Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.425245Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.425253Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.425254Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals                                mode protocol  accepted         user 978386  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":815154}  per-sig []
+2026-12-10T12:31:46.462118Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.303ms
+2026-12-10T12:31:46.462132Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.462134Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.462136Z  INFO risc0_zkvm::host::server::session: 979109 user cycles (93.38%)
+2026-12-10T12:31:46.462140Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.462142Z  INFO risc0_zkvm::host::server::session: 33230 reserved cycles (3.17%)
+2026-12-10T12:31:46.462144Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.462146Z  INFO risc0_zkvm::host::server::session: 	6925 BigInt calls, 462649 cycles, (44.12%)
+2026-12-10T12:31:46.462149Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.462150Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.01%)
+2026-12-10T12:31:46.462152Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.462154Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.462155Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.462157Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.462158Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.462160Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.462162Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.462163Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.462164Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.462166Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.462167Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals                                mode per-sig   accepted         user 979109  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":815764}  per-sig [{"cycles":270797,"valid":true},{"cycles":273148,"valid":true},{"cycles":270576,"valid":true}]
+2026-12-10T12:31:46.505545Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 26.789334ms
+2026-12-10T12:31:46.505560Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.505563Z  INFO risc0_zkvm::host::server::session: 1572864 total cycles
+2026-12-10T12:31:46.505565Z  INFO risc0_zkvm::host::server::session: 1247536 user cycles (79.32%)
+2026-12-10T12:31:46.505574Z  INFO risc0_zkvm::host::server::session: 58944 paging cycles (3.75%)
+2026-12-10T12:31:46.505576Z  INFO risc0_zkvm::host::server::session: 266384 reserved cycles (16.94%)
+2026-12-10T12:31:46.505578Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.505581Z  INFO risc0_zkvm::host::server::session: 	8764 BigInt calls, 599009 cycles, (38.08%)
+2026-12-10T12:31:46.505583Z  INFO risc0_zkvm::host::server::session: 	28 Sha2 calls, 2276 cycles, (0.14%)
+2026-12-10T12:31:46.505585Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 122 cycles, (0.01%)
+2026-12-10T12:31:46.505586Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.505588Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.505589Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.505591Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.505592Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.505594Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.505597Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.505598Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.505599Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.505601Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.505602Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   4 approvals                                mode protocol  accepted         user 1247536  total 1572864  segs 2 po2 [20,19]  steps {"01_read":395,"02_parse":1591,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":1083928}  per-sig []
+2026-12-10T12:31:46.549195Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 27.108917ms
+2026-12-10T12:31:46.549210Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.549213Z  INFO risc0_zkvm::host::server::session: 1572864 total cycles
+2026-12-10T12:31:46.549215Z  INFO risc0_zkvm::host::server::session: 1248475 user cycles (79.38%)
+2026-12-10T12:31:46.549218Z  INFO risc0_zkvm::host::server::session: 59601 paging cycles (3.79%)
+2026-12-10T12:31:46.549219Z  INFO risc0_zkvm::host::server::session: 264788 reserved cycles (16.83%)
+2026-12-10T12:31:46.549221Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.549224Z  INFO risc0_zkvm::host::server::session: 	8764 BigInt calls, 599009 cycles, (38.08%)
+2026-12-10T12:31:46.549226Z  INFO risc0_zkvm::host::server::session: 	28 Sha2 calls, 2276 cycles, (0.14%)
+2026-12-10T12:31:46.549228Z  INFO risc0_zkvm::host::server::session: 	44 Read calls, 162 cycles, (0.01%)
+2026-12-10T12:31:46.549230Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.549231Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.549238Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.549240Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.549241Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.549243Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.549245Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.549247Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.549248Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.549249Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.549251Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   4 approvals                                mode per-sig   accepted         user 1248475  total 1572864  segs 2 po2 [20,19]  steps {"01_read":395,"02_parse":1591,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":1084712}  per-sig [{"cycles":270797,"valid":true},{"cycles":270576,"valid":true},{"cycles":270191,"valid":true},{"cycles":270993,"valid":true}]
+2026-12-10T12:31:46.598165Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 32.718625ms
+2026-12-10T12:31:46.598177Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.598180Z  INFO risc0_zkvm::host::server::session: 2097152 total cycles
+2026-12-10T12:31:46.598182Z  INFO risc0_zkvm::host::server::session: 1521343 user cycles (72.54%)
+2026-12-10T12:31:46.598185Z  INFO risc0_zkvm::host::server::session: 59588 paging cycles (2.84%)
+2026-12-10T12:31:46.598187Z  INFO risc0_zkvm::host::server::session: 516221 reserved cycles (24.62%)
+2026-12-10T12:31:46.598188Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.598191Z  INFO risc0_zkvm::host::server::session: 	10629 BigInt calls, 739009 cycles, (35.24%)
+2026-12-10T12:31:46.598193Z  INFO risc0_zkvm::host::server::session: 	32 Sha2 calls, 2572 cycles, (0.12%)
+2026-12-10T12:31:46.598195Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 127 cycles, (0.01%)
+2026-12-10T12:31:46.598196Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.598198Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.598199Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.598201Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.598202Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.598204Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.598206Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.598208Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.598209Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.598210Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.598216Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   5 approvals                                mode protocol  accepted         user 1521343  total 2097152  segs 2 po2 [20,20]  steps {"01_read":362,"02_parse":1865,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":1357494}  per-sig []
+2026-12-10T12:31:46.646519Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 31.835666ms
+2026-12-10T12:31:46.646532Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.646535Z  INFO risc0_zkvm::host::server::session: 2097152 total cycles
+2026-12-10T12:31:46.646537Z  INFO risc0_zkvm::host::server::session: 1522830 user cycles (72.61%)
+2026-12-10T12:31:46.646541Z  INFO risc0_zkvm::host::server::session: 60245 paging cycles (2.87%)
+2026-12-10T12:31:46.646542Z  INFO risc0_zkvm::host::server::session: 514077 reserved cycles (24.51%)
+2026-12-10T12:31:46.646544Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.646547Z  INFO risc0_zkvm::host::server::session: 	10629 BigInt calls, 739009 cycles, (35.24%)
+2026-12-10T12:31:46.646549Z  INFO risc0_zkvm::host::server::session: 	33 Sha2 calls, 2646 cycles, (0.13%)
+2026-12-10T12:31:46.646550Z  INFO risc0_zkvm::host::server::session: 	48 Read calls, 177 cycles, (0.01%)
+2026-12-10T12:31:46.646552Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.646553Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.646555Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.646556Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.646557Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.646559Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.646561Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.646563Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.646564Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.646566Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.646567Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   5 approvals                                mode per-sig   accepted         user 1522830  total 2097152  segs 2 po2 [20,20]  steps {"01_read":362,"02_parse":1865,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":1358615}  per-sig [{"cycles":270797,"valid":true},{"cycles":273148,"valid":true},{"cycles":270576,"valid":true},{"cycles":270191,"valid":true},{"cycles":270993,"valid":true}]
+2026-12-10T12:31:46.684038Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.989042ms
+2026-12-10T12:31:46.684058Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.684062Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.684064Z  INFO risc0_zkvm::host::server::session: 978580 user cycles (93.32%)
+2026-12-10T12:31:46.684068Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.684077Z  INFO risc0_zkvm::host::server::session: 33759 reserved cycles (3.22%)
+2026-12-10T12:31:46.684079Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.684082Z  INFO risc0_zkvm::host::server::session: 	6926 BigInt calls, 462790 cycles, (44.14%)
+2026-12-10T12:31:46.684086Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.684088Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.01%)
+2026-12-10T12:31:46.684089Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.684091Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.684093Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.684095Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.684096Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.684098Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.684100Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.684102Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.684103Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.684104Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.684105Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd forged (s bit flipped)    mode protocol  BadSignature     user 978580  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":815347}  per-sig []
+2026-12-10T12:31:46.721150Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.015875ms
+2026-12-10T12:31:46.721166Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.721168Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.721171Z  INFO risc0_zkvm::host::server::session: 979303 user cycles (93.39%)
+2026-12-10T12:31:46.721174Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.721176Z  INFO risc0_zkvm::host::server::session: 33036 reserved cycles (3.15%)
+2026-12-10T12:31:46.721178Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.721181Z  INFO risc0_zkvm::host::server::session: 	6926 BigInt calls, 462790 cycles, (44.14%)
+2026-12-10T12:31:46.721184Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.721186Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.01%)
+2026-12-10T12:31:46.721187Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.721189Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.721190Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.721196Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.721198Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.721200Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.721202Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.721204Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.721205Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.721207Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.721208Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd forged (s bit flipped)    mode per-sig   BadSignature     user 979303  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":815957}  per-sig [{"cycles":270797,"valid":true},{"cycles":273148,"valid":true},{"cycles":270775,"valid":false}]
+2026-12-10T12:31:46.758117Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.503667ms
+2026-12-10T12:31:46.758130Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.758133Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.758135Z  INFO risc0_zkvm::host::server::session: 979322 user cycles (93.40%)
+2026-12-10T12:31:46.758138Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.758140Z  INFO risc0_zkvm::host::server::session: 33017 reserved cycles (3.15%)
+2026-12-10T12:31:46.758142Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.758145Z  INFO risc0_zkvm::host::server::session: 	6930 BigInt calls, 463354 cycles, (44.19%)
+2026-12-10T12:31:46.758147Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.758149Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.01%)
+2026-12-10T12:31:46.758150Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.758152Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.758153Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.758154Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.758156Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.758158Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.758160Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.758161Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.758163Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.758164Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.758165Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd signs another hash        mode protocol  BadSignature     user 979322  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":816089}  per-sig []
+2026-12-10T12:31:46.794345Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.0085ms
+2026-12-10T12:31:46.794369Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.794372Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.794375Z  INFO risc0_zkvm::host::server::session: 980045 user cycles (93.46%)
+2026-12-10T12:31:46.794378Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.794380Z  INFO risc0_zkvm::host::server::session: 32294 reserved cycles (3.08%)
+2026-12-10T12:31:46.794382Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.794385Z  INFO risc0_zkvm::host::server::session: 	6930 BigInt calls, 463354 cycles, (44.19%)
+2026-12-10T12:31:46.794388Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.794390Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.01%)
+2026-12-10T12:31:46.794392Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.794393Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.794395Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.794396Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.794398Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.794400Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.794402Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.794404Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.794405Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.794407Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.794408Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd signs another hash        mode per-sig   BadSignature     user 980045  total 1048576  segs 1 po2 [20]  steps {"01_read":396,"02_parse":1214,"03_registry":147497,"04_stmt_decode":3324,"05_policy":319,"06_set_id":4613,"07_hash":2307,"08_verify":816699}  per-sig [{"cycles":270797,"valid":true},{"cycles":273148,"valid":true},{"cycles":271517,"valid":false}]
+2026-12-10T12:31:46.832016Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 20.333708ms
+2026-12-10T12:31:46.832038Z  INFO risc0_zkvm::host::server::session: number of segments: 1
+2026-12-10T12:31:46.832042Z  INFO risc0_zkvm::host::server::session: 1048576 total cycles
+2026-12-10T12:31:46.832044Z  INFO risc0_zkvm::host::server::session: 978386 user cycles (93.31%)
+2026-12-10T12:31:46.832047Z  INFO risc0_zkvm::host::server::session: 36237 paging cycles (3.46%)
+2026-12-10T12:31:46.832049Z  INFO risc0_zkvm::host::server::session: 33953 reserved cycles (3.24%)
+2026-12-10T12:31:46.832058Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.832062Z  INFO risc0_zkvm::host::server::session: 	6925 BigInt calls, 462649 cycles, (44.12%)
+2026-12-10T12:31:46.832065Z  INFO risc0_zkvm::host::server::session: 	24 Sha2 calls, 1980 cycles, (0.19%)
+2026-12-10T12:31:46.832067Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.01%)
+2026-12-10T12:31:46.832069Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.832071Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.832092Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.832094Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.832096Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.832097Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.832100Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.832101Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.832102Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.832104Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.832105Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   LEZ cap check: {"case":"3 approvals","exit_code":"Halted(0)","outcome":"ran to completion","session_limit":10000000,"user_cycles":978386}
+2026-12-10T12:31:46.880922Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 31.616583ms
+2026-12-10T12:31:46.880945Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.880948Z  INFO risc0_zkvm::host::server::session: 2097152 total cycles
+2026-12-10T12:31:46.880950Z  INFO risc0_zkvm::host::server::session: 1521343 user cycles (72.54%)
+2026-12-10T12:31:46.880954Z  INFO risc0_zkvm::host::server::session: 59588 paging cycles (2.84%)
+2026-12-10T12:31:46.880956Z  INFO risc0_zkvm::host::server::session: 516221 reserved cycles (24.62%)
+2026-12-10T12:31:46.880958Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.880961Z  INFO risc0_zkvm::host::server::session: 	10629 BigInt calls, 739009 cycles, (35.24%)
+2026-12-10T12:31:46.880963Z  INFO risc0_zkvm::host::server::session: 	32 Sha2 calls, 2572 cycles, (0.12%)
+2026-12-10T12:31:46.880965Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 127 cycles, (0.01%)
+2026-12-10T12:31:46.880967Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.880968Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.880970Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.880971Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.880972Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.880983Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.880986Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.880987Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.880988Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.880990Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.880991Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   LEZ cap check: {"case":"5 approvals","exit_code":"Halted(0)","outcome":"ran to completion","session_limit":10000000,"user_cycles":1521343}
+
+== plain: $TMPDIR/risc0-bench-target/riscv-guest/guest-plain/riscv32im-risc0-zkvm-elf/release/xmr-gate-plain
+   ELF {"fits":true,"image_id":"98080ddf7e1f4b168abc185116f244a45c45402bc35aa86f2684eeeea4244898","limits":{"MAX_LOADABLE_MEMORY":4194304,"MAX_LOAD_SEGMENTS":8,"MAX_PROGRAM_SEGMENTS":20,"MAX_SEGMENT_DATA_LEN":98304},"loadable_memory_bytes":182404,"loader_segment_accounts_at_96KiB":3,"program_binary_bytes_with_v1compat_kernel":287984,"pt_load_segments":4,"user_elf_bytes":255560}
+2026-12-10T12:31:46.922195Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 9.928958ms
+2026-12-10T12:31:46.922211Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.922214Z  INFO risc0_zkvm::host::server::session: 1572864 total cycles
+2026-12-10T12:31:46.922216Z  INFO risc0_zkvm::host::server::session: 1299366 user cycles (82.61%)
+2026-12-10T12:31:46.922219Z  INFO risc0_zkvm::host::server::session: 55041 paging cycles (3.50%)
+2026-12-10T12:31:46.922221Z  INFO risc0_zkvm::host::server::session: 218457 reserved cycles (13.89%)
+2026-12-10T12:31:46.922223Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.922226Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.02%)
+2026-12-10T12:31:46.922228Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 103 cycles, (0.01%)
+2026-12-10T12:31:46.922230Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.922232Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.922233Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.922235Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.922236Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.922238Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.922239Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.922241Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.922243Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.922244Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.922245Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.922247Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   0 approvals                                mode protocol  BelowThreshold   user 1299366  total 1572864  segs 2 po2 [20,19]  steps {"01_read":376,"02_parse":159,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":103}  per-sig []
+2026-12-10T12:31:46.951299Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 10.56525ms
+2026-12-10T12:31:46.951316Z  INFO risc0_zkvm::host::server::session: number of segments: 2
+2026-12-10T12:31:46.951319Z  INFO risc0_zkvm::host::server::session: 1572864 total cycles
+2026-12-10T12:31:46.951321Z  INFO risc0_zkvm::host::server::session: 1299369 user cycles (82.61%)
+2026-12-10T12:31:46.951324Z  INFO risc0_zkvm::host::server::session: 55041 paging cycles (3.50%)
+2026-12-10T12:31:46.951325Z  INFO risc0_zkvm::host::server::session: 218454 reserved cycles (13.89%)
+2026-12-10T12:31:46.951327Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:46.951330Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.02%)
+2026-12-10T12:31:46.951333Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 103 cycles, (0.01%)
+2026-12-10T12:31:46.951335Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:46.951337Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.951338Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.951340Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.951341Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:46.951343Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:46.951344Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:46.951347Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:46.951348Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:46.951349Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:46.951350Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:46.951352Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   0 approvals                                mode per-sig   BelowThreshold   user 1299369  total 1572864  segs 2 po2 [20,19]  steps {"01_read":376,"02_parse":159,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":106}  per-sig []
+2026-12-10T12:31:47.017876Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 47.993666ms
+2026-12-10T12:31:47.017894Z  INFO risc0_zkvm::host::server::session: number of segments: 7
+2026-12-10T12:31:47.017898Z  INFO risc0_zkvm::host::server::session: 7340032 total cycles
+2026-12-10T12:31:47.017900Z  INFO risc0_zkvm::host::server::session: 6708914 user cycles (91.40%)
+2026-12-10T12:31:47.017903Z  INFO risc0_zkvm::host::server::session: 161586 paging cycles (2.20%)
+2026-12-10T12:31:47.017905Z  INFO risc0_zkvm::host::server::session: 469532 reserved cycles (6.40%)
+2026-12-10T12:31:47.017906Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.017914Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.01%)
+2026-12-10T12:31:47.017918Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 108 cycles, (0.00%)
+2026-12-10T12:31:47.017919Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.017921Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.017923Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.017925Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.017926Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.017936Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.017943Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.017948Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.017950Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.017991Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.017997Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.017999Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   1 approval                                 mode protocol  BelowThreshold   user 6708914  total 7340032  segs 7 po2 [20,20,20,20,20,20,20]  steps {"01_read":343,"02_parse":453,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":5409390}  per-sig []
+2026-12-10T12:31:47.085609Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 46.078792ms
+2026-12-10T12:31:47.085633Z  INFO risc0_zkvm::host::server::session: number of segments: 7
+2026-12-10T12:31:47.085636Z  INFO risc0_zkvm::host::server::session: 7340032 total cycles
+2026-12-10T12:31:47.085639Z  INFO risc0_zkvm::host::server::session: 6709228 user cycles (91.41%)
+2026-12-10T12:31:47.085642Z  INFO risc0_zkvm::host::server::session: 161586 paging cycles (2.20%)
+2026-12-10T12:31:47.085644Z  INFO risc0_zkvm::host::server::session: 469218 reserved cycles (6.39%)
+2026-12-10T12:31:47.085646Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.085649Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.01%)
+2026-12-10T12:31:47.085652Z  INFO risc0_zkvm::host::server::session: 	32 Read calls, 118 cycles, (0.00%)
+2026-12-10T12:31:47.085654Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.085655Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.085657Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.085658Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.085659Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.085661Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.085669Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.085671Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.085673Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.085674Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.085675Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.085677Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   1 approval                                 mode per-sig   BelowThreshold   user 6709228  total 7340032  segs 7 po2 [20,20,20,20,20,20,20]  steps {"01_read":343,"02_parse":453,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":5409652}  per-sig [{"cycles":5409272,"valid":true}]
+2026-12-10T12:31:47.223547Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 118.004333ms
+2026-12-10T12:31:47.223570Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:47.223573Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:47.223575Z  INFO risc0_zkvm::host::server::session: 17528786 user cycles (92.87%)
+2026-12-10T12:31:47.223578Z  INFO risc0_zkvm::host::server::session: 385562 paging cycles (2.04%)
+2026-12-10T12:31:47.223581Z  INFO risc0_zkvm::host::server::session: 960020 reserved cycles (5.09%)
+2026-12-10T12:31:47.223583Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.223586Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:47.223589Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.00%)
+2026-12-10T12:31:47.223591Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.223593Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.223594Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.223596Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.223597Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.223599Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.223601Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.223603Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.223605Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.223606Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.223607Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.223609Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals                                mode protocol  accepted         user 17528786  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16228449}  per-sig []
+2026-12-10T12:31:47.358662Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 115.510125ms
+2026-12-10T12:31:47.358682Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:47.358685Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:47.358687Z  INFO risc0_zkvm::host::server::session: 17529509 user cycles (92.87%)
+2026-12-10T12:31:47.358690Z  INFO risc0_zkvm::host::server::session: 396782 paging cycles (2.10%)
+2026-12-10T12:31:47.358692Z  INFO risc0_zkvm::host::server::session: 948077 reserved cycles (5.02%)
+2026-12-10T12:31:47.358693Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.358696Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:47.358699Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.00%)
+2026-12-10T12:31:47.358701Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.358703Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.358704Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.358706Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.358707Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.358708Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.358710Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.358712Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.358714Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.358715Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.358716Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.358718Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals                                mode per-sig   accepted         user 17529509  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16229059}  per-sig [{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true}]
+2026-12-10T12:31:47.527422Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 149.391084ms
+2026-12-10T12:31:47.527441Z  INFO risc0_zkvm::host::server::session: number of segments: 23
+2026-12-10T12:31:47.527444Z  INFO risc0_zkvm::host::server::session: 24117248 total cycles
+2026-12-10T12:31:47.527447Z  INFO risc0_zkvm::host::server::session: 22939172 user cycles (95.12%)
+2026-12-10T12:31:47.527451Z  INFO risc0_zkvm::host::server::session: 492719 paging cycles (2.04%)
+2026-12-10T12:31:47.527453Z  INFO risc0_zkvm::host::server::session: 685357 reserved cycles (2.84%)
+2026-12-10T12:31:47.527454Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.527457Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:47.527466Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 122 cycles, (0.00%)
+2026-12-10T12:31:47.527468Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.527470Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.527471Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.527473Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.527474Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.527476Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.527478Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.527481Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.527482Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.527483Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.527485Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.527486Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   4 approvals                                mode protocol  accepted         user 22939172  total 24117248  segs 23 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":395,"02_parse":1591,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":21638459}  per-sig []
+2026-12-10T12:31:47.693374Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 146.381459ms
+2026-12-10T12:31:47.693395Z  INFO risc0_zkvm::host::server::session: number of segments: 23
+2026-12-10T12:31:47.693398Z  INFO risc0_zkvm::host::server::session: 24117248 total cycles
+2026-12-10T12:31:47.693401Z  INFO risc0_zkvm::host::server::session: 22940111 user cycles (95.12%)
+2026-12-10T12:31:47.693405Z  INFO risc0_zkvm::host::server::session: 506856 paging cycles (2.10%)
+2026-12-10T12:31:47.693407Z  INFO risc0_zkvm::host::server::session: 670281 reserved cycles (2.78%)
+2026-12-10T12:31:47.693408Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.693411Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:47.693414Z  INFO risc0_zkvm::host::server::session: 	44 Read calls, 162 cycles, (0.00%)
+2026-12-10T12:31:47.693415Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.693417Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.693419Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.693421Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.693423Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.693424Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.693426Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.693428Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.693430Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.693431Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.693432Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.693434Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   4 approvals                                mode per-sig   accepted         user 22940111  total 24117248  segs 23 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":395,"02_parse":1591,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":21639243}  per-sig [{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true}]
+2026-12-10T12:31:47.899796Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 187.120333ms
+2026-12-10T12:31:47.899822Z  INFO risc0_zkvm::host::server::session: number of segments: 29
+2026-12-10T12:31:47.899826Z  INFO risc0_zkvm::host::server::session: 29884416 total cycles
+2026-12-10T12:31:47.899828Z  INFO risc0_zkvm::host::server::session: 28349103 user cycles (94.86%)
+2026-12-10T12:31:47.899832Z  INFO risc0_zkvm::host::server::session: 610530 paging cycles (2.04%)
+2026-12-10T12:31:47.899834Z  INFO risc0_zkvm::host::server::session: 924783 reserved cycles (3.09%)
+2026-12-10T12:31:47.899836Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:47.899839Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:47.899842Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 127 cycles, (0.00%)
+2026-12-10T12:31:47.899843Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:47.899845Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.899846Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.899847Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.899849Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:47.899851Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:47.899852Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:47.899855Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:47.899857Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:47.899859Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:47.899861Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:47.899862Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   5 approvals                                mode protocol  accepted         user 28349103  total 29884416  segs 29 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,19]  steps {"01_read":362,"02_parse":1865,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":27048149}  per-sig []
+2026-12-10T12:31:48.101421Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 181.680375ms
+2026-12-10T12:31:48.101445Z  INFO risc0_zkvm::host::server::session: number of segments: 29
+2026-12-10T12:31:48.101449Z  INFO risc0_zkvm::host::server::session: 29884416 total cycles
+2026-12-10T12:31:48.101451Z  INFO risc0_zkvm::host::server::session: 28350590 user cycles (94.87%)
+2026-12-10T12:31:48.101455Z  INFO risc0_zkvm::host::server::session: 630677 paging cycles (2.11%)
+2026-12-10T12:31:48.101458Z  INFO risc0_zkvm::host::server::session: 903149 reserved cycles (3.02%)
+2026-12-10T12:31:48.101459Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:48.101462Z  INFO risc0_zkvm::host::server::session: 	6 Sha2 calls, 444 cycles, (0.00%)
+2026-12-10T12:31:48.101465Z  INFO risc0_zkvm::host::server::session: 	48 Read calls, 177 cycles, (0.00%)
+2026-12-10T12:31:48.101467Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:48.101468Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.101470Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.101472Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.101473Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.101475Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:48.101476Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:48.101479Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:48.101480Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:48.101481Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:48.101483Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:48.101484Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   5 approvals                                mode per-sig   accepted         user 28350590  total 29884416  segs 29 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,19]  steps {"01_read":362,"02_parse":1865,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":27049270}  per-sig [{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true}]
+2026-12-10T12:31:48.234723Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 113.765167ms
+2026-12-10T12:31:48.234741Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:48.234744Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:48.234746Z  INFO risc0_zkvm::host::server::session: 17528781 user cycles (92.87%)
+2026-12-10T12:31:48.234750Z  INFO risc0_zkvm::host::server::session: 385562 paging cycles (2.04%)
+2026-12-10T12:31:48.234752Z  INFO risc0_zkvm::host::server::session: 960025 reserved cycles (5.09%)
+2026-12-10T12:31:48.234756Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:48.234759Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:48.234762Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.00%)
+2026-12-10T12:31:48.234764Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:48.234766Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.234768Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.234769Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.234770Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.234772Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:48.234773Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:48.234776Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:48.234777Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:48.234778Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:48.234779Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:48.234781Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd forged (s bit flipped)    mode protocol  BadSignature     user 17528781  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16228443}  per-sig []
+2026-12-10T12:31:48.368084Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 114.023875ms
+2026-12-10T12:31:48.368103Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:48.368106Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:48.368108Z  INFO risc0_zkvm::host::server::session: 17529504 user cycles (92.87%)
+2026-12-10T12:31:48.368111Z  INFO risc0_zkvm::host::server::session: 396782 paging cycles (2.10%)
+2026-12-10T12:31:48.368113Z  INFO risc0_zkvm::host::server::session: 948082 reserved cycles (5.02%)
+2026-12-10T12:31:48.368115Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:48.368117Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:48.368120Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.00%)
+2026-12-10T12:31:48.368122Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:48.368123Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.368124Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.368126Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.368127Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.368128Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:48.368131Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:48.368133Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:48.368134Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:48.368136Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:48.368137Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:48.368138Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd forged (s bit flipped)    mode per-sig   BadSignature     user 17529504  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16229053}  per-sig [{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":false}]
+2026-12-10T12:31:48.499788Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 112.21675ms
+2026-12-10T12:31:48.499810Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:48.499813Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:48.499815Z  INFO risc0_zkvm::host::server::session: 17528382 user cycles (92.87%)
+2026-12-10T12:31:48.499819Z  INFO risc0_zkvm::host::server::session: 385562 paging cycles (2.04%)
+2026-12-10T12:31:48.499821Z  INFO risc0_zkvm::host::server::session: 960424 reserved cycles (5.09%)
+2026-12-10T12:31:48.499822Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:48.499826Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:48.499829Z  INFO risc0_zkvm::host::server::session: 	28 Read calls, 117 cycles, (0.00%)
+2026-12-10T12:31:48.499830Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:48.499832Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.499833Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.499835Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.499836Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.499838Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:48.499839Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:48.499842Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:48.499843Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:48.499844Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:48.499846Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:48.499847Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd signs another hash        mode protocol  BadSignature     user 17528382  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16228044}  per-sig []
+2026-12-10T12:31:48.632813Z  INFO risc0_zkvm::host::server::exec::executor: execution time: 113.966167ms
+2026-12-10T12:31:48.632841Z  INFO risc0_zkvm::host::server::session: number of segments: 18
+2026-12-10T12:31:48.632844Z  INFO risc0_zkvm::host::server::session: 18874368 total cycles
+2026-12-10T12:31:48.632847Z  INFO risc0_zkvm::host::server::session: 17529105 user cycles (92.87%)
+2026-12-10T12:31:48.632851Z  INFO risc0_zkvm::host::server::session: 396782 paging cycles (2.10%)
+2026-12-10T12:31:48.632852Z  INFO risc0_zkvm::host::server::session: 948481 reserved cycles (5.03%)
+2026-12-10T12:31:48.632854Z  INFO risc0_zkvm::host::server::session: ecalls
+2026-12-10T12:31:48.632858Z  INFO risc0_zkvm::host::server::session: 	5 Sha2 calls, 370 cycles, (0.00%)
+2026-12-10T12:31:48.632860Z  INFO risc0_zkvm::host::server::session: 	40 Read calls, 147 cycles, (0.00%)
+2026-12-10T12:31:48.632862Z  INFO risc0_zkvm::host::server::session: 	1 Terminate calls, 2 cycles, (0.00%)
+2026-12-10T12:31:48.632864Z  INFO risc0_zkvm::host::server::session: 	0 Write calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.632866Z  INFO risc0_zkvm::host::server::session: 	0 User calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.632867Z  INFO risc0_zkvm::host::server::session: 	0 Poseidon2 calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.632868Z  INFO risc0_zkvm::host::server::session: 	0 BigInt calls, 0 cycles, (0.00%)
+2026-12-10T12:31:48.632870Z  INFO risc0_zkvm::host::server::session: syscalls
+2026-12-10T12:31:48.632872Z  INFO risc0_zkvm::host::server::session: 	2 Read calls
+2026-12-10T12:31:48.632875Z  INFO risc0_zkvm::host::server::session: 	1 Write calls
+2026-12-10T12:31:48.632876Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity2 calls
+2026-12-10T12:31:48.632877Z  INFO risc0_zkvm::host::server::session: 	0 VerifyIntegrity calls
+2026-12-10T12:31:48.632878Z  INFO risc0_zkvm::host::server::session: 	0 ProveKeccak calls
+2026-12-10T12:31:48.632880Z  INFO risc0_zkvm::host::server::session: 	0 Keccak calls
+   3 approvals, 3rd signs another hash        mode per-sig   BadSignature     user 17529105  total 18874368  segs 18 po2 [20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20,20]  steps {"01_read":396,"02_parse":1214,"03_registry":1245642,"04_stmt_decode":3324,"05_policy":319,"06_set_id":24120,"07_hash":21760,"08_verify":16228654}  per-sig [{"cycles":5409272,"valid":true},{"cycles":5409272,"valid":true},{"cycles":5408873,"valid":false}]
+   LEZ cap check: {"case":"3 approvals","outcome":"error: Session limit exceeded: 10000000 >= 10000000","session_limit":10000000}
+   LEZ cap check: {"case":"5 approvals","outcome":"error: Session limit exceeded: 10000000 >= 10000000","session_limit":10000000}

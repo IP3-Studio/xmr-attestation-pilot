@@ -1,0 +1,2 @@
+Generated new account with account_id Public/FT615jciBs3YNutuuVT4fGgWVJxZkydZcd5e6m4oHPN4 at path /0
+With initial key 00e07694e5b1dfba6941723448e204c631b4aaa81bb1dfd4d894dbdbabe3542910

@@ -1,0 +1,29 @@
+# 2026-12-10T12:50:58Z $TMPDIR/lezbench/target-prove/release/xmr_attest_lez_bench <lez-bench>/results/elf/xmr_attest_bench-lez.elf <alpha>/vectors/v1-alpha.json $TMPDIR/gate-verify-semantics/results/rerun-lezbench-prove.json (sandboxed, in-process)
+off-guest: registry 3-of-5 ok, statement 264 bytes ok, hash a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397, 5/5 signatures verify, forged case [ok, ok, bad]
+program: image id [6ee82447, 4bb0ba8d, 1a74bf2a, 583faedf, 3047bc74, 510994e8, 8acb7164, b0eb94f8], full binary 316648 bytes, user ELF 284224 bytes, PT_LOAD segments 4, loadable memory 195800 bytes
+gas limit used: fee_core::market::MAX_GAS_EXEC = 10000000
+lee prove feature: true
+
+case                                                           appr   LEZ cycles  gas charged   success  revert / error
+null message                                                      0         5929         5929      true  
+                                                                    direct executor: info.cycles() = 5929, sum(segment user cycles) = 5929, sum(2^po2) = 32768, segments = [(15, 5929)], exit = Halted(0)
+1 approval (valid, below threshold 3: rejected, exit code)        1       489725       489725     false  Program exited with non-zero code 24 after 489725 cycles
+                                                                    direct executor: info.cycles() = 489725, sum(segment user cycles) = 489725, sum(2^po2) = 1048576, segments = [(20, 489725)], exit = Halted(24)
+3 approvals (valid, accepted)                                     3      1070661      1070661      true  
+                                                                    direct executor: info.cycles() = 1070661, sum(segment user cycles) = 1070661, sum(2^po2) = 1179648, segments = [(20, 979967), (17, 90694)], exit = Halted(0)
+5 approvals (valid, accepted)                                     5      1646919      1646919      true  
+                                                                    direct executor: info.cycles() = 1646919, sum(segment user cycles) = 1646919, sum(2^po2) = 2097152, segments = [(20, 979278), (20, 667641)], exit = Halted(0)
+forged: 3rd of 3 signatures forged (rejected, exit code)          3      1067661      1067661     false  Program exited with non-zero code 23 after 1067661 cycles
+                                                                    direct executor: info.cycles() = 1067661, sum(segment user cycles) = 1067661, sum(2^po2) = 1179648, segments = [(20, 979955), (17, 87706)], exit = Halted(23)
+
+thread 'main' (1) panicked at src/bin/xmr_attest_bench.rs:40:9:
+attestation rejected, code 23
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+forged: same, rejected by panic                                   3     10000000     10000000     false  Failed to execute program: Guest panicked: attestation rejected, code 23
+
+thread 'main' (1) panicked at src/bin/xmr_attest_bench.rs:40:9:
+attestation rejected, code 23
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+                                                                    direct executor: error: Guest panicked: attestation rejected, code 23
+
+wrote $TMPDIR/gate-verify-semantics/results/rerun-lezbench-prove.json

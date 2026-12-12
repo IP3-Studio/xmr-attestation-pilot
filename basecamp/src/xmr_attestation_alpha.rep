@@ -1,0 +1,24 @@
+class XmrAttestationAlpha
+{
+    PROP(QString stateJson READONLY);
+    PROP(bool pilotRunning READONLY);
+    PROP(QString pilotError READONLY);
+    SLOT(void setMode(QString mode));
+    SLOT(void startStack());
+    SLOT(void stopStack());
+    SLOT(void createAgreement(QString amountAtomic));
+    SLOT(void pay(QString agreementId));
+    SLOT(void revealPayment(QString agreementId));
+    SLOT(void mine(int blocks));
+    SLOT(void setAutoMine(bool on));
+    SLOT(void checkObservers());
+    SLOT(void closeAgreement(QString agreementId));
+    SLOT(void lezSetup());
+    SLOT(void lezPublish(QString agreementId));
+    SLOT(void lezConsume(QString agreementId));
+    SLOT(void lezStatus(QString agreementId));
+    SLOT(void resetDev());
+    SLOT(void revealFunder());
+    SIGNAL(paymentDetails(QString agreementId, QString json));
+    SIGNAL(notice(QString level, QString text));
+}

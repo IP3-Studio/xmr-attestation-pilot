@@ -1,0 +1,761 @@
+{
+ "about": "Every stage of LEZ 7.5 for publish, consume and create-agreement, with the lane stage, can_send, shown_as and next step of APP section 4. Written from the spec by build-reports/phase-e-2026-12-11/P03 (generator not kept: this file is the fixture). Start state: not_submitted, can_send true, resends 0, first try. Stages the command cannot print are treated as a reply that does not parse (exit 1 error).",
+ "cases": [
+  {
+   "side": "publish",
+   "stage": "not_submitted",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "refused_locally",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "refused_locally",
+    "can_send": true,
+    "shown_as": "refused before sending: paused on LEZ (Paused)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "blocked",
+   "exit": 2,
+   "code_name": "AgreementBlocked",
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "refused_in_simulation",
+   "exit": 2,
+   "code_name": "BelowThreshold",
+   "expect": {
+    "stage": "refused_in_simulation",
+    "can_send": false,
+    "shown_as": "LEZ would refuse: BelowThreshold",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "submitted",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "submitted",
+    "can_send": false,
+    "shown_as": "sent, not confirmed",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "included",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "included",
+    "can_send": false,
+    "shown_as": "in block 50, checking",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "reverted",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "reverted",
+    "can_send": true,
+    "shown_as": "LEZ refused it in block 50; fee paid; probably paused on LEZ (Paused)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "dropped",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "dropped",
+    "can_send": false,
+    "shown_as": "not picked up; will retry",
+    "next": "resend",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "published",
+    "can_send": false,
+    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "already_published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "already_published",
+    "can_send": false,
+    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "already_consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "already_applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "transitional",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "transitional",
+    "can_send": false,
+    "shown_as": "blocks are landing; reading again",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "lez_error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "lez_error",
+    "can_send": false,
+    "shown_as": "LEZ answered something impossible",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": true
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "unknown",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_when_sequencer_ok",
+    "counts_as_try": false,
+    "alert": false
+   }
+  },
+  {
+   "side": "publish",
+   "stage": "error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not published yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "not_submitted",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "refused_locally",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "refused_locally",
+    "can_send": true,
+    "shown_as": "refused before sending: paused on LEZ (Paused)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "blocked",
+   "exit": 2,
+   "code_name": "AgreementBlocked",
+   "expect": {
+    "stage": "blocked",
+    "can_send": false,
+    "shown_as": "blocked by the operator after review; will not be consumed",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "refused_in_simulation",
+   "exit": 2,
+   "code_name": "BelowThreshold",
+   "expect": {
+    "stage": "refused_in_simulation",
+    "can_send": false,
+    "shown_as": "LEZ would refuse: BelowThreshold",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "submitted",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "submitted",
+    "can_send": false,
+    "shown_as": "sent, not confirmed",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "included",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "included",
+    "can_send": false,
+    "shown_as": "in block 50, checking",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "reverted",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "reverted",
+    "can_send": true,
+    "shown_as": "LEZ refused it in block 50; fee paid; probably paused on LEZ (Paused)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "dropped",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "dropped",
+    "can_send": false,
+    "shown_as": "not picked up; will retry",
+    "next": "resend",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "consumed",
+    "can_send": false,
+    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "already_published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "already_consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "already_consumed",
+    "can_send": false,
+    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "already_applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "transitional",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "transitional",
+    "can_send": false,
+    "shown_as": "blocks are landing; reading again",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "lez_error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "lez_error",
+    "can_send": false,
+    "shown_as": "LEZ answered something impossible",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": true
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "unknown",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_when_sequencer_ok",
+    "counts_as_try": false,
+    "alert": false
+   }
+  },
+  {
+   "side": "consume",
+   "stage": "error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not consumed yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "not_submitted",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "refused_locally",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "refused_locally",
+    "can_send": false,
+    "shown_as": "refused before sending: paused on LEZ (Paused)",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "blocked",
+   "exit": 2,
+   "code_name": "AgreementBlocked",
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "refused_in_simulation",
+   "exit": 2,
+   "code_name": "BelowThreshold",
+   "expect": {
+    "stage": "refused_in_simulation",
+    "can_send": false,
+    "shown_as": "LEZ would refuse: BelowThreshold",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "submitted",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "submitted",
+    "can_send": false,
+    "shown_as": "sent, not confirmed",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "included",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "included",
+    "can_send": false,
+    "shown_as": "in block 50, checking",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "reverted",
+   "exit": 2,
+   "code_name": "Paused",
+   "expect": {
+    "stage": "reverted",
+    "can_send": false,
+    "shown_as": "LEZ refused it in block 50; fee paid; probably paused on LEZ (Paused)",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "dropped",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "dropped",
+    "can_send": false,
+    "shown_as": "not picked up; will retry",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "already_published",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "already_consumed",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "applied",
+    "can_send": false,
+    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "already_applied",
+   "exit": 0,
+   "code_name": null,
+   "expect": {
+    "stage": "already_applied",
+    "can_send": false,
+    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "next": "done",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "transitional",
+   "exit": 3,
+   "code_name": null,
+   "expect": {
+    "stage": "transitional",
+    "can_send": false,
+    "shown_as": "blocks are landing; reading again",
+    "next": "rerun",
+    "counts_as_try": true,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "lez_error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "lez_error",
+    "can_send": false,
+    "shown_as": "LEZ answered something impossible",
+    "next": "failed",
+    "counts_as_try": true,
+    "alert": true
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "unknown",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_when_sequencer_ok",
+    "counts_as_try": false,
+    "alert": false
+   }
+  },
+  {
+   "side": "agreement",
+   "stage": "error",
+   "exit": 1,
+   "code_name": null,
+   "expect": {
+    "stage": "not_submitted",
+    "can_send": true,
+    "shown_as": "not created on LEZ yet",
+    "next": "retry_error",
+    "counts_as_try": true,
+    "alert": false
+   }
+  }
+ ]
+}

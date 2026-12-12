@@ -1,0 +1,11 @@
+{
+ "exit": 1,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[295]",
+ "stdout": {
+  "command": "consumer-pause",
+  "deployment": "it-final-a",
+  "detail": "the sequencer failed the identity check (design 8.1); nothing was sent: no pid in /private/tmp/xmr-lez-it-final-20261211-122517/a/secrets/it-final-a/sequencer/sequencer.pid, but something accepts connections on 18866 or 18867",
+  "sequencer": "unknown",
+  "stage": "unknown"
+ }
+}

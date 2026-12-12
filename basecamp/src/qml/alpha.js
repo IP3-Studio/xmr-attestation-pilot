@@ -1,0 +1,1197 @@
+.pragma library
+
+// Pure helpers for the view (spec/APP-v1-alpha.md draft 3, sections 4 and 6):
+// the pilot's state with every field checked (LEZ parts included), exact XMR
+// amounts, the stage lane with Publish on LEZ and Consume, the header badges,
+// what can be done (Create, Pay, Publish, Consume), observer replies and LEZ
+// refusals in plain words, short ids and the QR's runs. Every text that comes
+// from state passes noPath() before it is shown. No Qt types, so
+// node-tests/alpha-tests.mjs runs this same file in Node.
+
+var DECIMALS = 12
+// 10 XMR: the most an observer accepts (max_amount_atomic in observer.json).
+var MAX_ATOMIC = "10000000000000"
+var STAGES = ["created", "bootstrapped", "waiting_payment", "in_pool", "confirming",
+              "attesting", "attested", "failed", "closed"]
+// Stages in which the agreement waits for something that is on its way. They
+// are drawn as busy, never as failed (spec section 6).
+var WAITING = ["created", "waiting_payment", "in_pool", "confirming", "attesting"]
+// The stages in which a payment is still welcome (Pay from another wallet).
+var PAYABLE = ["bootstrapped", "waiting_payment"]
+// The only stage in which the pilot accepts `pay` (spec section 4, Payments).
+var PAY_STAGES = ["bootstrapped"]
+// pay.state values after which `pay` may be sent (again): nothing yet, or an
+// attempt the pilot proved absent.
+var PAY_OPEN = ["none", "failed"]
+var PAY_STATES = ["none", "intent", "sent", "uncertain", "failed", "external"]
+// LEZ (LEZ-PROGRAMS 7.5): the stages that come from reading the record back.
+// Only these are ever green.
+var LEZ_READBACK = ["published", "already_published", "consumed", "already_consumed",
+                    "applied", "already_applied"]
+// LEZ stages drawn as busy: on their way, never failed.
+var LEZ_BUSY = ["submitted", "included", "dropped", "transitional"]
+var LEZ_SETUP_STEPS = ["init", "build-programs", "deploy", "register-set", "allow-set",
+                       "consumer-config", "consumer-unpause", "show"]
+
+// Header badge texts (spec section 6).
+var ALPHA_BADGE = "ALPHA · ONE OPERATOR · ONE MAC"
+var LEZ_BADGE = "LEZ: STANDALONE · ONE SEQUENCER · THIS MAC"
+var FAKE_BADGE = "FAKE PILOT · NOTHING IS ON LEZ"
+var PAUSED_BADGE = "CONSUMPTION PAUSED"
+var APP_PAUSED_BADGE = "PUBLICATION PAUSED"
+
+// ------------------------------------------------------------------ values
+
+function str(value) {
+    return typeof value === "string" ? value : ""
+}
+
+function num(value) {
+    return typeof value === "number" && isFinite(value) ? value : 0
+}
+
+function list(value) {
+    return Array.isArray(value) ? value : []
+}
+
+function obj(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value) ? value : null
+}
+
+// A decimal string of digits, or "" (heights and amounts are strings: they
+// may exceed what a double holds exactly).
+function digits(value) {
+    var s = typeof value === "number" && isFinite(value) && value >= 0 ? String(Math.floor(value)) : str(value)
+    return /^[0-9]+$/.test(s) ? s : ""
+}
+
+function bool(value) {
+    return value === true
+}
+
+// Absolute paths (and home-relative ones) in a text, each replaced by
+// "[path]". The pilot never puts a path in state (spec section 4); this is
+// the view's own guard, so no text item can show one (spec section 6).
+var PATH_RE = /(?:~|\$HOME|\$TMPDIR)\/[^\s"'`,;:)\]]*|(?:^|[\s"'`(=:\[,;|>&<{])(\/+(?:(?:Users|private|tmp|var|home|nix|opt|etc|Volumes|Library|System|root|usr|run|mnt|srv|dev)(?:\/[^\s"'`,;:)\]]*)?|[A-Za-z0-9._-]+\/[^\s"'`,;:)\]]*))|[A-Za-z]:\\[^\s"'`,;:)\]]*/g
+// A Monero address (standard 95 or integrated 106 base58 characters): never on
+// a LEZ surface (spec section 6). Any base58 run of 95 or more characters
+// counts, so an address glued to another base58 character is caught too.
+var ADDRESS_RE = /[1-9A-HJ-NP-Za-km-z]{95,}/g
+
+function noPath(value) {
+    var s = str(value)
+    if (s.length === 0)
+        return s
+    s = s.replace(PATH_RE, function (match, abs) {
+        if (abs === undefined)
+            return "[path]"
+        return match.slice(0, match.length - abs.length) + "[path]"
+    })
+    return s
+}
+
+// noPath() and no Monero address: for every text on a LEZ surface.
+function lezText(value) {
+    return noPath(value).replace(ADDRESS_RE, "[address]")
+}
+
+// A lowercase or uppercase hex string, or "".
+function hex(value) {
+    var s = str(value)
+    return /^[0-9a-fA-F]+$/.test(s) ? s : ""
+}
+
+// A base58 id (LEZ program and account ids), or "".
+function base58(value) {
+    var s = str(value)
+    return /^[1-9A-HJ-NP-Za-km-z]+$/.test(s) ? s : ""
+}
+
+// A hex or base58 id, as shown: never a path, never free text.
+function idText(value) {
+    return hex(value) || base58(value)
+}
+
+// ------------------------------------------------------------------- state
+
+function emptyState() {
+    return {
+        known: false,
+        fake: false,
+        mode: "",
+        alpha_dir_ok: true,
+        port_base: 0,
+        stack: { phase: "", detail: "", chain: null, auto_mine: false, funder: null, observers: [] },
+        lez: null,
+        agreements: []
+    }
+}
+
+// One LEZ step of an agreement (spec section 4's `lez.publish` and
+// `lez.consume`, and `lez.agreement`), or null.
+function parseLezStep(raw) {
+    var o = obj(raw)
+    if (!o)
+        return null
+    var code = typeof o.code === "number" && isFinite(o.code) ? String(o.code) : str(o.code)
+    var step = {
+        stage: str(o.stage),
+        shown_as: lezText(o.shown_as),
+        code: /^[0-9A-Za-z_-]+$/.test(code) ? code : "",
+        code_name: /^[A-Za-z0-9_]+$/.test(str(o.code_name)) ? str(o.code_name) : "",
+        tx: hex(o.tx),
+        block: digits(o.block),
+        depth: digits(o.depth),
+        fee: digits(o.fee),
+        refund: digits(o.refund),
+        resends: num(o.resends),
+        can_send: bool(o.can_send),
+        running: bool(o.running),
+        created_at_lez_height: digits(o.created_at_lez_height),
+        act: null
+    }
+    var act = obj(o.act)
+    if (act)
+        step.act = {
+            action_reference: hex(act.action_reference),
+            beneficiary: base58(act.beneficiary),
+            statement_hash: hex(act.statement_hash),
+            completed_at_lez_height: digits(act.completed_at_lez_height)
+        }
+    return step
+}
+
+function parseAgreementLez(raw) {
+    var o = obj(raw)
+    if (!o)
+        return null
+    return {
+        read_at_height: digits(o.read_at_height),
+        agreement: parseLezStep(o.agreement),
+        publish: parseLezStep(o.publish),
+        consume: parseLezStep(o.consume)
+    }
+}
+
+// The deployment's LEZ state (spec section 4's top-level `lez`), or null.
+function parseLez(raw) {
+    var o = obj(raw)
+    if (!o)
+        return null
+    var programs = obj(o.programs) || {}
+    var accounts = obj(o.accounts) || {}
+    var setup = obj(o.setup) || {}
+    var set = obj(o.set) || {}
+    var consumer = obj(o.consumer) || {}
+    var sequencer = str(o.sequencer)
+    var phase = str(setup.phase)
+    var step = str(setup.step)
+    var deployment = str(o.deployment)
+    var ledger = str(set.ledger)
+    // Anything the view does not know is treated as unknown: never as ok.
+    if (sequencer !== "ok" && sequencer !== "down")
+        sequencer = "unknown"
+    return {
+        deployment: deployment === "dev" || deployment === "stagenet" ? deployment : "",
+        sequencer: sequencer,
+        started_here: bool(o.started_here),
+        height: digits(o.height),
+        block_interval: /^[0-9]+(?:\.[0-9]+)?(?:ms|s|m)$/.test(str(o.block_interval)) ? str(o.block_interval) : "",
+        zone_id: idText(o.zone_id),
+        programs: { attest: idText(programs.attest), consumer: idText(programs.consumer) },
+        accounts: {
+            admin: idText(accounts.admin),
+            relayer: idText(accounts.relayer),
+            relayer_balance: digits(accounts.relayer_balance)
+        },
+        setup: {
+            phase: ["not_started", "running", "done", "failed"].indexOf(phase) >= 0 ? phase : "not_started",
+            step: LEZ_SETUP_STEPS.indexOf(step) >= 0 ? step : "",
+            code_name: /^[A-Za-z0-9_]+$/.test(str(setup.code_name)) ? str(setup.code_name) : "",
+            detail: lezText(setup.detail)
+        },
+        set: {
+            observer_set_id: hex(set.observer_set_id),
+            registered: bool(set.registered),
+            allowed: bool(set.allowed),
+            in_consumer: bool(set.in_consumer),
+            ledger: ledger === "before_send" || ledger === "already_listed" ? ledger : ""
+        },
+        app_paused: bool(o.app_paused),
+        consumer: {
+            configured: bool(consumer.configured),
+            paused: bool(consumer.paused),
+            min_threshold: num(consumer.min_threshold),
+            max_amount_atomic: digits(consumer.max_amount_atomic)
+        },
+        // Ready needs an ok sequencer, whatever else the flag says.
+        ready: bool(o.ready) && sequencer === "ok"
+    }
+}
+
+function parseObserver(raw) {
+    var o = obj(raw) || {}
+    var suspect = list(o.suspect).filter(function (s) { return typeof s === "string" })
+    return {
+        id: str(o.id),
+        health: noPath(o.health),
+        friendly: noPath(o.friendly),
+        daemon_height: digits(o.daemon_height),
+        cross_check: str(o.cross_check),
+        open: num(o.open),
+        signed: num(o.signed),
+        suspect: suspect
+    }
+}
+
+function parseAgreement(raw) {
+    var a = obj(raw) || {}
+    var pkg = obj(a.package)
+    var pay = obj(a.pay) || {}
+    var marks = obj(a.marks) || {}
+    var payState = str(pay.state)
+    var pause = str(marks.pause)
+    return {
+        agreement_id: str(a.agreement_id),
+        amount_atomic: digits(a.amount_atomic),
+        amount_xmr: str(a.amount_xmr) || atomicToXmr(digits(a.amount_atomic)),
+        created_at: num(a.created_at),
+        stage: STAGES.indexOf(str(a.stage)) >= 0 ? str(a.stage) : "created",
+        detail: noPath(a.detail),
+        txid: str(a.txid),
+        confirmations: num(a.confirmations),
+        k: num(a.k) || 10,
+        // An unrecognised pay state is not trusted as "none": it blocks Pay.
+        pay: {
+            state: PAY_STATES.indexOf(payState) >= 0 ? payState : (obj(a.pay) ? "uncertain" : "none"),
+            txid: hex(pay.txid)
+        },
+        marks: {
+            suspect_reorg: bool(marks.suspect_reorg),
+            equivocation: bool(marks.equivocation),
+            pause: ["requested", "applied", "failed"].indexOf(pause) >= 0 ? pause : "none"
+        },
+        lez: parseAgreementLez(a.lez),
+        observers: list(a.observers).map(function (r) {
+            var o = obj(r) || {}
+            return { id: str(o.id), reply: noPath(o.reply), friendly: noPath(o.friendly) }
+        }),
+        package: pkg ? {
+            statement_hash: str(pkg.statement_hash),
+            approvals: num(pkg.approvals),
+            verified: pkg.verified === true,
+            observers: list(pkg.observers).filter(function (s) { return typeof s === "string" })
+        } : null,
+        alerts: list(a.alerts).map(function (r) {
+            var al = obj(r) || {}
+            var level = str(al.level)
+            return { level: level === "info" || level === "warning" ? level : "error", text: noPath(al.text) }
+        }).filter(function (al) { return al.text.length > 0 })
+    }
+}
+
+// The supervisor's state as the view uses it: every field present and of the
+// right type, agreements newest first. Unparsable input gives emptyState().
+function parseState(json) {
+    if (typeof json !== "string" || json.length === 0)
+        return emptyState()
+    var raw
+    try {
+        raw = JSON.parse(json)
+    } catch (e) {
+        return emptyState()
+    }
+    raw = obj(raw)
+    if (!raw)
+        return emptyState()
+    var stack = obj(raw.stack) || {}
+    var chain = obj(stack.chain)
+    var funder = obj(stack.funder)
+    var agreements = list(raw.agreements).map(parseAgreement).filter(function (a) {
+        return a.agreement_id.length > 0
+    })
+    agreements.sort(function (x, y) {
+        if (x.created_at !== y.created_at)
+            return y.created_at - x.created_at
+        return x.agreement_id < y.agreement_id ? -1 : 1
+    })
+    var mode = str(raw.mode)
+    return {
+        known: true,
+        fake: raw.fake === true,
+        mode: mode === "dev" || mode === "stagenet" ? mode : "",
+        alpha_dir_ok: raw.alpha_dir_ok !== false,
+        port_base: num(raw.port_base),
+        lez: parseLez(raw.lez),
+        stack: {
+            phase: str(stack.phase),
+            detail: noPath(stack.detail),
+            chain: chain ? { network: str(chain.network), height: digits(chain.height) } : null,
+            auto_mine: stack.auto_mine === true,
+            // Never the funder's address: it comes only through revealFunder
+            // (spec section 5), never through state.
+            funder: funder ? {
+                unlocked_xmr: str(funder.unlocked_xmr),
+                ok_to_pay: funder.ok_to_pay === true
+            } : null,
+            observers: list(stack.observers).map(parseObserver)
+        },
+        agreements: agreements
+    }
+}
+
+// ------------------------------------------------------------------ amounts
+
+// Compares two canonical decimal strings.
+function compareDecimal(a, b) {
+    if (a.length !== b.length)
+        return a.length < b.length ? -1 : 1
+    return a === b ? 0 : (a < b ? -1 : 1)
+}
+
+// An amount typed in XMR, as atomic units (1 XMR = 10^12), computed on the
+// digits so nothing is lost to floating point. Answers { ok, atomic, error,
+// empty }; `empty` is no input yet rather than a wrong one.
+function xmrToAtomic(text) {
+    var s = str(text).trim()
+    if (s.length === 0)
+        return { ok: false, empty: true, atomic: "", error: "Enter an amount in XMR, for example 0.25." }
+    var m = /^([0-9]*)(?:\.([0-9]*))?$/.exec(s)
+    if (!m || (m[1].length === 0 && (m[2] || "").length === 0))
+        return { ok: false, empty: false, atomic: "", error: "Use digits and one decimal point, for example 0.25." }
+    var whole = m[1]
+    var frac = m[2] || ""
+    if (frac.length > DECIMALS)
+        return { ok: false, empty: false, atomic: "", error: "At most 12 decimal places: 1 XMR is 10^12 atomic units." }
+    while (frac.length < DECIMALS)
+        frac += "0"
+    var atomic = (whole + frac).replace(/^0+/, "")
+    if (atomic.length === 0)
+        return { ok: false, empty: false, atomic: "", error: "Enter an amount above 0." }
+    if (compareDecimal(atomic, MAX_ATOMIC) > 0)
+        return { ok: false, empty: false, atomic: "", error: "At most 10 XMR: that is the observers' limit." }
+    return { ok: true, empty: false, atomic: atomic, error: "" }
+}
+
+// Atomic units as XMR with all 12 decimals, as the pilot writes them.
+function atomicToXmr(atomic) {
+    var s = digits(atomic).replace(/^0+/, "")
+    while (s.length <= DECIMALS)
+        s = "0" + s
+    return s.slice(0, s.length - DECIMALS) + "." + s.slice(s.length - DECIMALS)
+}
+
+// "0.500000000000" as "0.5", for headings; payments show the exact string.
+function shortXmr(xmr) {
+    var s = str(xmr)
+    if (s.indexOf(".") < 0)
+        return s
+    s = s.replace(/0+$/, "")
+    return s.charAt(s.length - 1) === "." ? s.slice(0, -1) : s
+}
+
+// ----------------------------------------------------------------- the lane
+
+// How far the agreement got before it failed or was closed.
+function reached(a) {
+    if (a.package)
+        return 3
+    if (a.txid.length > 0)
+        return a.confirmations > 0 ? 2 : 1
+    return 0
+}
+
+// Where a closed agreement's record shows a failure, or -1: a consumer
+// agreement refused on LEZ (0), a package that failed this Mac's re-check (3),
+// a LEZ step that ended red (4 or 5: blocked, lez_error, a permanent refusal),
+// else an error alert where the agreement got to. Closing never turns such a
+// stage green (review-app M2).
+function closedFailureAt(a) {
+    var lez = a.lez
+    var agr = lez && lez.agreement ? lez.agreement.stage : ""
+    if (agr.length > 0 && agr !== "not_submitted" && agr !== "unknown" && LEZ_BUSY.indexOf(agr) < 0
+            && READBACK_OF.agreement.indexOf(agr) < 0)
+        return 0
+    if (a.package && !a.package.verified)
+        return 3
+    if (a.package && lez) {
+        var sides = ["publish", "consume"]
+        for (var i = 0; i < sides.length; ++i) {
+            var st = lez[sides[i]]
+            if (!st)
+                continue
+            var stage = st.stage
+            if (stage === "blocked" || stage === "lez_error")
+                return 4 + i
+            if (stage.length > 0 && stage !== "not_submitted" && stage !== "unknown" && LEZ_BUSY.indexOf(stage) < 0
+                    && READBACK_OF[sides[i]].indexOf(stage) < 0 && !st.can_send)
+                return 4 + i
+        }
+    }
+    for (var j = 0; j < a.alerts.length; ++j)
+        if (a.alerts[j].level === "error")
+            return reached(a)
+    return -1
+}
+
+function closedFailure(a) {
+    return closedFailureAt(a) >= 0
+}
+
+// How far a closed agreement got: the furthest step it completed, LEZ
+// included (6 once consumed: every stage done, none current).
+function closedIndex(a) {
+    var lez = a.lez
+    if (a.package && a.package.verified && lez) {
+        if (lez.consume && READBACK_OF.consume.indexOf(lez.consume.stage) >= 0)
+            return 6
+        if (lez.publish && READBACK_OF.publish.indexOf(lez.publish.stage) >= 0)
+            return 4
+    }
+    return reached(a)
+}
+
+// The Monero side of the lane: Agreement, Payment, Observers, Package.
+function moneroLane(a) {
+    switch (a.stage) {
+    case "created": return { index: 0, busy: true, failed: false }
+    case "bootstrapped": return { index: 1, busy: false, failed: false }
+    case "waiting_payment": return { index: 1, busy: true, failed: false }
+    case "in_pool": return { index: 1, busy: true, failed: false }
+    case "confirming": return { index: 2, busy: true, failed: false }
+    case "attesting": return { index: 2, busy: true, failed: false }
+    case "attested": return { index: 3, busy: false, failed: !(a.package && a.package.verified) }
+    case "failed": return { index: reached(a), busy: false, failed: true }
+    case "closed":
+        // A failure on record stays red where it happened. Otherwise the last
+        // completed stage stays current (LogosStageLane has no "no current
+        // stage": drawing the next one would make a stage never reached
+        // current), and the card's CLOSED badge says the rest.
+        var at = closedFailureAt(a)
+        if (at >= 0)
+            return { index: at, busy: false, failed: true }
+        return { index: closedIndex(a), busy: false, failed: false }
+    }
+    return { index: 0, busy: false, failed: false }
+}
+
+// The stage lane: Agreement, Payment, Observers, Package, Publish on LEZ,
+// Consume (LogosStageLane: stages before `index` are done and neutral; the one
+// at `index` is green when neither busy nor failed, amber when busy, red when
+// failed; `index` 6 means every stage done). `busyLabel` is the current
+// stage's busy text ("" for the lane's own).
+//
+// Green on a LEZ step only for a readback stage with the sequencer `ok`. A
+// step not sent yet leaves the previous stage current. Under `unknown` the
+// first LEZ step reached is current and busy, "sequencer: unknown", whatever
+// was read before. Under `down` the steps read back are done (neutral, never
+// green) and the next one waits, "sequencer stopped".
+//
+// `state` is optional: without it (or without LEZ in the agreement) the lane
+// never passes Package, as in draft 1.
+function laneFor(a, state) {
+    var lane = moneroLane(a)
+    lane.busyLabel = ""
+    var sequencer = state ? sequencerOf(state) : ""
+    if (a.stage === "created") {
+        var agr = a.lez ? a.lez.agreement : null
+        if (sequencer === "unknown" && !(agr && LEZ_READBACK.indexOf(agr.stage) >= 0))
+            lane.busyLabel = "sequencer: unknown"
+        else
+            lane.busyLabel = agr && LEZ_READBACK.indexOf(agr.stage) >= 0 ? "Setting up…" : "Creating on LEZ…"
+        return lane
+    }
+    if (!state || !a.lez || !(a.package && a.package.verified) || lane.index !== 3 || a.stage === "failed"
+        || a.stage === "closed")
+        return lane
+    var pub = lezStep(a, state, "publish")
+    var con = lezStep(a, state, "consume")
+    if (sequencer === "unknown")
+        return { index: 4, busy: true, failed: false, busyLabel: "sequencer: unknown" }
+    if (sequencer === "down") {
+        if (!pub.done)
+            return pub.tone === "bad" ? { index: 4, busy: false, failed: true, busyLabel: "" }
+                                      : { index: 4, busy: true, failed: false, busyLabel: "sequencer stopped" }
+        if (!con.done)
+            return con.tone === "bad" ? { index: 5, busy: false, failed: true, busyLabel: "" }
+                                      : { index: 5, busy: true, failed: false, busyLabel: "sequencer stopped" }
+        return { index: 6, busy: false, failed: false, busyLabel: "" }
+    }
+    var steps = [pub, con]
+    for (var i = 0; i < steps.length; ++i) {
+        var s = steps[i]
+        var index = 4 + i
+        if (s.tone === "bad")
+            return { index: index, busy: false, failed: true, busyLabel: "" }
+        if (s.tone === "busy" || (s.tone === "warn" && s.stage === "unknown"))
+            return { index: index, busy: true, failed: false,
+                     busyLabel: s.stage === "unknown" ? "sequencer: unknown" : "" }
+        if (s.tone === "warn")
+            // A refusal that ended the request (exit 2: refused_locally,
+            // refused_in_simulation, reverted, error) while another request
+            // may pass: nothing runs, so it is not drawn busy. The stage
+            // before stays current; the step's row shows the refusal in the
+            // warning colour, and the button is offered again (review-app M5).
+            return { index: index - 1, busy: false, failed: false, busyLabel: "" }
+        if (!s.done)
+            // Not sent yet: the stage before stays current (green only if
+            // that one is a readback or the verified package).
+            return { index: index - 1, busy: false, failed: false, busyLabel: "" }
+        if (i === 1 || !steps[1].reached || steps[1].stage === "" || steps[1].stage === "not_submitted")
+            // Done and green: the last readback is the current stage.
+            return { index: index, busy: false, failed: false, busyLabel: "" }
+    }
+    return { index: 5, busy: false, failed: false, busyLabel: "" }
+}
+
+function isWaiting(stage) {
+    return WAITING.indexOf(stage) >= 0
+}
+
+function stageLabel(stage) {
+    switch (stage) {
+    case "created": return "SETTING UP"
+    case "bootstrapped": return "READY FOR PAYMENT"
+    case "waiting_payment": return "WAITING FOR PAYMENT"
+    case "in_pool": return "PAYMENT IN POOL"
+    case "confirming": return "CONFIRMING"
+    case "attesting": return "SIGNING"
+    case "attested": return "ATTESTED"
+    case "failed": return "FAILED"
+    case "closed": return "CLOSED"
+    }
+    return stage.toUpperCase()
+}
+
+// "ok" (green), "busy" (amber), "bad" (red) or "neutral".
+function stageTone(a) {
+    if (a.stage === "failed")
+        return "bad"
+    if (a.stage === "attested")
+        return a.package && a.package.verified ? "ok" : "bad"
+    if (isWaiting(a.stage))
+        return "busy"
+    return "neutral"
+}
+
+// -------------------------------------------------------------- LEZ steps
+
+// The sequencer as the view treats it: "ok", "down" or "unknown" (no LEZ
+// state yet counts as unknown, never as ok).
+function sequencerOf(state) {
+    return state && state.lez ? state.lez.sequencer : "unknown"
+}
+
+var READBACK_OF = {
+    agreement: ["applied", "already_applied"],
+    publish: ["published", "already_published"],
+    consume: ["consumed", "already_consumed"]
+}
+
+// Spec section 4's friendly wording for LEZ refusals, without the code name.
+function refusalWords(codeName) {
+    switch (str(codeName)) {
+    case "SetNotAllowed": return "this observer set is not allowed for the app on LEZ"
+    case "Paused": return "paused on LEZ"
+    case "NotConfigured": return "the consumer is not configured on LEZ"
+    case "NoAgreement": return "LEZ has no consumer agreement for this payment"
+    case "AgreementMismatch": return "the statement differs from the consumer agreement"
+    case "AlreadyPublished": return "another statement was published for this agreement; the evidence is kept"
+    case "OutputAlreadyAttested": return "this Monero output was already attested for another agreement"
+    case "AlreadyConsumed": return "another statement was consumed for this agreement"
+    case "Expired": return "expired on LEZ"
+    case "PayerUnderfunded": return "the relayer's account cannot pay the fee"
+    case "AgreementBlocked": return "blocked by the operator after review; will not be consumed"
+    case "AddressNotWithheld": return "this coordinator handed out the address before LEZ"
+    }
+    return str(codeName)
+}
+
+// "paused on LEZ (Paused)"; "" without a code name.
+function refusalText(codeName) {
+    var name = str(codeName)
+    if (name.length === 0)
+        return ""
+    var words = refusalWords(name)
+    return words === name ? name : words + " (" + name + ")"
+}
+
+// LEZ-PROGRAMS 7.5's "shown as", for a step whose `shown_as` is missing.
+function lezShownAs(which, step) {
+    var block = step.block
+    var name = step.code_name
+    switch (step.stage) {
+    case "":
+    case "not_submitted":
+        return which === "consume" ? "not consumed yet" : (which === "agreement" ? "not created on LEZ yet" : "not published yet")
+    case "refused_locally": return "refused before sending: " + name
+    case "blocked": return "blocked by the operator after review; will not be consumed"
+    case "refused_in_simulation": return "LEZ would refuse: " + name
+    case "submitted": return "sent, not confirmed"
+    case "included": return "in block " + block + ", checking"
+    case "reverted": return "LEZ refused it in block " + block + "; fee paid"
+    case "dropped": return "not picked up; will retry"
+    case "published":
+    case "consumed":
+    case "applied":
+        return "accepted by LEZ (one sequencer on this Mac), block " + block
+    case "already_published":
+    case "already_consumed":
+    case "already_applied":
+        return "already accepted by LEZ (one sequencer on this Mac)"
+    case "transitional": return "blocks are landing; reading again"
+    case "lez_error": return "LEZ answered something impossible"
+    case "unknown": return "sequencer: unknown"
+    case "error": return "error"
+    }
+    return name.length > 0 ? name : step.stage
+}
+
+// One LEZ step of an agreement as the view draws it. `which` is "agreement",
+// "publish" or "consume". Answers { which, reached, stage, done, tone, text,
+// refusal, code_name, tx, tx_short, block, depth, depth_text, fee, fee_text,
+// can_send, running, act }:
+// - done: the record read back (the step is complete), whatever the sequencer;
+// - tone: "ok" (green) only for a readback with the sequencer ok; "busy" while
+//   on its way; "warn" for "sequencer: unknown" and refusals that may pass
+//   later; "bad" (red) for a permanent refusal, `blocked` and `lez_error`;
+//   "neutral" otherwise, and for a readback while the sequencer is down.
+function lezStep(a, state, which) {
+    var st = a && a.lez ? a.lez[which] : null
+    var empty = parseLezStep({})
+    var step = st || empty
+    var sequencer = sequencerOf(state)
+    var readback = READBACK_OF[which] || []
+    var reached
+    if (which === "agreement")
+        reached = true
+    else if (which === "publish")
+        reached = !!(a && a.package && a.package.verified)
+    else
+        reached = !!(a && a.package && a.package.verified && a.lez && a.lez.publish
+                     && READBACK_OF.publish.indexOf(a.lez.publish.stage) >= 0)
+    var out = {
+        which: which,
+        reached: reached,
+        stage: step.stage,
+        done: reached && readback.indexOf(step.stage) >= 0,
+        tone: "neutral",
+        text: "",
+        refusal: refusalText(step.code_name),
+        code_name: step.code_name,
+        tx: step.tx,
+        tx_short: shortId(step.tx),
+        block: step.block,
+        depth: step.depth,
+        depth_text: step.depth.length > 0 ? step.depth + (step.depth === "1" ? " block deep" : " blocks deep") : "",
+        fee: step.fee,
+        fee_text: step.fee.length > 0 ? "fee " + step.fee + (step.refund.length > 0 ? ", refund " + step.refund : "") : "",
+        can_send: step.can_send,
+        running: step.running,
+        act: step.act
+    }
+    if (!reached)
+        return out
+    var shown = step.shown_as.length > 0 ? step.shown_as : lezShownAs(which, step)
+    if (sequencer === "unknown" || step.stage === "unknown") {
+        out.tone = "warn"
+        out.text = "sequencer: unknown"
+    } else if (out.done && which === "agreement" && agreementRejected(a)) {
+        // LEZ holds the record, but this app failed the agreement before any
+        // payment (APP 4 create step 4, or the observers): never green.
+        out.tone = "neutral"
+        out.text = "read back from LEZ, but rejected by this app"
+    } else if (out.done) {
+        if (sequencer === "down") {
+            out.tone = "neutral"
+            out.text = "accepted by LEZ" + (step.block.length > 0 ? " at block " + step.block : "")
+                     + "; last read at height " + (a.lez.read_at_height || "?") + "; sequencer stopped"
+        } else {
+            out.tone = "ok"
+            out.text = shown
+        }
+    } else if (step.running || LEZ_BUSY.indexOf(step.stage) >= 0) {
+        out.tone = "busy"
+        out.text = step.running && step.stage === "not_submitted" ? "sending" : shown
+    } else if (step.stage === "blocked" || step.stage === "lez_error") {
+        out.tone = "bad"
+        out.text = shown
+    } else if (step.stage === "" || step.stage === "not_submitted") {
+        out.tone = "neutral"
+        out.text = shown
+    } else {
+        // refused_locally, refused_in_simulation, reverted, error and any
+        // stage the view does not know: red unless another request may help.
+        out.tone = step.can_send ? "warn" : "bad"
+        out.text = shown
+    }
+    return out
+}
+
+// The agreement failed (or was closed after failing) before any payment while
+// its consumer agreement reads back from LEZ: this app rejected the record
+// (APP 4 create step 4) or the observers refused it. Its LEZ row is not green
+// (review-app M3).
+function agreementRejected(a) {
+    if (!a || reached(a) !== 0)
+        return false
+    return a.stage === "failed" || (a.stage === "closed" && closedFailure(a))
+}
+
+// ----------------------------------------------------------- header badges
+
+// { text, tone } for the mode badge.
+function modeBadge(state) {
+    if (state.mode === "dev")
+        return { text: "DEV · REGTEST", tone: "neutral" }
+    if (state.mode === "stagenet")
+        return { text: "STAGENET", tone: "neutral" }
+    return { text: "MODE UNKNOWN", tone: "neutral" }
+}
+
+// { visible, text, tone }: shown, in the error colour, whenever state says
+// "fake": true.
+function fakeBadge(state) {
+    return { visible: state.fake === true, text: FAKE_BADGE, tone: "bad" }
+}
+
+// { visible, text, tone }: shown, in the error colour, whenever lez.app_paused
+// (the admin paused publication for the app; every Publish would end Paused).
+function appPausedBadge(state) {
+    return { visible: !!(state.lez && state.lez.app_paused), text: APP_PAUSED_BADGE, tone: "bad" }
+}
+
+// { visible, text, tone }: shown, in the error colour, whenever
+// lez.consumer.paused.
+function lezPausedBadge(state) {
+    return { visible: !!(state.lez && state.lez.consumer.paused), text: PAUSED_BADGE, tone: "bad" }
+}
+
+function setComplete(lez) {
+    return lez.set.registered && lez.set.allowed && lez.set.in_consumer
+}
+
+// The LEZ state badge: exactly one of, in this order (spec section 6):
+// LEZ SETTING UP, SEQUENCER UNKNOWN, SEQUENCER STOPPED, LEZ SETUP FAILED,
+// SET NOT REGISTERED, SEQUENCER OK. Answers { key, text, tone }.
+// Cases the spec's list does not name: no LEZ state yet reads as unknown;
+// stagenet not ready with the sequencer ok reads as SET NOT REGISTERED; dev not
+// ready with the sequencer ok reads as LEZ SETTING UP (setup still to run).
+function lezStateBadge(state) {
+    var lez = state.lez
+    if (lez && lez.setup.phase === "running")
+        return { key: "setting_up", text: "LEZ SETTING UP", tone: "busy" }
+    if (!lez || lez.sequencer === "unknown")
+        return { key: "unknown", text: "SEQUENCER UNKNOWN", tone: "bad" }
+    if (lez.sequencer === "down")
+        return { key: "stopped", text: "SEQUENCER STOPPED", tone: "neutral" }
+    if (lez.setup.phase === "failed")
+        return { key: "setup_failed", text: "LEZ SETUP FAILED", tone: "bad" }
+    var stagenet = lez.deployment === "stagenet" || (lez.deployment === "" && state.mode === "stagenet")
+    if (stagenet && !setComplete(lez))
+        return { key: "not_registered", text: "SET NOT REGISTERED", tone: "warn" }
+    if (lez.ready)
+        return { key: "ok", text: "SEQUENCER OK", tone: "ok" }
+    if (stagenet)
+        return { key: "not_registered", text: "SET NOT REGISTERED", tone: "warn" }
+    return { key: "setting_up", text: "LEZ SETTING UP", tone: "busy" }
+}
+
+// ------------------------------------------------------- Create and actions
+
+// { enabled, reason }: Create only while lez.ready (and the stack runs);
+// otherwise the reason, in the badge's order of precedence.
+function createGate(state) {
+    var badge = lezStateBadge(state)
+    var reason = ""
+    switch (badge.key) {
+    case "setting_up": reason = "LEZ is setting up"; break
+    case "unknown": reason = "sequencer: unknown"; break
+    case "stopped": reason = "the sequencer is stopped"; break
+    case "setup_failed": reason = "LEZ setup failed: try it again"; break
+    case "not_registered": reason = "register the observer set on LEZ first"; break
+    }
+    if (reason.length === 0 && !stackRunning(state))
+        reason = "start the stack first"
+    if (reason.length === 0 && !(state.lez && state.lez.ready))
+        reason = "LEZ is setting up"
+    return { enabled: reason.length === 0, reason: reason }
+}
+
+// xmrToAtomic(), also capped by the consumer's max_amount_atomic when LEZ
+// reports one below 10 XMR.
+function createAmount(text, state) {
+    var r = xmrToAtomic(text)
+    var cap = state && state.lez ? state.lez.consumer.max_amount_atomic : ""
+    if (r.ok && cap.length > 0 && compareDecimal(r.atomic, cap) > 0)
+        return { ok: false, empty: false, atomic: "",
+                 error: "At most " + shortXmr(atomicToXmr(cap)) + " XMR: that is the consumer's cap on LEZ." }
+    return r
+}
+
+function lezAgreementApplied(a) {
+    return !!(a.lez && a.lez.agreement && READBACK_OF.agreement.indexOf(a.lez.agreement.stage) >= 0)
+}
+
+function marked(a) {
+    return !!(a.marks && (a.marks.suspect_reorg || a.marks.equivocation))
+}
+
+// "Payment uncertain": an intent without an outcome. Shown in the warning
+// colour, "checking the funder's wallet for this payment", without Pay.
+function paymentUncertain(a) {
+    return !!(a.pay && a.pay.state === "uncertain")
+}
+
+// Whether Pay is offered at all (spec section 4, Payments): the stack runs,
+// the stage is bootstrapped, the agreement read back from LEZ, and no payment
+// was revealed, intended, sent or left uncertain. Never for failed or closed.
+function payVisible(a, state) {
+    if (!stackRunning(state) || PAY_STAGES.indexOf(a.stage) < 0)
+        return false
+    if (!lezAgreementApplied(a))
+        return false
+    var pay = a.pay ? a.pay.state : "none"
+    return PAY_OPEN.indexOf(pay) >= 0
+}
+
+function canPay(a, state) {
+    if (!payVisible(a, state))
+        return false
+    if (state.mode === "dev")
+        return true
+    return state.mode === "stagenet" && state.stack.funder !== null && state.stack.funder.ok_to_pay
+}
+
+// Stagenet only: regtest addresses use mainnet prefixes, so dev mode never
+// shows one (spec section 4). Again after a reveal; never while a payment
+// from the funder is intended, sent or uncertain.
+function canReveal(a, state) {
+    if (state.mode !== "stagenet" || !stackRunning(state) || PAYABLE.indexOf(a.stage) < 0)
+        return false
+    if (!lezAgreementApplied(a))
+        return false
+    var pay = a.pay ? a.pay.state : "none"
+    return pay === "none" || pay === "failed" || pay === "external"
+}
+
+// "Publish on LEZ": while the publish stage's can_send, the package verified,
+// LEZ ready, no mark and nothing running.
+function canPublish(a, state) {
+    var p = lezStep(a, state, "publish")
+    return stackRunning(state) && p.reached && !p.done && p.can_send && !p.running
+        && !!(state.lez && state.lez.ready) && !(state.lez && state.lez.app_paused) && !marked(a)
+}
+
+// "Consume": while the consume stage's can_send, Publish done, the sequencer
+// ok, consumption not paused, no mark and nothing running.
+function canConsume(a, state) {
+    var c = lezStep(a, state, "consume")
+    return stackRunning(state) && c.reached && !c.done && c.can_send && !c.running
+        && sequencerOf(state) === "ok" && !(state.lez && state.lez.consumer.paused) && !marked(a)
+        && pauseOpen(state).length === 0
+}
+
+// The marked agreements, not closed, whose pause is not applied yet:
+// `requested` or `failed`. While any is open, Consume is held for every
+// agreement, because consumption may not be paused on LEZ (review-app M7).
+// The app never sends a failed pause again; the operator runs it from a
+// terminal, and closing the marked agreement releases the hold.
+function pauseOpen(state) {
+    return list(state.agreements).filter(function (a) {
+        return marked(a) && a.stage !== "closed" && (a.marks.pause === "requested" || a.marks.pause === "failed")
+    })
+}
+
+// The marked agreements whose pause failed (`marks.pause` `failed`).
+function pauseFailed(state) {
+    return pauseOpen(state).filter(function (a) { return a.marks.pause === "failed" })
+}
+
+// The exact command that pauses consumption for one marked agreement, as text
+// to copy (section 4's reorg and equivocation rule), run from the alpha
+// folder. Stagenet only: dev's deployment lives in the app's data folder, a
+// path the view never shows; there, Stop and Start dev over reset it.
+function pauseCommand(a, state) {
+    if (!a || state.mode !== "stagenet")
+        return ""
+    var reason = (a.marks.equivocation ? "EQUIVOCATION " : "SUSPECT_REORG ") + a.agreement_id.slice(0, 16)
+    return "xmr-lez-admin consumer-pause --deployment stagenet --app-id xmr-attestation-pilot-alpha --reason \""
+        + reason + "\""
+}
+
+// "Read LEZ again": whenever the stack runs.
+function canReadLez(state) {
+    return stackRunning(state)
+}
+
+// "Pre-checked here" (the package) and "Accepted by LEZ" (the readback) are
+// two separate lines; "" when there is nothing to say.
+function precheckedLine(a) {
+    return a.package && a.package.verified
+        ? "Pre-checked here: " + a.package.approvals + " observer approvals verified on this Mac" : ""
+}
+
+// Only a readback under an ok sequencer says "Accepted by LEZ". Under
+// `unknown` the identity check failed, so the record may not be LEZ's: no
+// success is claimed. Under `down` it is what was last read (review-app M4).
+function acceptedLine(a, state) {
+    var p = lezStep(a, state, "publish")
+    if (!p.done)
+        return ""
+    var seq = sequencerOf(state)
+    var block = p.block.length > 0 ? " at block " + p.block : ""
+    if (seq === "unknown" || p.stage === "unknown")
+        return "Last read: the publish record" + block + "; sequencer: unknown (not confirmed)"
+    if (seq === "down")
+        return "Last read: published" + block + "; last read at height " + (a.lez.read_at_height || "?")
+            + "; sequencer stopped"
+    if (p.tone !== "ok")
+        return ""
+    return "Accepted by LEZ" + (p.block.length > 0 ? " in block " + p.block : "")
+        + (p.depth_text.length > 0 ? ", " + p.depth_text : "")
+}
+
+// The "Workflow completed on LEZ" panel, or null before the consume readback.
+function consumedPanel(a, state) {
+    var c = lezStep(a, state, "consume")
+    if (!c.done)
+        return null
+    var act = c.act || parseLezStep({ act: {} }).act
+    var block = c.block || act.completed_at_lez_height || "?"
+    var seq = sequencerOf(state)
+    var title = "Workflow completed on LEZ"
+    var text = "C wrote its valueless 'workflow completed' record for this agreement in block "
+             + block + ". No token was minted, and nothing can be redeemed."
+    if (seq === "unknown" || c.stage === "unknown") {
+        // No success under unknown (APP 4): only what was last read.
+        title = "Not confirmed: sequencer unknown"
+        text = "Last read: C's record at block " + block + "; sequencer: unknown (not confirmed)."
+    } else if (seq === "down") {
+        title = "Workflow completed on LEZ, as last read"
+        text = "Last read at height " + (a.lez.read_at_height || "?") + ": C's valueless 'workflow completed' "
+             + "record for this agreement in block " + block + "; sequencer stopped. "
+             + "No token was minted, and nothing can be redeemed."
+    }
+    return {
+        title: title,
+        text: text,
+        action_reference: act.action_reference,
+        action_reference_short: shortId(act.action_reference),
+        beneficiary: "the admin account",
+        beneficiary_id: act.beneficiary,
+        beneficiary_short: shortId(act.beneficiary),
+        statement_hash: act.statement_hash,
+        statement_hash_short: shortId(act.statement_hash),
+        depth_text: c.depth_text,
+        confirmed: c.tone === "ok"
+    }
+}
+
+// The lines under a SUSPECT_REORG or equivocation alert, [] without a mark.
+function markLines(a) {
+    if (!marked(a))
+        return []
+    var lines = ["Publish and Consume are off for this agreement"]
+    if (a.marks.pause === "applied")
+        lines.push("consumption is paused for the app")
+    else if (a.marks.pause === "failed") {
+        // Section 6's words, then what they mean: the app never sends it
+        // again, and the exact command is on the environment card (M7).
+        lines.push("the pause failed: run it from a terminal")
+        lines.push("consumption is NOT paused")
+    }
+    else if (a.marks.pause === "requested")
+        lines.push("pausing consumption for the app")
+    return lines
+}
+
+// ------------------------------------------------------ environment: LEZ
+
+// Dev setup steps: [{ step, status: "done"|"busy"|"failed"|"pending",
+// code_name }].
+function lezSetupSteps(state) {
+    var lez = state.lez
+    var phase = lez ? lez.setup.phase : "not_started"
+    var current = lez ? LEZ_SETUP_STEPS.indexOf(lez.setup.step) : -1
+    return LEZ_SETUP_STEPS.map(function (name, i) {
+        var status = "pending"
+        if (phase === "done")
+            status = "done"
+        else if ((phase === "running" || phase === "failed") && current >= 0)
+            status = i < current ? "done" : (i === current ? (phase === "running" ? "busy" : "failed") : "pending")
+        return { step: name, status: status, code_name: status === "failed" ? lez.setup.code_name : "" }
+    })
+}
+
+// Dev: "Try again" after a failed setup (lez_setup).
+function canRetrySetup(state) {
+    return state.mode === "dev" && stackRunning(state) && !!state.lez && state.lez.setup.phase === "failed"
+}
+
+// Stagenet: "Register on LEZ" while the set is not registered, allowed and in
+// the consumer; needs the stack running and the sequencer ok.
+function canRegister(state) {
+    return state.mode === "stagenet" && stackRunning(state) && !!state.lez
+        && state.lez.sequencer === "ok" && state.lez.setup.phase !== "running" && !setComplete(state.lez)
+}
+
+// Dev: "Start dev over" only while the stack is stopped.
+function canResetDev(state) {
+    return state.mode === "dev" && state.stack.phase === "stopped"
+}
+
+// ---------------------------------------------------------- observer words
+
+var WAIT_PAYMENT = ["TxNotFound", "TxInPool"]
+var CANT_CHECK = ["DaemonUnreachable", "DaemonError", "DaemonUntrusted", "DaemonNotSynced", "StaleTip",
+                  "DaemonBehind", "OutputLocked", "DepositBlockMismatch", "DepositViewMismatch",
+                  "WalletSyncing", "WalletDaemonMismatch", "WalletUnavailable", "DaemonDisagreement",
+                  "CrossCheckUnavailable", "StorageError", "SigningFailed", "RandomnessUnavailable"]
+var MISMATCH = ["NotPaidToAgreement", "WrongAmount", "AmbiguousOutputs", "Coinbase", "NonZeroUnlockTime",
+                "OutputIndexOutOfRange", "RestoreHeightAboveDeposit", "DoubleSpendSeen"]
+var MISCONFIGURED = ["WrongNetwork", "WrongChain", "UnsupportedHardFork"]
+var ALARM = ["Equivocation", "CandidateLocked", "SuspectReorg", "SUSPECT_REORG"]
+
+// "retryable Shallow" -> "Shallow"; "signed" -> "".
+function reason(reply) {
+    var parts = str(reply).trim().split(/\s+/)
+    return parts.length > 1 ? parts[1] : ""
+}
+
+// The contract's plain words for a reply (spec section 4). The pilot sends
+// them as `friendly`; this is what the view says when it does not.
+function friendlyReply(reply, confirmations, k) {
+    var r = str(reply).trim()
+    var why = reason(r)
+    if (r.length === 0)
+        return "no answer yet"
+    if (r === "signed")
+        return "signed"
+    if (r === "accepted")
+        return "accepted the agreement"
+    if (WAIT_PAYMENT.indexOf(why) >= 0)
+        return "waiting for the payment to be mined"
+    if (why === "Shallow")
+        return Math.max(0, confirmations) + " of " + k + " confirmations"
+    if (CANT_CHECK.indexOf(why) >= 0 || r.indexOf("unreachable") === 0)
+        return "can't check right now (retrying)"
+    if (MISMATCH.indexOf(why) >= 0)
+        return "this payment doesn't match the agreement"
+    if (MISCONFIGURED.indexOf(why) >= 0)
+        return "observer misconfigured"
+    if (ALARM.indexOf(why) >= 0 || r.indexOf("SUSPECT_REORG") >= 0)
+        return "conflict: the operator must look at this observer"
+    return r
+}
+
+// "ok", "wait" (amber: retrying or not answered yet), "bad" (a refusal) or
+// "alarm" (equivocation, a locked candidate, a suspected reorg: red alert).
+function replyTone(reply) {
+    var r = str(reply).trim()
+    var why = reason(r)
+    if (ALARM.indexOf(why) >= 0 || r.indexOf("SUSPECT_REORG") >= 0)
+        return "alarm"
+    if (r === "signed" || r === "accepted")
+        return "ok"
+    if (r.indexOf("rejected") === 0 || r.indexOf("signed, but") === 0)
+        return "bad"
+    return "wait"
+}
+
+function healthTone(health) {
+    var h = str(health).trim()
+    if (h === "ok")
+        return "ok"
+    if (h.indexOf("rejected") === 0)
+        return "bad"
+    if (h.length === 0)
+        return "neutral"
+    return "wait"
+}
+
+// -------------------------------------------------------------- what can be done
+
+function stackRunning(state) {
+    return state.stack.phase === "running"
+}
+
+function canClose(a, state) {
+    return stackRunning(state) && a.stage !== "closed"
+}
+
+// ---------------------------------------------------------------- display
+
+// "1a2b3c4d…5e6f7a" for a long hex string; short ones unchanged.
+function shortHex(hex) {
+    var s = str(hex)
+    return s.length > 16 ? s.slice(0, 8) + "…" + s.slice(-6) : s
+}
+
+// An id shortened as "abcd…wxyz" (spec section 6: the zone id, program and
+// account ids, tx hashes, action references, statement hashes). Only hex or
+// base58 ids are shortened; anything else (a path, free text) gives "".
+function shortId(id) {
+    var s = idText(id)
+    return s.length > 10 ? s.slice(0, 4) + "…" + s.slice(-4) : s
+}
+
+// --------------------------------------------------------------------- QR
+
+// The dark runs of a QR matrix {size, rows: ["0101…", …]}, so the view draws
+// a rectangle per run rather than per module (no Canvas, no image: Basecamp's
+// QML sandbox has neither for a plugin). null when the matrix is malformed.
+function qrRuns(qr) {
+    var q = obj(qr)
+    if (!q)
+        return null
+    var size = num(q.size)
+    var rows = list(q.rows)
+    if (size < 21 || size > 177 || rows.length !== size)
+        return null
+    var runs = []
+    for (var r = 0; r < size; ++r) {
+        var row = rows[r]
+        if (typeof row !== "string" || row.length !== size || !/^[01]+$/.test(row))
+            return null
+        var c = 0
+        while (c < size) {
+            if (row.charAt(c) === "1") {
+                var start = c
+                while (c < size && row.charAt(c) === "1")
+                    ++c
+                runs.push({ r: r, c: start, n: c - start })
+            } else {
+                ++c
+            }
+        }
+    }
+    return { size: size, runs: runs }
+}
+
+// The reveal_payment reply, checked: { ok, error, address, amount_xmr,
+// amount_atomic, uri, qr }. Kept only by the open panel.
+function parsePayment(json) {
+    var raw
+    try {
+        raw = obj(JSON.parse(str(json)))
+    } catch (e) {
+        raw = null
+    }
+    if (!raw)
+        return { ok: false, error: "The pilot's answer could not be read." }
+    if (str(raw.error).length > 0)
+        return { ok: false, error: str(raw.error) }
+    var p = {
+        ok: true,
+        error: "",
+        address: str(raw.address),
+        amount_xmr: str(raw.amount_xmr),
+        amount_atomic: digits(raw.amount_atomic),
+        uri: str(raw.uri),
+        qr: qrRuns(raw.qr)
+    }
+    if (p.address.length === 0 || p.amount_xmr.length === 0 || p.uri.indexOf("monero:") !== 0)
+        return { ok: false, error: "The pilot's payment details are incomplete." }
+    return p
+}

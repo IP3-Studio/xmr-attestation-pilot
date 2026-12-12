@@ -1,0 +1,20 @@
+pinned the API of observer-1 at 127.0.0.1:18671  sha256 f12d463f7c1e33a055b7f7856b6c991635ffbfca8bc3990fdb9d7bc25eecca6a
+pinned the API of observer-2 at 127.0.0.1:18672  sha256 d845f9aa4622e3edcfd1e737cb83405d9f0be4aede83ffc97fdd29888899d373
+pinned the API of observer-3 at 127.0.0.1:18673  sha256 02d3332ee525feae61439e2e0e1d8ed888f8755a65711288db416da1779cf383
+pinned the API of observer-4 at 127.0.0.1:18674  sha256 db2dcee39431168ca18f9d9505146576e16ed2c67fd01654e972ac21a2a33a8b
+pinned the API of observer-5 at 127.0.0.1:18675  sha256 310c5c18f8cd99051763147c120b33df99c8d775c5bf4361882028d4efeb6f3c
+upgraded <repo>/run/stagenet/coordinator/coordinator.json to the pinned observer API
+already set up: <repo>/run/stagenet
+Alpha limits: all observers and the coordinator run on this Mac as one user; each observer trusts its nodes' operators for chain facts; two cooperating operators (monerodevs and boldsuck) control both nodes of three observers. This run shows the mechanics, not independent observation.
+observer-1: ok                           main monerodevs-1 at 2268165, cross-check boldsuck at 2268165
+observer-2: ok                           main monerodevs-2 at 2268165, cross-check kernal at 2268165
+observer-3: ok                           main monerodevs-3 at 2268165, cross-check boldsuck at 2268165
+observer-4: ok                           main boldsuck at 2268165, cross-check monerodevs-1 at 2268165
+observer-5: ok                           main kernal at 2268165, cross-check monerodevs-2 at 2268165
+bootstrap: {'observer-1': 'ok', 'observer-2': 'ok', 'observer-3': 'ok', 'observer-4': 'ok', 'observer-5': 'ok'}
+probe transaction af656e1fefb6e560ac53f7fdd63d3cab938aaa63fc3424c84097a985d4985251 at height 2268153 (not paid to the agreement)
+candidate: {'observer-1': 'ok', 'observer-2': 'ok', 'observer-3': 'ok', 'observer-4': 'ok', 'observer-5': 'ok'}
+attest round 1: {"observer-1": "rejected NotPaidToAgreement", "observer-2": "rejected NotPaidToAgreement", "observer-3": "rejected NotPaidToAgreement", "observer-4": "rejected NotPaidToAgreement", "observer-5": "rejected NotPaidToAgreement"}
+final answers: {"observer-1": "rejected NotPaidToAgreement", "observer-2": "rejected NotPaidToAgreement", "observer-3": "rejected NotPaidToAgreement", "observer-4": "rejected NotPaidToAgreement", "observer-5": "rejected NotPaidToAgreement"}
+DRY RUN PASS: all five observers read the chain and their wallets over pinned TLS and refused an output not paid to the agreement
+exit=0

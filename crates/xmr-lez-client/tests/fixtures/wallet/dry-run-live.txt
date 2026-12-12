@@ -1,0 +1,10 @@
+Dry run: nothing sent
+  fee payer:        GZcxQF3zou131tLBXDoDi7wXkNSeuDb6BQwohEKWgaZe
+  declared gas:     10000000
+  metered cycles:   10000000
+  wire bytes:       474
+  base fees:        exec 8 / stor 8 (height 3)
+  fee at head:      80003792 (tip 0)
+  reserve at head:  80003792 (max fee 130006162)
+  signer authority: none
+  action REVERTS:   Failed to execute program: Guest panicked: message must decode from borsh: Custom { kind: InvalidData, error: "Unexpected variant tag: 255" } (fee is still charged)

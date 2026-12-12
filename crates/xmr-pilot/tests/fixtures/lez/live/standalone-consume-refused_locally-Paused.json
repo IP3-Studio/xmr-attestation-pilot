@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[276]",
+ "stdout": {
+  "agreement_id": "10bd3285905faf83522ed7d8fc544a19c334bb4fabbd89fd2a289daeed44cc5b",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 54,
+  "code_name": "Paused",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "consumption is paused for this app (CFG.paused)",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: Paused",
+  "stage": "refused_locally",
+  "statement_hash": "ca2178d3aba6d2c3f5be0a6ca82788d4a818767bc7532baa254b76dfec616576"
+ }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "xmr-lez-guest"
+version = "0.1.0"
+description = "The two LEZ guests: P (xmr_attest) and C (xmr_consumer), thin wrappers over xmr-lez-logic"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "xmr_attest"
+path = "src/bin/xmr_attest.rs"
+
+[[bin]]
+name = "xmr_consumer"
+path = "src/bin/xmr_consumer.rs"
+
+[dependencies]
+lee_core.workspace = true
+xmr-lez-logic.workspace = true
+xmr-attest-protocol.workspace = true
+risc0-zkvm.workspace = true

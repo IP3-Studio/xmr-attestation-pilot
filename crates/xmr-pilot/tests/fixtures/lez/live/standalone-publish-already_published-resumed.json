@@ -1,0 +1,37 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[225]",
+ "stdout": {
+  "agreement_id": "04adea1dd9c1c784d01cbf50f17fda6b9837ead734bea74ede83061311e85930",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "block": "148",
+  "command": "publish",
+  "deployment": "it-final-a",
+  "detail": "the receipt failed but the state holds: another submission won",
+  "fee": {
+   "fee_base": "141832",
+   "gas_exec": "16424",
+   "gas_stor": "1305",
+   "refund": "10594160",
+   "tip": "0"
+  },
+  "op": "Publish",
+  "record": {
+   "agreement_id": "04adea1dd9c1c784d01cbf50f17fda6b9837ead734bea74ede83061311e85930",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "approval_count": 3,
+   "not_after_lez_height": "100000000",
+   "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+   "protocol_version": "xmr-lez-attestation-pilot/0.1",
+   "published_at_lez_height": "148",
+   "statement_hash": "1cd4b2ac40f05188cfdaca6f1e18d275bc48d1fec003b6f034b14ce7a7ee9658",
+   "threshold": 3
+  },
+  "resumed": true,
+  "sequencer": "ok",
+  "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+  "stage": "already_published",
+  "statement_hash": "1cd4b2ac40f05188cfdaca6f1e18d275bc48d1fec003b6f034b14ce7a7ee9658",
+  "tx": "38d21ba9c7af4ef261b818fd056dd221614f0fc9c8b8b9b8cf3965aff44b036e"
+ }
+}

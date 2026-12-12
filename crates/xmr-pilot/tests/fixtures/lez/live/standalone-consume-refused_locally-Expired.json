@@ -1,0 +1,25 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[113]",
+ "stdout": {
+  "action_reference": "915d940130135f62d5f30941efa847470ed768db70baf0df77a01d1eb8014d01",
+  "agreement_id": "6e121a983b65bf02163def9379a26d881aed2d04593fe2527978f87970cca711",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 52,
+  "code_name": "Expired",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "the earliest block is 99 and the margin 3, past not_after_lez_height 98",
+  "expiry": {
+   "earliest_block": "99",
+   "last_block": "98",
+   "margin": "3",
+   "not_after_lez_height": "98"
+  },
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: Expired",
+  "stage": "refused_locally",
+  "statement_hash": "85cf7819685322830eafb0ec65007d679e325c6a08bec94897ff943cb1bb1880"
+ }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "xmr_attest_lez_bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# LEZ v0.4.1 (commit 347821138182b9daf09b5a8472ef003d959f51b2), checked out by ../../setup-lez.sh.
+lee = { path = "../../lez-src/lee/state_machine" }
+lee_core = { path = "../../lez-src/lee/state_machine/core", features = ["host"] }
+fee_core = { path = "../../lez-src/lez/programs/fee/core" }
+program_loader_core = { path = "../../lez-src/lee/program_loader" }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "client"] }
+borsh = { version = "1.5.7", features = ["derive"] }
+serde_json = "1"
+xmr-attest-protocol = { path = "../../../../crates/xmr-attest-protocol" }
+# LEZ v0.4.1 pins these two (lez-src/Cargo.toml): attach the kernel the way LEZ does.
+risc0-binfmt = "=3.0.6"
+risc0-zkos-v1compat = "=2.2.3"
+
+[features]
+# LEZ's sequencer Docker image builds with `prove` (in-process executor,
+# lee/state_machine/src/program/image_cache/mod.rs); the Justfile's standalone
+# sequencer builds without it (r0vm subprocess). Both are measured if built.
+prove = ["lee/prove", "risc0-zkvm/prove"]

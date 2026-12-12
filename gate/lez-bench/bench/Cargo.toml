@@ -1,0 +1,16 @@
+# Host side of the Phase B LEZ gate bench: runs the guest in ./guest
+# through LEZ v0.4.1's own public-execution path (lee::ValidatedStateDiff).
+# The guest is its own workspace (guest/Cargo.toml), built by ../build-guest.sh, so that it gets
+# exactly LEZ's [patch.crates-io] plus RISC Zero's k256 fork.
+[workspace]
+resolver = "3"
+members = ["host"]
+exclude = ["guest", "guest-sha2", "guest-plain-k256"]
+
+# LEZ v0.4.1's own patches (lez-src/Cargo.toml [patch.crates-io]), at the same
+# commits, vendored by ../setup-lez.sh and patched in by path because the
+# sandbox stops cargo checking git dependencies out into the shared CARGO_HOME.
+[patch.crates-io]
+keccak = { path = "../vendor/sponges/keccak" }                      # logos-blockchain/sponges 3a56e997
+curve25519-dalek = { path = "../vendor/curve25519-dalek/curve25519-dalek" } # risc0/curve25519-dalek 385adda1
+crypto-bigint = { path = "../vendor/crypto-bigint" }                # risc0/RustCrypto-crypto-bigint 3ab63a6f

@@ -1,0 +1,1369 @@
+#!/usr/bin/env python3
+"""A scripted stand-in for xmr-pilot, for the app's tests (protocol 2).
+
+    xmr-pilot-fake serve --data DIR --alpha DIR
+
+It speaks the protocol of spec/APP-v1-alpha.md section 4, draft 3: hello with
+protocol 2 and "fake": true, one reply per command, state, notice and children
+events, at most four state events a second. It keeps a believable state, LEZ
+included, but runs no Monero or LEZ program, and writes nothing outside DIR
+(it only reads the control file). Blocks, payments, observer replies, the
+package and every LEZ step are scripted. The app selects it with XMR_PILOT_BIN.
+
+By default every agreement runs through: create-agreement reads back on LEZ,
+the observers accept, Pay pays, ten confirmations, three approvals and a
+package pre-checked here; then lez_publish and lez_consume each move through
+submitted and included to published and consumed.
+
+Scripted amounts (section 8):
+  0.404 XMR          create-agreement refused AddressNotWithheld; failed
+  0.503              publish refused_locally SetNotAllowed, can_send true
+  0.555              publish dropped, sent again, then published
+  0.777              the sequencer turns unknown during publish, then ok,
+                     and published reads back
+  0.82               consume blocked (AgreementBlocked)
+  0.88               SUSPECT_REORG after the package; consumption paused
+  0.89               publish AlreadyPublished (equivocation); consumption paused
+  0.606              the payment becomes uncertain, then found (sent)
+  0.666              the payment does not match; every observer refuses it
+  0.999999999999     the first create crashes the fake (exit 70), once per
+                     data folder
+
+Knobs (environment; with XMR_FAKE_CONTROL=<file> also that JSON object,
+re-read every 250 ms; a key in the file wins over the environment, and a
+knob acts when its value changes):
+  XMR_FAKE_LEZ=ok|down|unknown|setting_up|setup_failed|not_registered
+  XMR_FAKE_LEZ_LEDGER=elsewhere  stagenet lez_setup refused SetRegisteredElsewhere
+  XMR_FAKE_LEZ_PAUSED=1|0        consumption paused (0: the operator unpaused)
+  XMR_FAKE_MODE=dev|stagenet     the mode (at start; later it stops the stack
+                                 and switches)
+  XMR_FAKE_FUNDER_ATOMIC=<n>     the stagenet funder's unlocked balance
+  XMR_FAKE_PAUSE_FAIL=1          the app's consumer-pause after a mark fails
+                                 (marks.pause "failed"; consumption stays open)
+
+Knobs for the backend's native tests (environment only):
+  XMR_FAKE_TICK=<s>            one scripted step (default 0.2)
+  XMR_FAKE_PROTOCOL=<n>        the protocol number said in hello
+  XMR_FAKE_NO_HELLO=1          never say hello
+  XMR_FAKE_FIRST_LINE=garbage  say something that is not JSON first
+  XMR_FAKE_CRASH_TIMES=<n>     exit 70 right after hello on the first n starts
+  XMR_FAKE_IGNORE_SHUTDOWN=1   ignore shutdown and end of input; start a
+                               grandchild in the same process group
+  XMR_FAKE_IGNORE_CMD=<cmd>    never answer that command
+  XMR_FAKE_CHILD_STAYS=1       the started stack's child outlives the fake
+                               (otherwise it exits within a second of it)
+  XMR_FAKE_DUMP=1              write fake-dump.json: argv, cwd, environment,
+                               session and process group
+  XMR_FAKE_NOTICE_HOME=1       send a notice and a stderr line naming $HOME
+  XMR_FAKE_LONG_LINE=<bytes>   write one stdout line that long after hello
+  XMR_FAKE_LONG_STDERR=1       write one 70 KiB stderr line ending in a path
+"""
+import hashlib
+import json
+import os
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+PROTOCOL = 2
+VERSION = "0.2.0-fake"
+APP_ID = "xmr-attestation-pilot-alpha"
+K = 10
+ATOMIC_PER_XMR = 10 ** 12
+MAX_ATOMIC = 10 * ATOMIC_PER_XMR
+FEE_ATOMIC = 10 ** 10  # what the funder keeps back for the fee (0.01 XMR)
+TICK = float(os.environ.get("XMR_FAKE_TICK", "0.2"))
+LEZ_STEP = 3 * TICK  # one LEZ stage, long enough to show in a state event
+MIN_STATE_GAP = 0.25  # at most four state events a second
+CONTROL_POLL = 0.25
+OBSERVERS = ["observer-%d" % i for i in range(1, 6)]
+# Stagenet cross-check nodes, as scripts/phase_c_stagenet.py assigns them.
+CROSS_CHECK = ["boldsuck", "kernal", "boldsuck", "monerodevs-1", "monerodevs-2"]
+B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+DEV_STEPS = ["init", "build-programs", "deploy", "register-set", "allow-set",
+             "consumer-config", "consumer-unpause", "show"]
+STAGENET_STEPS = ["register-set", "allow-set", "consumer-config"]
+CONTROL_KNOBS = ("XMR_FAKE_LEZ", "XMR_FAKE_LEZ_LEDGER", "XMR_FAKE_LEZ_PAUSED",
+                 "XMR_FAKE_MODE", "XMR_FAKE_FUNDER_ATOMIC", "XMR_FAKE_PAUSE_FAIL")
+LEZ_KNOB_VALUES = ("ok", "down", "unknown", "setting_up", "setup_failed", "not_registered")
+PUBLISH_FEE = "8662400"
+CONSUME_FEE = "1542072"
+AGREEMENT_FEE = "2210000"
+
+ADDRESS_NOT_WITHHELD = "404000000000"
+SET_NOT_ALLOWED = "503000000000"
+DROPPED = "555000000000"
+UNKNOWN_DURING_PUBLISH = "777000000000"
+BLOCKED = "820000000000"
+SUSPECT_REORG = "880000000000"
+EQUIVOCATION = "890000000000"
+UNCERTAIN = "606000000000"
+MISMATCH_ATOMIC = "666000000000"
+CRASH_ATOMIC = "999999999999"
+READ_BACK = ("published", "already_published", "consumed", "already_consumed",
+             "applied", "already_applied")
+
+
+def xmr(atomic):
+    atomic = int(atomic)
+    return "%d.%012d" % (atomic // ATOMIC_PER_XMR, atomic % ATOMIC_PER_XMR)
+
+
+def hexid(seed):
+    return hashlib.sha256(seed.encode()).hexdigest()
+
+
+def b58id(seed, length=44):
+    out, block = "", hashlib.sha256(seed.encode()).digest()
+    while len(out) < length:
+        for b in block:
+            if len(out) == length:
+                break
+            out += B58[b % 58]
+        block = hashlib.sha256(block).digest()
+    return out
+
+
+def fake_address(seed):
+    """95 base58 characters starting with 5, as a stagenet standard address."""
+    return "5" + b58id("address" + seed, 94)
+
+
+def fake_qr(text, size=33):
+    """A QR-shaped matrix (finder patterns, timing lines, hashed modules).
+
+    It is not a scannable code: the real pilot encodes the URI. It has the
+    shape the view draws: size rows of size "0"/"1" characters.
+    """
+    grid = [[None] * size for _ in range(size)]
+    for r0, c0 in ((0, 0), (0, size - 7), (size - 7, 0)):
+        for r in range(-1, 8):
+            for c in range(-1, 8):
+                rr, cc = r0 + r, c0 + c
+                if 0 <= rr < size and 0 <= cc < size:
+                    ring = r in (0, 6) or c in (0, 6)
+                    core = 2 <= r <= 4 and 2 <= c <= 4
+                    inside = 0 <= r <= 6 and 0 <= c <= 6
+                    grid[rr][cc] = 1 if inside and (ring or core) else 0
+    for i in range(8, size - 8):
+        grid[6][i] = grid[i][6] = 1 - i % 2
+    bits, block = [], hashlib.sha256(text.encode()).digest()
+    while len(bits) < size * size:
+        for b in block:
+            bits.extend((b >> k) & 1 for k in range(8))
+        block = hashlib.sha256(block).digest()
+    n = 0
+    for r in range(size):
+        for c in range(size):
+            if grid[r][c] is None:
+                grid[r][c] = bits[n]
+                n += 1
+    return {"size": size, "rows": ["".join(str(v) for v in row) for row in grid]}
+
+
+def shown_as(stage, side, block=None, code_name=None):
+    """The pilot's own copy of LEZ 7.5's table."""
+    if stage == "not_submitted":
+        return {"publish": "not published yet", "consume": "not consumed yet"}.get(side, "not sent yet")
+    if stage == "refused_locally":
+        return "refused before sending: %s" % code_name
+    if stage == "refused_in_simulation":
+        return "LEZ would refuse: %s" % code_name
+    if stage == "blocked":
+        return "blocked by the operator after review; will not be consumed"
+    if stage == "submitted":
+        return "sent, not confirmed"
+    if stage == "included":
+        return "in block %s, checking" % block
+    if stage == "reverted":
+        return "LEZ refused it in block %s; fee paid" % block
+    if stage == "dropped":
+        return "not picked up; will retry"
+    if stage in ("published", "consumed", "applied"):
+        return "accepted by LEZ (one sequencer on this Mac), block %s" % block
+    if stage in ("already_published", "already_consumed", "already_applied"):
+        return "already accepted by LEZ (one sequencer on this Mac)"
+    if stage == "transitional":
+        return "blocks are landing; reading again"
+    if stage == "lez_error":
+        return "LEZ answered something impossible"
+    if stage == "unknown":
+        return "sequencer: unknown"
+    return "error"
+
+
+def write_private(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(value, f)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def public(value):
+    """State without the fake's own bookkeeping (keys starting with _)."""
+    if isinstance(value, dict):
+        return {k: public(v) for k, v in value.items() if not k.startswith("_")}
+    if isinstance(value, list):
+        return [public(v) for v in value]
+    return value
+
+
+def new_step(side):
+    step = {"stage": "not_submitted", "shown_as": shown_as("not_submitted", side),
+            "code": None, "code_name": None, "tx": None, "block": None, "depth": None,
+            "fee": None, "resends": 0, "can_send": False, "running": False}
+    if side == "consume":
+        step["act"] = None
+    return step
+
+
+class Fake:
+    def __init__(self, data, alpha):
+        self.data = data
+        self.alpha = alpha
+        self.timers = []  # [due, seq, fn]
+        self.seq = 0
+        self.dirty = True
+        self.last_state = 0.0
+        self.ignore_cmd = os.environ.get("XMR_FAKE_IGNORE_CMD", "")
+        self.ignore_shutdown = os.environ.get("XMR_FAKE_IGNORE_SHUTDOWN") == "1"
+        self.control_path = os.environ.get("XMR_FAKE_CONTROL") or None
+        self.control = {}
+        self.control_stamp = None
+        self.next_control = 0.0
+        self.knobs = {}
+        self.children = []  # Popen objects, each its own process group
+        self.reported_pgids = []
+        self.forced_unknown = 0  # >0 while a script holds the sequencer unknown
+        try:
+            self.port_base = int(os.environ.get("XMR_PILOT_PORT_BASE", "18700"))
+        except ValueError:
+            self.port_base = 18700
+        self.read_control()
+        mode = self.knob("XMR_FAKE_MODE")
+        if mode not in ("dev", "stagenet"):
+            mode = read_json(os.path.join(data, "fake-pilot.json"), {}).get("mode", "dev")
+        self.mode = mode if mode in ("dev", "stagenet") else "dev"
+        self.phase = "stopped"
+        self.detail = "The stack is stopped."
+        self.funder_atomic = 2500000000000
+        self.load_mode()
+        self.apply_knobs(initial=True)
+
+    # ---------------------------------------------------------------- output
+    def send(self, obj):
+        line = json.dumps(obj, separators=(",", ":"))
+        try:
+            sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            self.exit_clean("eof")
+
+    def reply(self, cid, result=None, error=None):
+        if error is None:
+            self.send({"id": cid, "ok": True, "result": result if result is not None else {}})
+        else:
+            self.send({"id": cid, "ok": False, "error": error})
+
+    def notice(self, level, text):
+        self.send({"event": "notice", "level": level, "text": text})
+
+    def changed(self):
+        self.dirty = True
+
+    def after(self, delay, fn):
+        self.seq += 1
+        self.timers.append([time.monotonic() + delay, self.seq, fn])
+
+    def lez_after(self, delay, fn):
+        """Run fn after delay, once the sequencer is ok (LEZ steps hold otherwise)."""
+        def run():
+            if self.sequencer() != "ok":
+                self.after(TICK, run)
+                return
+            fn()
+        self.after(delay, run)
+
+    # ----------------------------------------------------------------- knobs
+    def read_control(self):
+        if not self.control_path:
+            return
+        try:
+            st = os.stat(self.control_path)
+            stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            stamp = None
+        if stamp == self.control_stamp:
+            return
+        self.control_stamp = stamp
+        if stamp is None:
+            self.control = {}
+            return
+        value = read_json(self.control_path, None)
+        if isinstance(value, dict):
+            self.control = {k: str(v) for k, v in value.items() if k in CONTROL_KNOBS and v is not None}
+        # A half-written or broken file keeps the last good knobs.
+
+    def knob(self, name):
+        if name in self.control:
+            return self.control[name]
+        return os.environ.get(name)
+
+    def apply_knobs(self, initial=False):
+        for name in CONTROL_KNOBS:
+            value = self.knob(name)
+            if value == self.knobs.get(name) and not (initial and value is not None):
+                continue
+            self.knobs[name] = value
+            if value is None:
+                continue
+            if name == "XMR_FAKE_LEZ":
+                self.apply_lez_knob(value)
+            elif name == "XMR_FAKE_LEZ_PAUSED":
+                self.lez["consumer_paused"] = value == "1"
+                if value != "1":
+                    self.lez["pause_reason"] = None
+                else:
+                    self.lez["pause_reason"] = "paused by the operator"
+            elif name == "XMR_FAKE_MODE" and not initial:
+                self.switch_mode_by_control(value)
+            elif name == "XMR_FAKE_FUNDER_ATOMIC":
+                try:
+                    self.funder_atomic = int(value)
+                except ValueError:
+                    pass
+            self.changed()
+            if not initial:
+                self.save()
+
+    def apply_lez_knob(self, value):
+        if value not in LEZ_KNOB_VALUES:
+            return
+        lez = self.lez
+        lez["held"] = False
+        if value in ("down", "unknown"):
+            return  # the sequencer is overridden in sequencer()
+        if value == "ok":
+            self.finish_setup()
+        elif value == "setting_up":
+            lez["setup"] = {"phase": "running", "step": "build-programs" if self.mode == "dev" else "register-set",
+                            "code_name": None, "detail": "Building the LEZ programs (about 30 s)"
+                            if self.mode == "dev" else "Registering the observer set on LEZ"}
+            lez["held"] = True
+        elif value == "setup_failed":
+            step = "deploy" if self.mode == "dev" else "allow-set"
+            lez["setup"] = {"phase": "failed", "step": step, "code_name": "CountMismatch"
+                            if self.mode == "dev" else "AllowListFull",
+                            "detail": "LEZ setup stopped at %s" % step}
+        elif value == "not_registered":
+            lez["setup"] = {"phase": "not_started" if self.mode == "stagenet" else "failed",
+                            "step": None if self.mode == "stagenet" else "register-set",
+                            "code_name": None,
+                            "detail": "The observer set is not registered on LEZ"}
+            lez["set"].update({"registered": False, "allowed": False, "in_consumer": False, "ledger": None})
+            lez["configured"] = self.mode == "stagenet"
+
+    def finish_setup(self):
+        lez = self.lez
+        lez["held"] = False
+        lez["setup"] = {"phase": "done", "step": None, "code_name": None,
+                        "detail": "LEZ is set up for this observer set"}
+        lez["set"].update({"registered": True, "allowed": True, "in_consumer": True})
+        if lez["set"].get("ledger") is None:
+            lez["set"]["ledger"] = "before_send" if self.mode == "dev" else "already_listed"
+        lez["configured"] = True
+
+    def switch_mode_by_control(self, mode):
+        if mode not in ("dev", "stagenet") or mode == self.mode:
+            return
+        if self.phase != "stopped":
+            self.stop_children()
+            self.phase = "stopped"
+            self.detail = "The stack is stopped."
+        self.save()
+        self.mode = mode
+        self.load_mode()
+        self.save()
+        self.notice("info", "The test control switched the fake pilot to %s mode." % mode)
+
+    # ----------------------------------------------------------- persistence
+    def mode_dir(self, mode=None):
+        path = os.path.join(self.data, mode or self.mode)
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+
+    def default_lez(self):
+        dev = self.mode == "dev"
+        lez = {"height": 1 if dev else 4200, "held": False,
+               "setup": {"phase": "not_started", "step": None, "code_name": None,
+                         "detail": "LEZ is set up at the first start" if dev else "LEZ is set up"},
+               "set": {"registered": False, "allowed": False, "in_consumer": False, "ledger": None},
+               "configured": False, "consumer_paused": False, "pause_reason": None,
+               "relayer_balance": 10 ** 12, "read_at_height": None}
+        if not dev:
+            # Stagenet: the deployment exists; by default this mode's set is
+            # registered (XMR_FAKE_LEZ=not_registered says otherwise).
+            self.lez = lez
+            self.finish_setup()
+        return lez
+
+    def load_mode(self):
+        saved = read_json(os.path.join(self.mode_dir(), "pilot-state.json"), {})
+        self.agreements = saved.get("agreements", [])
+        self.height = int(saved.get("height", 120 if self.mode == "dev" else 1650000))
+        self.auto_mine = bool(saved.get("auto_mine", True))
+        self.lez = self.default_lez()
+        self.lez = self.lez if not isinstance(saved.get("lez"), dict) else dict(self.lez, **saved["lez"])
+        self.lez["held"] = False
+        for a in self.agreements:
+            # Timers do not survive a restart: a running LEZ step stops running.
+            for side in ("publish", "consume"):
+                step = a["lez"][side]
+                if step["running"]:
+                    step["running"] = False
+                    step["can_send"] = not (a["marks"]["suspect_reorg"] or a["marks"]["equivocation"])
+            if a["pay"]["state"] == "intent":
+                a["pay"]["state"] = "uncertain"
+
+    def save(self):
+        write_private(os.path.join(self.data, "fake-pilot.json"), {"mode": self.mode})
+        write_private(os.path.join(self.mode_dir(), "pilot-state.json"),
+                      {"agreements": self.agreements, "height": self.height,
+                       "auto_mine": self.auto_mine, "lez": self.lez})
+
+    # ------------------------------------------------------------- children
+    def start_child(self):
+        if os.environ.get("XMR_FAKE_CHILD_STAYS") == "1":
+            argv = ["/bin/sleep", "300"]
+        else:
+            # Exits within a second of the fake, however the fake ends.
+            argv = ["/bin/sh", "-c", 'while kill -0 "$1" 2>/dev/null; do sleep 0.5; done',
+                    "xmr-pilot-fake-child", str(os.getpid())]
+        try:
+            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        except OSError:
+            sys.stderr.write("fake pilot: could not start a child process\n")
+            return
+        self.children.append(child)
+        self.report_children()
+
+    def stop_children(self):
+        for child in self.children:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        for child in self.children:
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                child.wait()
+        self.children = []
+        self.report_children()
+
+    def report_children(self):
+        pgids = [c.pid for c in self.children]
+        if pgids != self.reported_pgids:
+            self.reported_pgids = pgids
+            self.send({"event": "children", "pgids": pgids})
+
+    # ----------------------------------------------------------------- state
+    def sequencer(self):
+        knob = self.knobs.get("XMR_FAKE_LEZ")
+        if knob in ("down", "unknown"):
+            return knob
+        if self.forced_unknown:
+            return "unknown"
+        if self.phase in ("running", "starting", "stopping"):
+            return "ok"
+        return "down"
+
+    def lez_ready(self):
+        lez = self.lez
+        return (self.sequencer() == "ok" and lez["setup"]["phase"] == "done"
+                and lez["set"]["registered"] and lez["set"]["allowed"] and lez["set"]["in_consumer"])
+
+    def consumer_paused(self):
+        return bool(self.lez["consumer_paused"])
+
+    def lez_state(self):
+        lez = self.lez
+        mode = self.mode
+        made = mode == "stagenet" or lez["setup"]["phase"] != "not_started"
+        deployed = mode == "stagenet" or lez["setup"]["phase"] == "done" or (
+            lez["setup"]["step"] not in (None, "init", "build-programs"))
+        set_id = hexid("set" + mode + "201" if mode == "stagenet" else "set" + mode + self.data)
+        return {
+            "deployment": mode,
+            "sequencer": self.sequencer(),
+            "started_here": mode == "dev" and self.phase in ("running", "starting", "stopping"),
+            "height": str(lez["height"]) if made else None,
+            "block_interval": "2s" if mode == "dev" else "15s",
+            "zone_id": hexid("zone" + mode + (self.data if mode == "dev" else "")) if made else None,
+            "programs": {"attest": b58id("attest" + mode), "consumer": b58id("consumer" + mode)} if deployed else None,
+            "accounts": {"admin": b58id("admin" + mode), "relayer": b58id("relayer" + mode),
+                         "relayer_balance": str(lez["relayer_balance"])} if made else None,
+            "setup": dict(lez["setup"]),
+            "set": {"observer_set_id": set_id, "registered": lez["set"]["registered"],
+                    "allowed": lez["set"]["allowed"], "in_consumer": lez["set"]["in_consumer"],
+                    "ledger": lez["set"]["ledger"]},
+            "app_paused": False,
+            "consumer": {"configured": bool(lez["configured"]), "paused": self.consumer_paused(),
+                         "min_threshold": 3, "max_amount_atomic": str(MAX_ATOMIC)},
+            "ready": self.lez_ready(),
+        }
+
+    def observer_rows(self):
+        if self.phase in ("stopped", "stopping"):
+            return []
+        rows = []
+        for i, oid in enumerate(OBSERVERS):
+            starting = self.phase == "starting"
+            open_count = sum(1 for a in self.agreements if a["stage"] not in ("closed", "created", "failed"))
+            signed = sum(1 for a in self.agreements
+                         for o in a["observers"] if o["id"] == oid and o["reply"] == "signed")
+            suspect = [a["agreement_id"] for a in self.agreements if a.get("_suspect_by") == oid]
+            rows.append({
+                "id": oid,
+                "health": "retryable DaemonUnreachable" if starting else "ok",
+                "friendly": "starting up" if starting else "ready",
+                "daemon_height": None if starting else str(self.height - (1 if i == 3 else 0)),
+                "cross_check": CROSS_CHECK[i] if self.mode == "stagenet" else None,
+                "open": open_count,
+                "signed": signed,
+                "suspect": suspect,
+            })
+        return rows
+
+    def state(self):
+        running = self.phase in ("running", "starting")
+        stack = {
+            "phase": self.phase,
+            "detail": self.detail,
+            "chain": {"network": "regtest" if self.mode == "dev" else "stagenet",
+                      "height": str(self.height)} if running else None,
+            "auto_mine": self.auto_mine,
+            "funder": None,
+            "observers": self.observer_rows(),
+        }
+        if self.mode == "stagenet":
+            stack["funder"] = {"unlocked_xmr": xmr(self.funder_atomic),
+                               "ok_to_pay": self.funder_atomic > FEE_ATOMIC}
+        return {"mode": self.mode, "fake": True, "alpha_dir_ok": True, "missing": [],
+                "port_base": self.port_base, "stack": stack, "lez": self.lez_state(),
+                "agreements": public(self.agreements)}
+
+    def emit_state(self, force=False):
+        now = time.monotonic()
+        if force or (self.dirty and now - self.last_state >= MIN_STATE_GAP):
+            self.dirty = False
+            self.last_state = now
+            self.send({"event": "state", "state": self.state()})
+
+    # ------------------------------------------------------------------- LEZ
+    def lez_block(self):
+        """The LEZ chain: a block every 2 ticks while the sequencer is ok."""
+        if self.sequencer() == "ok" and self.lez["setup"]["phase"] != "not_started":
+            self.lez["height"] += 1
+            h = self.lez["height"]
+            self.lez["read_at_height"] = h
+            for a in self.agreements:
+                for side in ("publish", "consume"):
+                    step = a["lez"][side]
+                    if step["block"] is not None and step["stage"] in READ_BACK:
+                        depth = h - int(step["block"]) + 1
+                        if depth <= 100:
+                            step["depth"] = str(depth)
+                if any(a["lez"][s]["running"] for s in ("publish", "consume")) or a["lez"]["agreement"]["stage"] in (
+                        "submitted", "included"):
+                    a["lez"]["read_at_height"] = str(h)
+            self.changed()
+        self.after(TICK * 2, self.lez_block)
+
+    def set_lez_step(self, a, side, stage, code_name=None, **fields):
+        step = a["lez"][side]
+        if side == "agreement":
+            step["stage"] = stage
+            step["code_name"] = code_name
+            step.update(fields)
+        else:
+            step["stage"] = stage
+            step["code_name"] = code_name
+            step.update(fields)
+            step["shown_as"] = shown_as(stage, side, step.get("block"), code_name)
+        a["lez"]["read_at_height"] = str(self.lez["height"])
+        self.changed()
+        self.save()
+
+    def walk_setup(self, steps, start_at=None):
+        lez = self.lez
+        idx = steps.index(start_at) if start_at in steps else 0
+
+        def step(i):
+            if lez["held"] or lez["setup"]["phase"] != "running":
+                return
+            if i == len(steps):
+                self.finish_setup()
+                self.notice("info", "LEZ is set up: the observer set is registered and allowed.")
+                self.changed()
+                self.save()
+                return
+            name = steps[i]
+            if (name == "register-set" and self.mode == "stagenet"
+                    and self.knob("XMR_FAKE_LEZ_LEDGER") == "elsewhere"):
+                lez["setup"] = {"phase": "failed", "step": name, "code_name": "SetRegisteredElsewhere",
+                                "detail": "This observer set is registered on another LEZ zone"}
+                self.notice("error", "LEZ setup stopped: this observer set is registered on another zone "
+                                     "(SetRegisteredElsewhere). Only a new set epoch gets past it.")
+                self.changed()
+                self.save()
+                return
+            lez["setup"] = {"phase": "running", "step": name, "code_name": None,
+                            "detail": "LEZ setup: %s" % name}
+            if name == "register-set":
+                lez["set"]["registered"] = True
+                lez["set"]["ledger"] = "before_send"
+            elif name == "allow-set":
+                lez["set"]["allowed"] = True
+            elif name == "consumer-config":
+                lez["set"]["in_consumer"] = True
+                lez["configured"] = True
+            self.changed()
+            self.save()
+            self.after(TICK, lambda: step(i + 1))
+
+        lez["setup"] = {"phase": "running", "step": steps[idx], "code_name": None,
+                        "detail": "LEZ setup: %s" % steps[idx]}
+        self.changed()
+        self.after(TICK, lambda: step(idx))
+
+    def request_pause(self, a, reason):
+        """The reorg and equivocation rule: marks, record ahead, one pause."""
+        for side in ("publish", "consume"):
+            a["lez"][side]["can_send"] = False
+            a["lez"][side]["running"] = False
+        if a["marks"]["pause"] != "none":
+            return
+        a["marks"]["pause"] = "requested"
+        self.changed()
+        self.save()
+
+        def applied():
+            if self.knob("XMR_FAKE_PAUSE_FAIL") == "1":
+                # consumer-pause ended with exit 2: never sent again (APP 4).
+                a["marks"]["pause"] = "failed"
+                self.notice("error", "Pausing consumption on LEZ failed (%s); consumption is NOT paused." % reason)
+                self.changed()
+                self.save()
+                return
+            a["marks"]["pause"] = "applied"
+            self.lez["consumer_paused"] = True
+            self.lez["pause_reason"] = "%s %s" % (reason, a["agreement_id"][:16])
+            self.notice("error", "Consumption is paused for the app on LEZ (%s)." % reason)
+            self.changed()
+            self.save()
+        self.lez_after(LEZ_STEP, applied)
+
+    # ------------------------------------------------------------- the stack
+    def set_observers(self, agreement, reply, friendly):
+        for o in agreement["observers"]:
+            o["reply"], o["friendly"] = reply, friendly
+
+    def find(self, cmd):
+        aid = cmd.get("agreement_id")
+        for a in self.agreements:
+            if a["agreement_id"] == aid:
+                return a
+        return None
+
+    def new_block(self):
+        self.height += 1
+        for a in self.agreements:
+            if a["stage"] == "in_pool":
+                a["stage"] = "confirming"
+                a["confirmations"] = 1
+            elif a["stage"] == "confirming":
+                a["confirmations"] += 1
+            else:
+                continue
+            if a.get("_scenario") == "mismatch":
+                a["stage"] = "failed"
+                a["detail"] = "The payment does not match the agreement, so no observer will sign it."
+                self.set_observers(a, "rejected WrongAmount", "this payment doesn't match the agreement")
+                a["alerts"] = [{"level": "error",
+                                "text": "Every observer refused the payment: it pays a different amount."}]
+                continue
+            c = min(a["confirmations"], K)
+            a["detail"] = "%d of %d confirmations" % (c, K)
+            self.set_observers(a, "retryable Shallow", "%d of %d confirmations" % (c, K))
+            if a["confirmations"] >= K:
+                a["stage"] = "attesting"
+                a["detail"] = "Ten confirmations: asking the observers to sign"
+                self.after(TICK, lambda a=a: self.attest(a))
+        self.changed()
+        self.save()
+
+    def attest(self, a):
+        if a["stage"] != "attesting":
+            return
+        for o in a["observers"][:3]:
+            o["reply"], o["friendly"] = "signed", "signed"
+        a["observers"][3]["reply"] = "retryable Shallow"
+        a["observers"][3]["friendly"] = "%d of %d confirmations" % (K - 1, K)
+        a["observers"][4]["reply"] = "retryable DaemonUnreachable"
+        a["observers"][4]["friendly"] = "can't check right now (retrying)"
+        a["package"] = {
+            "statement_hash": hexid("statement" + a["agreement_id"]),
+            "approvals": 3,
+            "verified": True,
+            "observers": OBSERVERS[:3],
+        }
+        a["stage"] = "attested"
+        a["detail"] = "3 of 5 observers signed; the package passed this Mac's re-check"
+        a["lez"]["publish"]["can_send"] = True
+        self.notice("info", "Agreement %s… is attested and pre-checked here." % a["agreement_id"][:8])
+        self.changed()
+        self.save()
+        if a.get("_scenario") == "suspect_reorg":
+            self.after(TICK * 2, lambda: self.suspect_reorg(a))
+
+    def suspect_reorg(self, a):
+        oid = OBSERVERS[1]
+        node = CROSS_CHECK[1] if self.mode == "stagenet" else "the local monerod"
+        a["marks"]["suspect_reorg"] = True
+        a["_suspect_by"] = oid
+        a["observers"][1]["reply"] = "SUSPECT_REORG"
+        a["observers"][1]["friendly"] = "the payment's block changed: suspected reorg"
+        a["alerts"].append({"level": "error",
+                            "text": "%s (node %s) marked this payment SUSPECT_REORG. "
+                                    "Publish and Consume are off for this agreement." % (oid, node)})
+        self.request_pause(a, "SUSPECT_REORG")
+        self.changed()
+        self.save()
+
+    def mining_wanted(self):
+        return any(a["stage"] in ("in_pool", "confirming") for a in self.agreements)
+
+    def auto_block(self):
+        """Dev: auto-mine while a payment waits. Stagenet: the network's blocks."""
+        if self.phase == "running":
+            if self.mode == "stagenet" or (self.auto_mine and self.mining_wanted()):
+                self.new_block()
+        self.after(TICK * (3 if self.mode == "stagenet" else 1), self.auto_block)
+
+    # -------------------------------------------------------------- commands
+    def handle(self, cmd):
+        cid = cmd.get("id")
+        name = cmd.get("cmd")
+        if not isinstance(cid, str) or not isinstance(name, str):
+            sys.stderr.write("fake pilot: ignored a command without id or cmd\n")
+            return
+        if name == self.ignore_cmd:
+            return
+        handler = getattr(self, "cmd_" + name, None)
+        if handler is None:
+            self.reply(cid, error="Unknown command.")
+            return
+        handler(cid, cmd)
+
+    def cmd_status(self, cid, cmd):
+        self.reply(cid, self.state())
+
+    def cmd_set_mode(self, cid, cmd):
+        mode = cmd.get("mode")
+        if mode not in ("dev", "stagenet"):
+            return self.reply(cid, error="The mode is either dev or stagenet.")
+        if self.phase != "stopped":
+            return self.reply(cid, error="Stop the stack before switching modes.")
+        if mode != self.mode:
+            self.save()
+            self.mode = mode
+            self.load_mode()
+            self.save()
+        self.reply(cid)
+        self.changed()
+
+    def cmd_start(self, cid, cmd):
+        if self.phase not in ("stopped", "error"):
+            return self.reply(cid, error="The stack is already running.")
+        self.phase = "starting"
+        self.detail = ("Starting monerod, the payer wallet, five observers and the dev LEZ sequencer"
+                       if self.mode == "dev"
+                       else "Starting the funder wallet and five observers on public stagenet nodes")
+        self.reply(cid)
+        self.start_child()
+        if self.mode == "dev" and self.lez["setup"]["phase"] in ("not_started", "running") and not self.lez["held"]:
+            self.walk_setup(DEV_STEPS, self.lez["setup"]["step"])
+        self.changed()
+
+        def up():
+            if self.phase == "starting":
+                self.phase = "running"
+                self.detail = "Five observers and the coordinator are running"
+                self.changed()
+        self.after(TICK * 2, up)
+
+    def cmd_stop(self, cid, cmd):
+        if self.phase not in ("running", "starting", "error"):
+            return self.reply(cid, error="The stack is not running.")
+        self.phase = "stopping"
+        self.detail = "Stopping the observers, the wallets and the dev sequencer"
+        self.reply(cid)
+        self.changed()
+
+        def down():
+            if self.phase == "stopping":
+                self.stop_children()
+                self.phase = "stopped"
+                self.detail = "The stack is stopped."
+                self.changed()
+        self.after(TICK, down)
+
+    def cmd_create(self, cid, cmd):
+        amount = cmd.get("amount_atomic")
+        if not isinstance(amount, str) or not amount.isdigit() or amount.startswith("0"):
+            return self.reply(cid, error="The amount must be a whole number of atomic units above 0.")
+        if int(amount) > MAX_ATOMIC:
+            return self.reply(cid, error="At most 10 XMR: that is the observers' limit and the consumer's cap.")
+        if self.phase != "running":
+            return self.reply(cid, error="Start the stack first.")
+        if not self.lez_ready():
+            return self.reply(cid, error="LEZ is not ready for new agreements.")
+        if amount == CRASH_ATOMIC:
+            marker = os.path.join(self.data, "fake-crashed-once")
+            if not os.path.exists(marker):
+                open(marker, "w").close()
+                sys.stderr.write("fake pilot: crashing on request (amount 0.999999999999 XMR)\n")
+                sys.stderr.flush()
+                os._exit(70)
+        aid = hexid(os.urandom(32).hex())
+        a = {
+            "agreement_id": aid,
+            "amount_atomic": amount,
+            "amount_xmr": xmr(amount),
+            "created_at": int(time.time()),
+            "stage": "created",
+            "detail": "Creating the consumer agreement on LEZ",
+            "txid": None,
+            "confirmations": 0,
+            "k": K,
+            "pay": {"state": "none", "txid": None},
+            "marks": {"suspect_reorg": False, "equivocation": False, "pause": "none"},
+            "observers": [{"id": o, "reply": "", "friendly": "setting up"} for o in OBSERVERS],
+            "package": None,
+            "alerts": [],
+            "lez": {
+                "read_at_height": str(self.lez["height"]),
+                "agreement": {"stage": "not_submitted", "code": None, "code_name": None,
+                              "block": None, "created_at_lez_height": None},
+                "publish": new_step("publish"),
+                "consume": new_step("consume"),
+            },
+        }
+        a["_scenario"] = {
+            MISMATCH_ATOMIC: "mismatch", ADDRESS_NOT_WITHHELD: "address_not_withheld",
+            SET_NOT_ALLOWED: "set_not_allowed", DROPPED: "dropped",
+            UNKNOWN_DURING_PUBLISH: "unknown_during_publish", BLOCKED: "blocked",
+            SUSPECT_REORG: "suspect_reorg", EQUIVOCATION: "equivocation", UNCERTAIN: "uncertain",
+        }.get(amount)
+        self.agreements.append(a)
+        self.reply(cid, {"agreement_id": aid})
+        self.changed()
+        self.save()
+
+        def submitted():
+            self.set_lez_step(a, "agreement", "submitted")
+
+        def included():
+            self.set_lez_step(a, "agreement", "included", block=str(self.lez["height"]))
+            self.lez_after(LEZ_STEP, read_back)
+
+        def refused():
+            self.set_lez_step(a, "agreement", "refused_locally", "AddressNotWithheld", block=None)
+            a["stage"] = "failed"
+            a["detail"] = "This coordinator handed out the address before LEZ; the app will not use this agreement"
+            a["alerts"].append({"level": "error",
+                                "text": "this coordinator handed out the address before LEZ; "
+                                        "the app will not use this agreement"})
+            self.changed()
+            self.save()
+
+        def read_back():
+            block = a["lez"]["agreement"]["block"]
+            self.set_lez_step(a, "agreement", "applied", block=block, created_at_lez_height=block)
+            a["detail"] = "On LEZ since block %s; setting up the agreement at the five observers" % block
+            self.after(TICK, bootstrapped)
+
+        def bootstrapped():
+            # As the real pilot: bootstrapped lasts until a pay or a reveal
+            # (crates/xmr-pilot engine.rs; APP 4 allows pay only here).
+            a["stage"] = "bootstrapped"
+            a["detail"] = "All five observers accepted the agreement"
+            self.set_observers(a, "accepted", "accepted the agreement")
+            self.changed()
+            self.save()
+
+        if a["_scenario"] == "address_not_withheld":
+            self.lez_after(LEZ_STEP, refused)
+        else:
+            self.lez_after(LEZ_STEP, submitted)
+            self.lez_after(2 * LEZ_STEP, included)
+
+    def pay_check(self, a, reveal):
+        if a is None:
+            return "No such agreement."
+        # APP 4: pay only at bootstrapped; reveal_payment also at waiting_payment.
+        allowed = ("bootstrapped", "waiting_payment") if reveal else ("bootstrapped",)
+        if a["stage"] not in allowed:
+            return "This agreement is not waiting for a payment."
+        if a["lez"]["agreement"]["stage"] not in ("applied", "already_applied"):
+            return "The agreement is not on LEZ yet."
+        state = a["pay"]["state"]
+        if not reveal and state == "external":
+            return "This agreement's payment details were shown for another wallet, so the app will not pay it."
+        if state in ("intent", "uncertain"):
+            return "A payment for this agreement has no known outcome yet."
+        if state == "sent":
+            return "This agreement is already paid."
+        return None
+
+    def cmd_pay(self, cid, cmd):
+        a = self.find(cmd)
+        error = self.pay_check(a, reveal=False)
+        if error:
+            return self.reply(cid, error=error)
+        if self.mode == "stagenet":
+            if self.funder_atomic < int(a["amount_atomic"]) + FEE_ATOMIC:
+                return self.reply(cid, error="The funder's unlocked balance does not cover this amount and the fee.")
+            self.funder_atomic -= int(a["amount_atomic"]) + FEE_ATOMIC
+        txid = hexid(os.urandom(32).hex())
+        a["pay"] = {"state": "intent", "txid": None}
+        self.reply(cid)
+        self.save()
+
+        def sent():
+            a["pay"] = {"state": "sent", "txid": txid}
+            a["txid"] = txid
+            a["stage"] = "in_pool"
+            a["detail"] = "The payment is in the pool, waiting to be mined"
+            self.set_observers(a, "retryable TxInPool", "waiting for the payment to be mined")
+            self.notice("info", "Paid %s XMR from the %s." % (a["amount_xmr"],
+                                                              "dev payer" if self.mode == "dev" else "funder"))
+            self.changed()
+            self.save()
+
+        def uncertain():
+            a["pay"] = {"state": "uncertain", "txid": txid}
+            a["detail"] = "Payment uncertain: checking the funder's wallet for this payment"
+            self.notice("warning", "The payment's outcome is not known yet; checking the wallet for it.")
+            self.changed()
+            self.save()
+            self.after(TICK * 6, found)
+
+        def found():
+            self.notice("info", "The payment was found in the wallet.")
+            sent()
+
+        if a["_scenario"] == "uncertain":
+            self.after(TICK, uncertain)
+        else:
+            sent()
+
+    def cmd_reveal_payment(self, cid, cmd):
+        if self.mode != "stagenet":
+            return self.reply(cid, error="Dev mode never shows an address: regtest addresses use mainnet prefixes.")
+        a = self.find(cmd)
+        error = self.pay_check(a, reveal=True)
+        if error:
+            return self.reply(cid, error=error)
+        address = fake_address(a["agreement_id"])
+        uri = "monero:%s?tx_amount=%s" % (address, a["amount_xmr"])
+        a["pay"] = {"state": "external", "txid": None}
+        a["stage"] = "waiting_payment"
+        a["detail"] = "Waiting for a payment from another wallet"
+        self.set_observers(a, "retryable TxNotFound", "waiting for the payment to be mined")
+        self.reply(cid, {"address": address, "amount_xmr": a["amount_xmr"],
+                         "amount_atomic": a["amount_atomic"], "uri": uri, "qr": fake_qr(uri)})
+        self.changed()
+        self.save()
+
+    def cmd_funder_details(self, cid, cmd):
+        if self.mode != "stagenet":
+            return self.reply(cid, error="Dev mode has no funder: the dev payer is mined to.")
+        self.reply(cid, {"address": fake_address("funder")})
+
+    def cmd_mine(self, cid, cmd):
+        if self.mode != "dev":
+            return self.reply(cid, error="Mining is for dev mode only.")
+        blocks = cmd.get("blocks")
+        if not isinstance(blocks, int) or isinstance(blocks, bool) or not 1 <= blocks <= 100:
+            return self.reply(cid, error="Mine 1 to 100 blocks at a time.")
+        if self.phase != "running":
+            return self.reply(cid, error="Start the stack first.")
+        self.reply(cid)
+        for _ in range(blocks):
+            self.new_block()
+
+    def cmd_set_auto_mine(self, cid, cmd):
+        if self.mode != "dev":
+            return self.reply(cid, error="Auto-mine is for dev mode only.")
+        if not isinstance(cmd.get("on"), bool):
+            return self.reply(cid, error="on must be true or false.")
+        self.auto_mine = cmd["on"]
+        self.reply(cid)
+        self.changed()
+        self.save()
+
+    def cmd_check_observers(self, cid, cmd):
+        if self.phase != "running":
+            return self.reply(cid, error="Start the stack first.")
+        self.reply(cid)
+        extra = " (cross-check nodes included)" if self.mode == "stagenet" else ""
+        self.notice("info", "All five observers answered%s." % extra)
+
+    def cmd_close(self, cid, cmd):
+        a = self.find(cmd)
+        if a is None:
+            return self.reply(cid, error="No such agreement.")
+        if a["stage"] == "closed":
+            return self.reply(cid, error="This agreement is already closed.")
+        a["stage"] = "closed"
+        a["detail"] = "Closed at every observer: they deleted its view key and wallet"
+        self.reply(cid)
+        self.changed()
+        self.save()
+
+    def cmd_lez_setup(self, cid, cmd):
+        if self.phase != "running":
+            return self.reply(cid, error="Start the stack first.")
+        if self.sequencer() != "ok":
+            return self.reply(cid, error="The LEZ sequencer is not ok.")
+        setup = self.lez["setup"]
+        if setup["phase"] == "running":
+            return self.reply(cid)  # already running: merged
+        if self.mode == "dev":
+            if setup["phase"] == "done":
+                return self.reply(cid, error="LEZ is already set up for dev.")
+            self.reply(cid)
+            start = setup["step"] if setup["phase"] == "failed" else None
+            self.walk_setup(DEV_STEPS, start)
+            return
+        s = self.lez["set"]
+        if s["registered"] and s["allowed"] and s["in_consumer"] and setup["phase"] == "done":
+            return self.reply(cid, error="This observer set is already registered on LEZ.")
+        self.reply(cid)
+        self.walk_setup(STAGENET_STEPS, setup["step"] if setup["phase"] == "failed" else None)
+
+    def publish_check(self, a):
+        if a is None:
+            return "No such agreement."
+        if a["marks"]["suspect_reorg"] or a["marks"]["equivocation"]:
+            return "Publish and Consume are off for this agreement."
+        if not (a["package"] and a["package"]["verified"]):
+            return "The package is not pre-checked yet."
+        if not self.lez_ready():
+            return "LEZ is not ready."
+        step = a["lez"]["publish"]
+        if step["running"]:
+            return "Publishing is already running."
+        if not step["can_send"]:
+            return "Publishing is not possible for this agreement now."
+        return None
+
+    def cmd_lez_publish(self, cid, cmd):
+        a = self.find(cmd)
+        error = self.publish_check(a)
+        if error:
+            return self.reply(cid, error=error)
+        step = a["lez"]["publish"]
+        step["running"] = True
+        step["can_send"] = False
+        self.reply(cid)
+        self.changed()
+        scenario = a["_scenario"]
+        tx = hexid("publish" + a["agreement_id"] + str(step["resends"]) + str(time.monotonic()))
+
+        def finish_refused(code_name, can_send):
+            self.set_lez_step(a, "publish", "refused_locally", code_name, running=False, can_send=can_send)
+
+        def held():
+            # The gate at execution (APP 2): a mark that arrived after the
+            # command was accepted holds the run; nothing is sent.
+            if a["marks"]["suspect_reorg"] or a["marks"]["equivocation"]:
+                step["running"] = False
+                step["can_send"] = False
+                self.notice("warning", "Publish held: a mark arrived before it was sent.")
+                self.changed()
+                self.save()
+                return True
+            return False
+
+        def submitted():
+            if step["resends"] == 0 and held():
+                return
+            self.set_lez_step(a, "publish", "submitted", tx=tx, fee=PUBLISH_FEE)
+            if scenario == "dropped" and step["resends"] == 0:
+                self.lez_after(LEZ_STEP, dropped)
+            elif scenario == "unknown_during_publish" and not a.get("_went_unknown"):
+                self.after(LEZ_STEP, go_unknown)
+            else:
+                self.lez_after(LEZ_STEP, included)
+
+        def dropped():
+            self.set_lez_step(a, "publish", "dropped")
+            self.lez_after(LEZ_STEP, resend)
+
+        def resend():
+            step["resends"] += 1
+            submitted()
+
+        def go_unknown():
+            a["_went_unknown"] = True
+            self.forced_unknown += 1
+            self.notice("warning", "The LEZ sequencer failed its identity check; LEZ steps wait.")
+            self.changed()
+            self.save()
+
+            def back():
+                self.forced_unknown -= 1
+                self.changed()
+                self.lez_after(LEZ_STEP, included)
+            self.after(LEZ_STEP * 2, back)
+
+        def included():
+            self.set_lez_step(a, "publish", "included", block=str(self.lez["height"]))
+            self.lez_after(LEZ_STEP, published)
+
+        def published():
+            self.set_lez_step(a, "publish", "published", running=False, can_send=False, depth="1")
+            a["lez"]["consume"]["can_send"] = True
+            self.notice("info", "Agreement %s… is published on LEZ." % a["agreement_id"][:8])
+            self.changed()
+            self.save()
+
+        def equivocation():
+            finish_refused("AlreadyPublished", False)
+            a["marks"]["equivocation"] = True
+            a["alerts"].append({"level": "error",
+                                "text": "another statement was published for this agreement; the evidence is kept. "
+                                        "Publish and Consume are off for this agreement."})
+            self.request_pause(a, "EQUIVOCATION")
+
+        if scenario == "set_not_allowed":
+            self.lez_after(LEZ_STEP, lambda: finish_refused("SetNotAllowed", True))
+        elif scenario == "equivocation":
+            self.lez_after(LEZ_STEP, equivocation)
+        else:
+            self.lez_after(LEZ_STEP, submitted)
+
+    def cmd_lez_consume(self, cid, cmd):
+        a = self.find(cmd)
+        if a is None:
+            return self.reply(cid, error="No such agreement.")
+        if a["marks"]["suspect_reorg"] or a["marks"]["equivocation"]:
+            return self.reply(cid, error="Publish and Consume are off for this agreement.")
+        if a["lez"]["publish"]["stage"] not in ("published", "already_published"):
+            return self.reply(cid, error="Publish the package first.")
+        if self.consumer_paused():
+            return self.reply(cid, error="Consumption is paused on LEZ.")
+        if not self.lez_ready():
+            return self.reply(cid, error="LEZ is not ready.")
+        step = a["lez"]["consume"]
+        if step["running"]:
+            return self.reply(cid, error="Consuming is already running.")
+        if not step["can_send"]:
+            return self.reply(cid, error="Consuming is not possible for this agreement now.")
+        step["running"] = True
+        step["can_send"] = False
+        self.reply(cid)
+        self.changed()
+        tx = hexid("consume" + a["agreement_id"] + str(time.monotonic()))
+
+        def submitted():
+            # The gate at execution (APP 2): the marks and the pause again.
+            marked = a["marks"]["suspect_reorg"] or a["marks"]["equivocation"]
+            if marked or self.consumer_paused():
+                step["running"] = False
+                step["can_send"] = not marked
+                self.notice("warning", "Consume held: %s." % ("a mark arrived before it was sent" if marked
+                                                               else "consumption is paused on LEZ"))
+                self.changed()
+                self.save()
+                return
+            self.set_lez_step(a, "consume", "submitted", tx=tx, fee=CONSUME_FEE)
+            self.lez_after(LEZ_STEP, included)
+
+        def included():
+            self.set_lez_step(a, "consume", "included", block=str(self.lez["height"]))
+            self.lez_after(LEZ_STEP, consumed)
+
+        def consumed():
+            block = step["block"]
+            step["act"] = {"action_reference": hexid("action" + a["agreement_id"]),
+                           "beneficiary": b58id("admin" + self.mode),
+                           "statement_hash": a["package"]["statement_hash"],
+                           "completed_at_lez_height": block}
+            self.set_lez_step(a, "consume", "consumed", running=False, can_send=False, depth="1")
+            self.notice("info", "Agreement %s… is consumed on LEZ: workflow completed." % a["agreement_id"][:8])
+
+        def blocked():
+            self.set_lez_step(a, "consume", "blocked", "AgreementBlocked", running=False, can_send=False)
+
+        if a["_scenario"] == "blocked":
+            self.lez_after(LEZ_STEP, blocked)
+        else:
+            self.lez_after(LEZ_STEP, submitted)
+
+    def cmd_lez_status(self, cid, cmd):
+        if "agreement_id" in cmd:
+            a = self.find(cmd)
+            if a is None:
+                return self.reply(cid, error="No such agreement.")
+            if self.sequencer() == "ok":
+                a["lez"]["read_at_height"] = str(self.lez["height"])
+            self.changed()
+            return self.reply(cid, public(a["lez"]))
+        self.reply(cid, self.lez_state())
+
+    def cmd_reset_dev(self, cid, cmd):
+        if self.mode != "dev":
+            return self.reply(cid, error="Start dev over is for dev mode only.")
+        if self.phase != "stopped":
+            return self.reply(cid, error="Stop the stack before starting dev over.")
+        shutil.rmtree(os.path.join(self.data, "dev"), ignore_errors=True)
+        self.load_mode()
+        self.save()
+        self.reply(cid)
+        self.notice("info", "Dev was deleted; the next start sets it up again with new keys.")
+        self.changed()
+
+    def cmd_shutdown(self, cid, cmd):
+        if self.ignore_shutdown:
+            return
+        self.reply(cid)
+        self.exit_clean("shutdown")
+
+    # ------------------------------------------------------------- lifecycle
+    def exit_clean(self, reason):
+        if self.ignore_shutdown:
+            return
+        try:
+            self.stop_children()
+        except Exception:  # noqa: BLE001 - exiting anyway
+            pass
+        try:
+            self.save()
+            write_private(os.path.join(self.data, "fake-pilot.exit"), {"reason": reason, "pid": os.getpid()})
+            os.unlink(os.path.join(self.data, "fake-pilot.pid"))
+        except OSError:
+            pass
+        os._exit(0)
+
+    def run(self):
+        write_private(os.path.join(self.data, "fake-pilot.pid"), {"pid": os.getpid()})
+        starts_path = os.path.join(self.data, "fake-starts")
+        starts = int(read_json(starts_path, 0)) + 1
+        write_private(starts_path, starts)
+        if os.environ.get("XMR_FAKE_DUMP") == "1":
+            write_private(os.path.join(self.data, "fake-dump.json"), {
+                "argv": sys.argv[1:], "cwd": os.getcwd(), "env": dict(os.environ),
+                "pid": os.getpid(), "sid": os.getsid(0), "pgid": os.getpgid(0)})
+        if self.ignore_shutdown:
+            child = subprocess.Popen(["/bin/sleep", "300"], stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            write_private(os.path.join(self.data, "fake-grandchild.pid"), {"pid": child.pid})
+        first = os.environ.get("XMR_FAKE_FIRST_LINE")
+        if first == "garbage":
+            sys.stdout.write("this is not json\n")
+            sys.stdout.flush()
+        if os.environ.get("XMR_FAKE_NO_HELLO") != "1":
+            self.send({"event": "hello", "protocol": int(os.environ.get("XMR_FAKE_PROTOCOL", PROTOCOL)),
+                       "version": VERSION, "fake": True})
+        if starts <= int(os.environ.get("XMR_FAKE_CRASH_TIMES", "0")):
+            sys.stderr.write("fake pilot: exiting with 70 as asked (start %d)\n" % starts)
+            sys.stderr.flush()
+            os._exit(70)
+        if os.environ.get("XMR_FAKE_NOTICE_HOME") == "1":
+            home = os.environ.get("HOME", "")
+            self.notice("warning", "fake pilot: a path under %s/alpha-notice" % home)
+            sys.stderr.write("fake pilot: a path under %s/alpha-stderr\n" % home)
+            sys.stderr.flush()
+        if os.environ.get("XMR_FAKE_LONG_STDERR") == "1":
+            sys.stderr.write("x" * (70 * 1024) + " /private/var/folders/zz/fake-secret-tail\n")
+            sys.stderr.write("fake pilot: the next stderr line\n")
+            sys.stderr.flush()
+        long_line = int(os.environ.get("XMR_FAKE_LONG_LINE", "0"))
+        if long_line:
+            sys.stdout.write("x" * long_line + "\n")
+            sys.stdout.flush()
+        self.after(TICK, self.auto_block)
+        self.after(TICK * 2, self.lez_block)
+        buf = b""
+        while True:
+            now = time.monotonic()
+            due = min([t[0] for t in self.timers], default=now + 1.0)
+            wait = max(0.0, min(due - now, 1.0))
+            if self.control_path:
+                wait = min(wait, max(0.0, self.next_control - now))
+            if self.dirty:
+                wait = min(wait, max(0.0, MIN_STATE_GAP - (now - self.last_state)))
+            ready, _, _ = select.select([0], [], [], wait)
+            if ready:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    if self.ignore_shutdown:
+                        while True:
+                            time.sleep(1)
+                    self.exit_clean("eof")
+                buf += chunk
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    if not raw.strip():
+                        continue
+                    try:
+                        cmd = json.loads(raw)
+                    except ValueError:
+                        sys.stderr.write("fake pilot: ignored a line that is not JSON\n")
+                        continue
+                    if isinstance(cmd, dict):
+                        self.handle(cmd)
+            now = time.monotonic()
+            if self.control_path and now >= self.next_control:
+                self.next_control = now + CONTROL_POLL
+                self.read_control()
+                self.apply_knobs()
+            for timer in sorted([t for t in self.timers if t[0] <= now], key=lambda t: (t[0], t[1])):
+                self.timers.remove(timer)
+                timer[2]()
+            self.emit_state()
+
+
+def main(argv):
+    if len(argv) != 5 or argv[0] != "serve" or argv[1] != "--data" or argv[3] != "--alpha":
+        sys.stderr.write("usage: xmr-pilot-fake serve --data DIR --alpha DIR\n")
+        return 2
+    data, alpha = argv[2], argv[4]
+    if not os.path.isdir(data):
+        sys.stderr.write("fake pilot: the data folder does not exist\n")
+        return 2
+    Fake(data, alpha).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

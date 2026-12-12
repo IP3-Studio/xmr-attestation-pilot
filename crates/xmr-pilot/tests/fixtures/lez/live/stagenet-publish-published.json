@@ -1,0 +1,62 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-stagenet-publish-2026-12-11.json commands[10]",
+ "stdout": {
+  "agreement_id": "8df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc0",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "approvals": {
+   "invalid": [],
+   "submitted": [
+    "observer-1",
+    "observer-2",
+    "observer-3"
+   ],
+   "threshold": 3,
+   "unused": [
+    "observer-4",
+    "observer-5"
+   ]
+  },
+  "block": "43",
+  "command": "publish",
+  "deployment": "stagenet",
+  "dry_run": {
+   "declared_gas": "1342935",
+   "fee_at_head": "8605224",
+   "height": "42",
+   "metered_cycles": "1074348",
+   "reserve_at_head": "10753920",
+   "wire_bytes": "1305"
+  },
+  "expiry": {
+   "earliest_block": "43",
+   "last_block": "42",
+   "margin": "3",
+   "not_after_lez_height": "100000000"
+  },
+  "fee": {
+   "fee_base": "8605224",
+   "gas_exec": "1074348",
+   "gas_stor": "1305",
+   "refund": "2148696",
+   "tip": "0"
+  },
+  "op": "Publish",
+  "record": {
+   "agreement_id": "8df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc0",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "approval_count": 3,
+   "not_after_lez_height": "100000000",
+   "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+   "protocol_version": "xmr-lez-attestation-pilot/0.1",
+   "published_at_lez_height": "43",
+   "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de",
+   "threshold": 3
+  },
+  "sequencer": "ok",
+  "shown_as": "accepted by LEZ (one sequencer on this Mac), block 43",
+  "stage": "published",
+  "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de",
+  "tx": "f723a35d11aaf720f1c8eceb40a2378e4c0ca011b34255f584855f16a5d585ee"
+ }
+}

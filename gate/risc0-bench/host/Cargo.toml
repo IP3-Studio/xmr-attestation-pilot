@@ -1,0 +1,17 @@
+[package]
+name = "xmr-gate-host"
+version = "0.1.0"
+description = "Phase B gate host: executes the guests (no proving) on the alpha's test vectors and reports cycles"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The versions LEZ v0.4.1 locks (Cargo.lock at 3478211); `client` without `prove`
+# is the feature set lee/state_machine uses, so `default_executor()` is r0vm over IPC.
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "client"] }
+risc0-binfmt = "=3.0.6"
+risc0-zkos-v1compat = "=2.2.3"
+xmr-attest-protocol = { path = "../../../crates/xmr-attest-protocol" }
+anyhow = "1"
+serde_json = "1"

@@ -1,0 +1,17 @@
+[package]
+name = "xmr-lez-wire"
+version = "0.1.0"
+description = "Seeds, PDAs, Borsh records and messages, exit codes and LEZ ids for the XMR attestation pilot's LEZ programs (spec/LEZ-PROGRAMS-v1-alpha.md sections 2-4)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# no_std + alloc and no LEZ dependency: the programs (inside the LEZ guests),
+# the relayer, the admin tool and the app all build their bytes with this.
+[dependencies]
+xmr-attest-protocol = { path = "../xmr-attest-protocol", default-features = false }
+# Borsh 1.x without std: the exact encoding lee_core and clock_core use.
+borsh = { version = "1.5.7", default-features = false, features = ["derive"] }
+# In the guests the program workspace patches this with RISC Zero's
+# accelerated fork (sha2-v0.10.9-risczero.0).
+sha2 = { version = "0.10", default-features = false }

@@ -1,0 +1,61 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-smoke-2026-12-11.json commands[15]",
+ "stdout": {
+  "agr": {
+   "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+   "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+   "amount_atomic": "1000000000000",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "beneficiary": "6dxgR7yyGSz2JYiPgT5KDExPwPDjCVoXfU3vHcpfEtMf",
+   "confirmations_required": "10",
+   "created_at_lez_height": "109",
+   "not_after_lez_height": "100000000",
+   "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+   "recipient_commitment": "c4934bccf74dbb04a57380840b6b755d60dbe00e02bf4a97da97ac83e4d1395b",
+   "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+   "xmr_network": 1
+  },
+  "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+  "agreements_log": {
+   "appended": true,
+   "path": "$TMPDIR/xmr-lez-smoke/smoke/agreements.jsonl"
+  },
+  "app_id": "xmr-attestation-pilot-alpha",
+  "command": "create-agreement",
+  "deployment": "smoke",
+  "lez_agreement": {
+   "content": {
+    "agr_block": "109",
+    "consumer_program": "3uZFmo2KqqyqGAZGU1Y5WcZ81Gep4MjC1c5DZgiApCcc",
+    "created_at_lez_height": "109",
+    "deployment": "smoke",
+    "zone_id": "f5d7fbeed509901d96debf8f74be7380a8cf59251ddd8753811df5a9558fa8d1"
+   },
+   "path": "$TMPDIR/xmr-smoke-run/coordinator/agreements/b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206/lez-agreement.json"
+  },
+  "mode_warnings": [],
+  "outcome": {
+   "block": "109",
+   "dry_run": {
+    "declared_gas": "57342",
+    "fee_at_head": "374024",
+    "height": "108",
+    "metered_cycles": "45873",
+    "reserve_at_head": "465776",
+    "wire_bytes": "880"
+   },
+   "fee": {
+    "fee_base": "374024",
+    "gas_exec": "45873",
+    "gas_stor": "880",
+    "refund": "91752",
+    "tip": "0"
+   },
+   "op": "CreateAgreement",
+   "stage": "applied",
+   "tx": "64bdce3394e8428fa2c9a3d0f9241f9eb3f125b079e028e0e247efcb988876e8"
+  },
+  "stage": "applied"
+ }
+}

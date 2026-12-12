@@ -1,0 +1,12 @@
+{
+ "exit": 1,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[298]",
+ "stdout": {
+  "command": "consume",
+  "deployment": "it-final-a",
+  "reason": "no pid in /private/tmp/xmr-lez-it-final-20261211-122517/a/secrets/it-final-a/sequencer/sequencer.pid, but something accepts connections on 18866 or 18867",
+  "sequencer": "unknown",
+  "shown_as": "sequencer: unknown",
+  "stage": "unknown"
+ }
+}

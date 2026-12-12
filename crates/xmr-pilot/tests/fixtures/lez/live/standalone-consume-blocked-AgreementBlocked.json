@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[170]",
+ "stdout": {
+  "agreement_id": "ce833a8f8d43c2b8fbe1ee7a8418ddde48ee2779c6e30f8d510ad747b29db1b5",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 82,
+  "code_name": "AgreementBlocked",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "USED holds the admin's block (BlockAgreement); this agreement will never be consumed; nothing sent",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "blocked by the operator after review; will not be consumed",
+  "stage": "blocked",
+  "statement_hash": "8cc1a5c235edb5f458e80baad92fafd7212068d1981937d4561ab80d757c6685"
+ }
+}

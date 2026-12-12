@@ -1,0 +1,11 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[100]",
+ "stdout": {
+  "code_name": "AgreementBootstrapped",
+  "command": "create-agreement",
+  "deployment": "it-final-a",
+  "detail": "the coordinator has already bootstrapped this agreement: its address may have left the coordinator, so no LEZ agreement can be created before payment for it",
+  "stage": "refused_locally"
+ }
+}

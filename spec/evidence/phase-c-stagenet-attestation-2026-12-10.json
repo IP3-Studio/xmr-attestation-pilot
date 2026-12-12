@@ -1,0 +1,66 @@
+{
+  "approvals": [
+    {
+      "observer_id": "observer-1",
+      "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+      "signature": "b25dec5a2970b28edd8cc1e0096f8cf618e191348e026e53c64b4e27479725aae3a10b6688aa26920db76ce6d0fddbea08a1ed6a2fe5d358d69b3cb3cf54d279",
+      "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de"
+    },
+    {
+      "observer_id": "observer-2",
+      "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+      "signature": "d826b0ff3f35f3091b7570c63556d7af1651a3417ab0c9038ce5c7ff2192d0cb4feeb8d57d6405da5d57b29b7ae1a41498959dd6f7351578ba36a7078213d396",
+      "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de"
+    },
+    {
+      "observer_id": "observer-3",
+      "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+      "signature": "b3a4a13fac202395446562b5e71a9cbcb913dea71b0d302b5410f0a76416c5ee43111cb1f002e8e8cc80700598cd4343d42e4a20b817d2a4a92359f397bf440d",
+      "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de"
+    },
+    {
+      "observer_id": "observer-4",
+      "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+      "signature": "dc832e275c47a049bc5ba54f8b64bedffa1901ae75fddd7d6fe05de33b24b4599b75bd46d6b8096c29e5b79c3e6a6aa43f496888d437a196b961e8fd2a420c41",
+      "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de"
+    },
+    {
+      "observer_id": "observer-5",
+      "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+      "signature": "6a555730d9788e01b7443ae3eeccb45556f22a3b63a051972516e97d74d2f3e75421312e73c927a25f9a22408feaab0732b7b586a3018599e02aa1394169c231",
+      "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de"
+    }
+  ],
+  "created_at": 1796908774,
+  "format": "xmr-attestation-package/v1-alpha",
+  "notice": "Alpha: every observer and the coordinator run on one operator's machine. Not a trustless bridge.",
+  "observer_replies": {
+    "observer-1": "signed",
+    "observer-2": "signed",
+    "observer-3": "signed",
+    "observer-4": "signed",
+    "observer-5": "signed"
+  },
+  "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+  "statement": {
+    "agreement_id": "8df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc0",
+    "amount_atomic": "50000000000",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "confirmations_required": "10",
+    "deposit_block_hash": "24c64ae7a9e1e979a9b291781e39eb2ddf650030b752a165e6ccc41cdc531c7a",
+    "deposit_height": "2268868",
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+    "output_index": "1",
+    "protocol_version": "xmr-lez-attestation-pilot/0.1",
+    "recipient_commitment": "09047fe850a2396207b32045dbf03397d1b6367db710ec2e3b51bb17d957199e",
+    "txid": "caade6eed723e988508ef66873c7dd6d3410fff67db82952eff8e4ab80c94d1a",
+    "unlock_time_required": "0",
+    "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+    "xmr_network": "stagenet"
+  },
+  "statement_bytes": "01008df31436b1020ab6d83ea76c733488bd6ba9927b8b79573e57bbe6c5cef55bc01b00786d722d6174746573746174696f6e2d70696c6f742d616c7068610176ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb09047fe850a2396207b32045dbf03397d1b6367db710ec2e3b51bb17d957199e00743ba40b000000caade6eed723e988508ef66873c7dd6d3410fff67db82952eff8e4ab80c94d1a01000000c49e22000000000024c64ae7a9e1e979a9b291781e39eb2ddf650030b752a165e6ccc41cdc531c7a0a00000000000000000000009b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa2500e1f50500000000",
+  "statement_hash": "30bb293ef4e6658998a9af67b963cad938624050cc31228b778637e2584bb7de",
+  "threshold": 3,
+  "verified_approvals": 5
+}

@@ -1,0 +1,34 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[27]",
+ "stdout": {
+  "agreement_id": "8088f0af7303cbc79c496b4f2ec883a5bacfbb81067ed9d99bbaa4ba3ac227e0",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "approvals": {
+   "invalid": [],
+   "submitted": [
+    "observer-1",
+    "observer-2",
+    "observer-3"
+   ],
+   "threshold": 3,
+   "unused": []
+  },
+  "code": 52,
+  "code_name": "Expired",
+  "command": "publish",
+  "deployment": "it-final-a",
+  "detail": "the earliest block is 39 and the margin 3, past not_after_lez_height 37",
+  "expiry": {
+   "earliest_block": "39",
+   "last_block": "38",
+   "margin": "3",
+   "not_after_lez_height": "37"
+  },
+  "op": "Publish",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: Expired",
+  "stage": "refused_locally",
+  "statement_hash": "b9fcb99ce491d261cea2daf62eecd6ffe39fe8dea893b2356c6c5b5eddb5eeb2"
+ }
+}

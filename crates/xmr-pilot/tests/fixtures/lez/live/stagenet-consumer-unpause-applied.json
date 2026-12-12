@@ -1,0 +1,43 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-stagenet-publish-2026-12-11.json commands[6]",
+ "stdout": {
+  "app_id": "xmr-attestation-pilot-alpha",
+  "cfg": {
+   "allowed_sets": [
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+   ],
+   "app_id": "xmr-attestation-pilot-alpha",
+   "max_amount_atomic": "10000000000000",
+   "min_threshold": 3,
+   "paused": false
+  },
+  "command": "consumer-unpause",
+  "deployment": "stagenet",
+  "mode_warnings": [],
+  "outcome": {
+   "block": "41",
+   "dry_run": {
+    "declared_gas": "19684",
+    "fee_at_head": "130280",
+    "height": "40",
+    "metered_cycles": "15747",
+    "reserve_at_head": "161776",
+    "wire_bytes": "538"
+   },
+   "fee": {
+    "fee_base": "130280",
+    "gas_exec": "15747",
+    "gas_stor": "538",
+    "refund": "31496",
+    "tip": "0"
+   },
+   "op": "SetPaused",
+   "stage": "applied",
+   "tx": "52ab81a77d9d52d457ac164f0aac178f62d162d44a92ab9a794b3bcb68c97855"
+  },
+  "paused": false,
+  "reason": "verify.md: 75 checks passed, 0 failed; opening consumption, 8.2 step 6",
+  "stage": "applied"
+ }
+}

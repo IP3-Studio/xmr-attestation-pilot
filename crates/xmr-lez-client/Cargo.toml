@@ -1,0 +1,20 @@
+[package]
+name = "xmr-lez-client"
+version = "0.1.0"
+description = "LEZ client for the XMR attestation pilot: JSON-RPC, wallet driver, deployment manifest, secrets checks, readback and the stages of spec/LEZ-PROGRAMS-v1-alpha.md 7.5"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xmr-lez-wire = { path = "../xmr-lez-wire" }
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+xmr-pilot-json = { path = "../xmr-pilot-json" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Plain HTTP JSON-RPC to the sequencer on loopback (design 8.1); no TLS.
+ureq = { version = "2", default-features = false, features = ["json"] }
+sha2 = "0.10"
+# Process checks (pid, owner) and file modes (design 7.1, 8.1).
+libc = "0.2"
+getrandom = "0.2"

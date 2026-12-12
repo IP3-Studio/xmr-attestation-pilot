@@ -1,0 +1,28 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[283]",
+ "stdout": {
+  "agreement_id": "4d8690bb8c55e242edebf284542308771825f3b2d87f990bdf01a808e7709ab3",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "block": "186",
+  "code": 54,
+  "code_learned_after_the_fact": true,
+  "code_name": "Paused",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "fee": {
+   "fee_base": "497704",
+   "gas_exec": "61017",
+   "gas_stor": "1196",
+   "refund": "122040",
+   "tip": "0"
+  },
+  "op": "Consume",
+  "resumed": true,
+  "sequencer": "ok",
+  "shown_as": "LEZ refused it in block 186; fee paid",
+  "stage": "reverted",
+  "statement_hash": "82f122880eddc0941aec44a196a3f10119feee05f5cdd129984f0794ace57452",
+  "tx": "4d2f5a84623ba4d8b5a2f629197b39748cd0ca4b10b2628899c713ba41bbc8d1"
+ }
+}

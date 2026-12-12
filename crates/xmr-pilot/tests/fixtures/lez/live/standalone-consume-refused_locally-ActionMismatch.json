@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[90]",
+ "stdout": {
+  "agreement_id": "397b49b681c7693be4c2a9824f26ce5daab95ea0d2ead202c244f8589a164307",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 73,
+  "code_name": "ActionMismatch",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "--action-reference differs from AGR.action_reference 8950547ca0205768f25010e4a47bff295f7a3e5ac04a90cfc06b1c6c2550a986",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: ActionMismatch",
+  "stage": "refused_locally",
+  "statement_hash": "ee877c2dc50e7dd6adb9d662cf8173f3eb04590809e7d082e2bf85ffd95aa910"
+ }
+}

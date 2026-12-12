@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-smoke-2026-12-11.json commands[37]",
+ "stdout": {
+  "agreement_id": "0ef52487b68f50593b477cb7198cbf8bad341125eb6f6c540d19ec159f9df1ca",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 75,
+  "code_name": "NotPublished",
+  "command": "consume",
+  "deployment": "smoke",
+  "detail": "no VP record for this agreement",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: NotPublished",
+  "stage": "refused_locally",
+  "statement_hash": "f039a3e7e2d4ae2b96442c3f62b128a3da89aadf54ee9ff251ee36135b018201"
+ }
+}

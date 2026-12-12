@@ -1,0 +1,85 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[123]",
+ "stdout": {
+  "accounts": {
+   "act": "2pgrXDrnVrhLkUeempGpV6NtYG6zrSJVpzRw7RT8DBxq",
+   "agr": "HJEu6gQvGDuF81kQeNzgGbmrm1A8PJS7yb6omZbEnbfb",
+   "used": "8q77V3DCHKax3X6ajRV2q5cDoCLpqAKzEZqvCbJSDPSs",
+   "vp": "CV3USRL1i8fDz5AcnU1uDQQattLfyEZdXfBM89pqfUk2"
+  },
+  "agreement_id": "16d2d029f263babe5709fad022f08b563d66fde2deb92b2fe4669579f52788cd",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "command": "status",
+  "consume": {
+   "shown_as": "not consumed yet",
+   "stage": "not_submitted"
+  },
+  "deployment": "it-final-a",
+  "height": "104",
+  "out_key": {
+   "read": false,
+   "why": "VP is absent, so no statement names the output"
+  },
+  "publish": {
+   "shown_as": "not published yet",
+   "stage": "not_submitted"
+  },
+  "records": {
+   "act": null,
+   "agr": {
+    "action_reference": "84a1228cef5e7a2a47d09b7438cac04da4f09252ab22158ed99f3eb6fe0fb85f",
+    "agreement_id": "16d2d029f263babe5709fad022f08b563d66fde2deb92b2fe4669579f52788cd",
+    "amount_atomic": "1000000000000",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "Gns2EC6M5SJNMTzASEYy9KrCQSVYRuoXDnXQe5FpyGG3",
+    "confirmations_required": "10",
+    "created_at_lez_height": "101",
+    "not_after_lez_height": "100000000",
+    "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+    "recipient_commitment": "52d64b84caa16e84fda3c519687508bd00121a36b3db68b06b731276f4647aa0",
+    "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+    "xmr_network": 1
+   },
+   "app": {
+    "app_id": "xmr-attestation-pilot-alpha",
+    "paused": false,
+    "sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ]
+   },
+   "cfg": {
+    "allowed_sets": [
+     "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0"
+    ],
+    "app_id": "xmr-attestation-pilot-alpha",
+    "max_amount_atomic": "10000000000000",
+    "min_threshold": 3,
+    "paused": false
+   },
+   "out": null,
+   "used": null,
+   "vp": null
+  },
+  "sequencer": "ok",
+  "tx_log": [
+   {
+    "agreement_id": "16d2d029f263babe5709fad022f08b563d66fde2deb92b2fe4669579f52788cd",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "block": "101",
+    "declared_gas": "57352",
+    "fee": {
+     "fee_base": "374088",
+     "gas_exec": "45881",
+     "gas_stor": "880",
+     "refund": "91768",
+     "tip": "0"
+    },
+    "op": "CreateAgreement",
+    "stage": "applied",
+    "time": "2026-12-11T12:28:44Z",
+    "tx": "ebe5a4f0f656770625f326d6f5801a455514251344fe06e5db322afcc118f36d"
+   }
+  ]
+ }
+}

@@ -1,0 +1,18 @@
+# 2026-12-10T12:50:28Z $TMPDIR/gate-verify-semantics/target-host/release/xmr_attest_full_bench results/xmr_attest_full.elf <alpha>/vectors/v1-alpha.json results/full-ipc.json (sandboxed)
+off-guest: registry 227 bytes, statement 264 bytes, hash a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397, 5/5 verify, forged [ok, ok, bad], not_after_lez_height 920000
+program image id [c0b9dce3, 4d49c11d, 734d62d7, 5d2f71de, 854c8b38, f34de070, 6cd2e72c, ac580df2]; user ELF 293396 bytes; ProgramBinary 325820 bytes; PT_LOAD 4; loadable 204672; gas limit 10000000; prove feature false
+null message to the observer-set record actor                  appr 0  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 228 bytes; record -
+1 approval: BelowThreshold, exit 24                            appr 1  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 578 bytes; record -
+3 approvals: accepted, VerifiedPayment written                 appr 3  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+5 approvals: accepted, VerifiedPayment written                 appr 5  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 890 bytes; record -
+3 approvals, 3rd forged: BadSignature, exit 23                 appr 3  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+replay of the 3-approval publication: write-once, exit 32      appr 3  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+3 approvals at block not_after+1: expired (validity window)    appr 3  LEZ charge  10000000  gas charged  10000000  [Failed to execute program: Operation not permitted (os error 1)]
+    direct T1 None (exit null), direct T2 None (exit null), T1+T2 None; tx 734 bytes; record -
+wrote $TMPDIR/gate-verify-semantics/results/full-ipc.json

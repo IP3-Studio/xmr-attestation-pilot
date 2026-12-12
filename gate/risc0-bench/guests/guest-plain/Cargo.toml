@@ -1,0 +1,19 @@
+[package]
+name = "xmr-gate-plain"
+version = "0.1.0"
+description = "Phase B gate guest, built against plain crates.io k256 and sha2 (no RISC Zero patches)"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Its own workspace, so its Cargo.lock has no [patch] at all.
+[workspace]
+
+[dependencies]
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+xmr-gate-guest-core = { path = "../guest-core" }
+
+# LEZ v0.4.1's [profile.release] (root Cargo.toml): fat LTO, one codegen unit.
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -1,0 +1,39 @@
+# Never commit deployments, wallets, keys or secrets.
+run/
+secrets/
+wallets/
+*.keys
+*.wallet
+*.password
+*.pem
+*.key
+.env
+.env.*
+
+# Build output and caches.
+target/
+.cargo-home/
+result
+result-*
+node_modules/
+__pycache__/
+*.pyc
+.logos-basecamp-dev/
+*.elf
+
+# The official Monero binaries: download them (README.md, "Monero binaries").
+/tools/
+
+# Internal working reports and work-in-progress archives: never published.
+/build-reports/
+/lez/build-reports/
+/wip/
+
+# Third-party sources fetched by scripts/fetch-third-party.sh.
+gate/lez-bench/lez-src/
+gate/lez-bench/vendor/
+gate/risc0-bench/vendor/
+
+# Local tool state.
+.claude/
+.DS_Store

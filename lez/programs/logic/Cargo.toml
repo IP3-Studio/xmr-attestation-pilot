@@ -1,0 +1,25 @@
+[package]
+name = "xmr-lez-logic"
+version = "0.1.0"
+description = "Handlers of the XMR attestation pilot's LEZ programs P and C as plain functions (spec/LEZ-PROGRAMS-v1-alpha.md sections 4-5), plus the host test simulator of 9.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# The flow simulator (src/sim.rs) for tests outside this crate; this crate's
+# own tests always have it.
+sim = []
+
+[dependencies]
+lee_core.workspace = true
+clock_core.workspace = true
+xmr-attest-protocol.workspace = true
+xmr-lez-wire.workspace = true
+borsh.workspace = true
+
+[dev-dependencies]
+# Integration tests (logic/tests/*.rs) get the simulator through this.
+xmr-lez-logic = { path = ".", features = ["sim"] }
+# Test vectors (alpha/vectors/*.json) if a test wants them.
+serde_json = "1"

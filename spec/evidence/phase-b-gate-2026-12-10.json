@@ -1,0 +1,528 @@
+{
+ "what": "Phase B LEZ gate: cost of the attestation check (registry and statement decode, statement hash, BIP-340 verify_approvals) in RISC Zero, as LEZ v0.4.1 meters it",
+ "date": "2026-12-10",
+ "lez": "logos-blockchain/logos-execution-zone v0.4.1 = 347821138182b9daf09b5a8472ef003d959f51b2",
+ "toolchain": "rzup 0.6.0: rust 1.94.1, cpp 2024.1.5, r0vm 3.1.0, cargo-risczero 3.1.0 (LEZ v0.4.1's risc0-base image versions); risc0-zkvm 3.1.0",
+ "verdict": "pass",
+ "summary": {
+  "cap": "MAX_GAS_EXEC = 10,000,000 gas per transaction and per block; gas = executor user cycles (SessionInfo::cycles), no paging or padding",
+  "lez_path_single_transition": {
+   "3_approvals": 1070661,
+   "5_approvals": 1646919,
+   "forged_exit_code": 1067661,
+   "forged_panic": 10000000,
+   "null": 5929
+  },
+  "lez_path_with_sha2_fork": {
+   "3_approvals": 984028,
+   "5_approvals": 1528550
+  },
+  "two_transition_model_by_verifier": {
+   "3_approvals": 1110128,
+   "5_approvals": 1686425,
+   "max_size_inputs_3": 1151342,
+   "max_size_inputs_5": 1726991,
+   "n16_16_approvals": 5306761
+  },
+  "bare_guest_lower_bound": {
+   "3_approvals": 978386,
+   "5_approvals": 1521343,
+   "one_verify_accelerated": "270,191-273,148",
+   "one_verify_plain": 5409272
+  },
+  "without_k256_fork": "3 approvals = 17,528,786 cycles: out of gas, charged 10,000,000",
+  "elf": "about 220-285 KB: 3 of 20 loader segments, 4 of 8 PT_LOAD, under 5% of 4 MiB loadable memory"
+ },
+ "measurements": {
+  "lez-bench": {
+   "versions": "LEZ: v0.4.1, commit 347821138182b9daf09b5a8472ef003d959f51b2, in gate/lez-bench/lez-src. The host links LEZ's own crates by path: lee, lee_core, fee_core, program_loader_core.\n\nrisc0, as pinned in LEZ (Cargo.toml:146-149 and Cargo.lock) and used here:\n- risc0-zkvm 3.1.0. Host features: std and client, plus prove for the in-process run. Guest: default-features = false, std.\n- risc0-circuit-rv32im 4.1.0.\n- risc0-binfmt 3.0.6.\n- risc0-zkos-v1compat 2.2.3.\n- risc0-zkvm-platform 2.2.3.\n- risc0-bigint2 1.4.14 with feature \"unstable\", pulled in by the k256 fork.\n- risc0-build 3.0.7. Its guest build is reproduced by build-guest.sh, not executed.\n- r0vm: risc0-r0vm 3.1.0 from rzup (~/.risc0/extensions/v3.1.0-cargo-risczero-aarch64-apple-darwin/r0vm).\n\nCrypto crates in the guest:\n- k256 0.13.4 from github.com/risc0/RustCrypto-elliptic-curves, tag k256/v0.13.4-risczero.1 = 7d4a8d6477e258ce4169ee4669cf92aee0582c39. Vendored and patched in by path. The plain-k256 ablation uses crates.io k256 0.13.4 instead.\n- crypto-bigint 0.5.5 from github.com/risc0/RustCrypto-crypto-bigint, rev 3ab63a6f1048833f7047d5a50532e4a4cc789384. This is LEZ's own patch; vendored.\n- sha2 0.10.9 from crates.io (software) in the gate variant \"lez\".\n- sha2 0.10.9 from github.com/risc0/RustCrypto-hashes, tag sha2-v0.10.9-risczero.0 = 8631fabdea7bdffa97b11868e04e73491d8e5bcf, in the \"sha2\" variant only.\n- LEZ's other two patches, vendored at LEZ's revisions: keccak (logos-blockchain/sponges 3a56e99771beedf04946eab21a4a62adc2951377) and curve25519-dalek (risc0 385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32).\n- borsh 1.6.1.\n\nToolchains:\n- Guest: rzup rustc 1.94.1-dev (06e01cb0d 2026-04-09) and riscv32-unknown-elf-gcc 13.2.0 (rzup cpp 2024.1.5). These are the rust and cpp versions LEZ's lez/docker/risc0-base.Dockerfile:34-37 installs.\n- Guest flags: target riscv32im-risc0-zkvm-elf, RISC0_FEATURE_bigint2 set, LEZ's guest profile (lto = \"fat\", codegen-units = 1).\n- Host: rustc 1.94.1 (e408947bf 2026-03-25). LEZ pins 1.98.1 for the host in rust-toolchain.toml.",
+   "metering_rule": "LEZ charges RISC Zero user cycles, precompile cycles included, and only for the metered action phase. Failures are charged differently: a panic or out-of-gas costs the whole gas limit, a non-zero exit costs the cycles used. Paths are relative to gate/lez-bench/lez-src.\n\nThe executor environment:\n- Program::run (lee/state_machine/src/program/mod.rs:107-119) builds an ExecutorEnv with only session_limit(Some(cycle_budget)) (:113) and the input.\n- handle_message_metered (:93-105) passes the remaining budget, cycle_budget - cycles_used (:100).\n\nWhere the cycle count comes from (execute_session, :124-165):\n- With the prove feature it calls image_cache::execute (:130): an in-process ExecutorImpl, cycles = session.user_cycles (image_cache/mod.rs:149-176, :173).\n- Without prove it calls default_executor().execute(env, elf) and takes info.cycles() (:132-134).\n- \"Session limit exceeded:\" becomes LeeError::OutOfGas (:149-151).\n- check_exit_code (:184-203): Halted(0) is success; any other code is ProgramExitedWithCode{code, cycles}.\n\nCharging:\n- charged_cycles (lee/state_machine/src/validated_state_diff/mod.rs:542-552): Ok → cycles_used; ProgramExitedWithCode → cycles_used + its cycles (:549); any other error, including a panic or out-of-gas, → the whole cycle_budget (:550).\n- from_public_transaction_metered is at :160-214, with the charge at :187.\n- Calling a deployed program goes through public_backend.rs:88-95, then load_program (program/mod.rs:213-227), attach_kernel (:207-209) and handle_message_metered. Loading the program for a call is not charged. LOADER_CYCLES_PER_BYTE (:33) applies only to messages sent to the program loader itself (run_program_loader, :554-577).\n\nSequencer settlement (lez/chain_state/src/apply.rs):\n- The transaction's gas_limit (:729) is the budget for from_public_transaction_metered (:732-734).\n- charged_cycles = charge.cycles.saturating_add(verify_gas).min(gas_limit) (:752), with verify_gas = 0 for public transactions.\n- The block total goes through accumulate_exec_gas (:755), and the receipt records gas_exec (:821).\n\nCaps:\n- MAX_GAS_EXEC = 2 × TARGET_GAS_EXEC (5,000,000) = 10,000,000 (lez/programs/fee/core/src/market.rs:10, :15). The comment at :13 says it caps action-phase gas only; reserve/refund and the fee/clock tail run unmetered.\n- Per transaction: gas_limit > MAX_GAS_EXEC is rejected (lez/programs/fee/core/src/validity.rs:56).\n- Per block: summed charged exec gas must stay ≤ MAX_GAS_EXEC, so the block cap is also 10,000,000 (validity.rs:102-104, called at apply.rs:755).\n- MAX_GAS_STOR = 1,000,000 bytes (market.rs:27).\n\nThe 33,554,432 budget: DEFAULT_PUBLIC_CYCLE_BUDGET = 1024·1024·32 (program/mod.rs:26) applies only to unmetered paths.\n- from_public_transaction (validated_state_diff/mod.rs:105-122, at :119), used through LeeTransaction::compute_state_diff (lez/common/src/transaction.rs:177-191) for fee-exempt transactions (apply.rs:439-441). These are genesis, system injections and sequencer-stake operations (lez/chain_state/src/classify.rs:153-154, 215-222).\n- Every other public transaction must declare a fee (classify.rs:226-227).\n- The fee settlement tail (validated_state_diff/mod.rs:232-244).\n\nDry-run budget:\n- The wallet uses budget = gas_limit.unwrap_or(config.gas_limit).min(MAX_GAS_EXEC) (lez/wallet/src/lib.rs:2661-2663). The default config.gas_limit is DEFAULT_GAS_LIMIT = MAX_GAS_EXEC (lib.rs:88, config.rs:191-193).\n- PublicRun::simulate (lib.rs:264-283) calls lee::simulate_public_transaction (lee/state_machine/src/privacy_preserving_transaction/circuit/mod.rs:566-606). It runs programs through the same handle_message_metered (:287) and charges with the same charged_cycles (:605).\n- The wallet then declares gas_limit = with_gas_margin(cycles).min(budget) (lib.rs:2683), with a default margin of 25% (config.rs:196-198).\n\nrisc0 side (risc0-zkvm 3.1.0, risc0-circuit-rv32im 4.1.0, under .cargo-home/registry/src/index.crates.io-1949cf8c6b5b557f):\n- session_limit becomes CycleLimit::Hard (risc0-zkvm-3.1.0/src/host/server/exec/executor.rs:191-192, run at :212).\n- Before every step the executor checks `if self.cycles.user >= max_cycles { bail!(\"Session limit exceeded: …\") }` (risc0-circuit-rv32im-4.1.0/src/execute/executor.rs:241-249).\n- cycles.user is raised by inc_user_cycles (:460-461). The bigint precompile ecall adds its cycles there too (:664-667).\n- Paging cycles, reserved cycles and the 2^po2 padding of each segment are tracked separately (:302-307) and are never compared with the limit.\n- SessionInfo::cycles() is the sum of segment user cycles, \"without any overhead for continuations or po2 padding\" (risc0-zkvm-3.1.0/src/host/api/mod.rs:402-408). Segment counts come from segment.user_cycles() (api/server.rs:1114 for r0vm, client/prove/local.rs:67 in process).\n\nExecutor builds:\n- The Docker sequencer builds with prove (lez/sequencer/service/Dockerfile:16, :27): in-process executor.\n- `just run-sequencer-standalone` builds without it (Justfile:141-144): r0vm over IPC (risc0-zkvm-3.1.0/src/host/client/prove/mod.rs:230-247).\n\nPrecompiles: nothing in LEZ disables them.\n- The env carries only session_limit and the input.\n- A grep of lee/ and lez/ for segment_limit_po2, enable_syscall, RISC0_FEATURE, bigint2, coprocessor and segment_limit found nothing; \"unstable\" matched only sort_unstable calls.\n- RISC0_DEV_MODE appears only in a Justfile test recipe (Justfile:46).\n- The k256 fork's bigint2 precompile is enabled at guest build time by RISC0_FEATURE_bigint2. risc0-bigint2-1.4.14/src/lib.rs:49-60 refuses to compile without it. risc0-build sets it at lib.rs:434 and docker.rs:158.\n\nLoader limits (lee/program_loader/src/lib.rs):\n- MAX_PROGRAM_SEGMENTS 20 (:19, enforced at :181 and :205).\n- MAX_SEGMENT_DATA_LEN 96 KiB (:24). This is the chunk size for the user ELF and, per :23, a client-side batching choice rather than an enforced limit.\n- MAX_LOAD_SEGMENTS 8 (:27, asserted at :381).\n- MAX_LOADABLE_MEMORY 4 MiB (:30, asserted at :385).\n\nHow my numbers map onto this:\n- lez_gas is min(charge.cycles, gas_limit) from LEZ's own ValidatedStateDiff::from_public_transaction_metered, with gas_limit = MAX_GAS_EXEC = 10,000,000.\n- user_cycles is info.cycles() from a direct default_executor() run of the same input. In every completed case it equals lez_gas exactly.\n- total_cycles is Σ 2^po2 over the segments, which is risc0's session total. It is not charged.",
+   "measurements": [
+    {
+     "case": "null message (lez variant)",
+     "approvals": 0,
+     "accelerated": true,
+     "lez_gas": 5929,
+     "user_cycles": 5929,
+     "total_cycles": 32768,
+     "notes": "Halted(0); 1 segment (po2 15). Same numbers on r0vm IPC (results/lez-ipc.log) and in-process with prove (results/lez-prove-inprocess.log). Message 1 byte."
+    },
+    {
+     "case": "1 valid approval, below threshold 3 (lez variant)",
+     "approvals": 1,
+     "accelerated": true,
+     "lez_gas": 489725,
+     "user_cycles": 489725,
+     "total_cycles": 1048576,
+     "notes": "Rejected with exit code 24 (BelowThreshold), so it is charged only the cycles used. 1 segment (po2 20). The approval is the first one of approvals-valid-exactly-t-3-of-5. Message 583 bytes. Same on both executors."
+    },
+    {
+     "case": "3 valid approvals, accepted (lez variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 1070661,
+     "user_cycles": 1070661,
+     "total_cycles": 1179648,
+     "notes": "Gate case. Success; the record (statement hash a35acdae…e397 || 03) is written to the actor state. 10.7% of the 10,000,000 tx and block cap. Segments (20, 979967) and (17, 90694). Vector approvals-valid-exactly-t-3-of-5. Message 739 bytes. Same on both executors."
+    },
+    {
+     "case": "5 valid approvals, accepted (lez variant)",
+     "approvals": 5,
+     "accelerated": true,
+     "lez_gas": 1646919,
+     "user_cycles": 1646919,
+     "total_cycles": 2097152,
+     "notes": "Success, record written with count 05. 16.5% of the cap. Segments (20, 979278) and (20, 667641). Vector approvals-valid-all-n-5-of-5. Message 895 bytes. Each verification past the third costs 288,129, the difference (1,646,919 - 1,070,661) / 2 of two measurements. Same on both executors."
+    },
+    {
+     "case": "forged: 3rd of 3 signatures has s bit-flipped, rejected by exit code (lez variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 1067661,
+     "user_cycles": 1067661,
+     "total_cycles": 1179648,
+     "notes": "Exit code 23 (BadSignature), charged the cycles used. Segments (20, 979955) and (17, 87706). Vector approvals-bad-signature-s-bit-flipped; checked off-guest to verify as [ok, ok, bad]. Same on both executors."
+    },
+    {
+     "case": "forged, rejected by panic (lez variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 10000000,
+     "notes": "'Guest panicked: attestation rejected, code 23'. LEZ charges the whole gas limit on a panic (validated_state_diff/mod.rs:550). The program should reject with an exit code. There are no cycle figures because the session errored."
+    },
+    {
+     "case": "null message (sha2 variant: k256 fork + RISC Zero sha2 fork)",
+     "approvals": 0,
+     "accelerated": true,
+     "lez_gas": 5929,
+     "user_cycles": 5929,
+     "total_cycles": 65536,
+     "notes": "Halted(0); results/lez-ipc-sha2.log (r0vm IPC)."
+    },
+    {
+     "case": "1 approval, below threshold (sha2 variant)",
+     "approvals": 1,
+     "accelerated": true,
+     "lez_gas": 434828,
+     "user_cycles": 434828,
+     "total_cycles": 524288,
+     "notes": "Exit code 24; 1 segment (po2 19)."
+    },
+    {
+     "case": "3 valid approvals (sha2 variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 984028,
+     "user_cycles": 984028,
+     "total_cycles": 1081344,
+     "notes": "Success. Segments (20, 981500) and (15, 2528). 86,633 less than the lez variant."
+    },
+    {
+     "case": "5 valid approvals (sha2 variant)",
+     "approvals": 5,
+     "accelerated": true,
+     "lez_gas": 1528550,
+     "user_cycles": 1528550,
+     "total_cycles": 2097152,
+     "notes": "Success. Segments (20, 984515) and (20, 544035). 118,369 less than the lez variant; 272,261 per extra verification."
+    },
+    {
+     "case": "forged, exit code (sha2 variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 981028,
+     "user_cycles": 981028,
+     "total_cycles": 1064960,
+     "notes": "Exit code 23. Segments (20, 980147) and (14, 881)."
+    },
+    {
+     "case": "forged, panic (sha2 variant)",
+     "approvals": 3,
+     "accelerated": true,
+     "lez_gas": 10000000,
+     "notes": "Guest panicked; full gas limit charged."
+    },
+    {
+     "case": "null message (plain-k256 ablation: crates.io k256, no EC acceleration)",
+     "approvals": 0,
+     "accelerated": false,
+     "lez_gas": 5929,
+     "user_cycles": 5929,
+     "total_cycles": 65536,
+     "notes": "Halted(0); results/lez-ipc-plain-k256.log (r0vm IPC)."
+    },
+    {
+     "case": "1 approval, below threshold (plain-k256 ablation)",
+     "approvals": 1,
+     "accelerated": false,
+     "lez_gas": 6710790,
+     "user_cycles": 6710790,
+     "total_cycles": 7340032,
+     "notes": "Exit code 24; 7 segments of po2 20. One unaccelerated verification costs about 13.7 times the accelerated case."
+    },
+    {
+     "case": "3 valid approvals (plain-k256 ablation)",
+     "approvals": 3,
+     "accelerated": false,
+     "lez_gas": 10000000,
+     "notes": "Out of gas: 'Execution exceeded its cycle budget of 10000000 cycles'. The direct run reports 'Session limit exceeded: 10000000 >= 10000000'. It does not fit without the accelerated k256 fork."
+    },
+    {
+     "case": "5 valid approvals (plain-k256 ablation)",
+     "approvals": 5,
+     "accelerated": false,
+     "lez_gas": 10000000,
+     "notes": "Out of gas (session limit exceeded)."
+    },
+    {
+     "case": "forged, exit code (plain-k256 ablation)",
+     "approvals": 3,
+     "accelerated": false,
+     "lez_gas": 10000000,
+     "notes": "Out of gas before reaching the exit."
+    },
+    {
+     "case": "forged, panic (plain-k256 ablation)",
+     "approvals": 3,
+     "accelerated": false,
+     "lez_gas": 10000000,
+     "notes": "Out of gas."
+    }
+   ],
+   "elf": "Gate variant \"lez\" (results/elf/xmr_attest_bench-lez.elf) against the LEZ loader caps:\n\n| Measure | Value | LEZ cap |\n|---|---|---|\n| User ELF | 284,224 bytes, unstripped | none in bytes |\n| Deploy segments at MAX_SEGMENT_DATA_LEN = 96 KiB | 3 | MAX_PROGRAM_SEGMENTS = 20, which is 1,966,080 bytes at standard chunking |\n| PT_LOAD segments | 4 | MAX_LOAD_SEGMENTS = 8 |\n| Loadable memory (Σ p_memsz) | 195,800 bytes | MAX_LOADABLE_MEMORY = 4,194,304 (4.7% used) |\n\n- The four PT_LOAD segments are R 0x114 at 0x10000, RX 0x28b5c at 0x200800, R 0x6f40 at 0x22a360, and RW filesz 0x58 / memsz 0x128 at 0x2322a0. Entry point 0x200d04.\n- With the v1compat kernel attached, the ProgramBinary is 316,648 bytes.\n- Image id [6ee82447, 4bb0ba8d, 1a74bf2a, 583faedf, 3047bc74, 510994e8, 8acb7164, b0eb94f8].\n- Stripped with riscv32-unknown-elf-strip, the ELF is 198,084 bytes; stripping is not needed.\n\nThe other two variants:\n\n| Variant | User ELF | Deploy segments | PT_LOAD | Loadable memory | ProgramBinary |\n|---|---|---|---|---|---|\n| sha2 | 268,264 | 3 | 4 | 179,848 | 300,688 |\n| plain-k256 | 303,892 | 4 | 4 | 215,644 | 336,316 |\n\nFor comparison, LEZ's own program binaries in lez-src/artifacts/lez/programs/*.bin are 265,336 to 513,640 bytes.\n\nThe genesis placement used in the bench (GenesisBuilder::with_programs_at, the same header-plus-segment-chain layout as a loader deploy) and the deploy-time asserts at program_loader/src/lib.rs:381 and :385 accepted every variant.",
+   "conclusion": "The gate passes, with a wide margin. The alpha keeps BIP-340; switching to Ed25519 is not needed.\n\nWhat was measured: on LEZ v0.4.1's own public-execution function (ValidatedStateDiff::from_public_transaction_metered with gas_limit = MAX_GAS_EXEC, then the apply.rs:752 clamp), a lee_core program that decodes the real registry and statement, hashes the statement and runs verify_approvals with threshold 3 is charged:\n\n| Approvals | Gas charged | Share of the 10,000,000 cap | Headroom |\n|---|---|---|---|\n| 3 | 1,070,661 | 10.7% | 8,929,339 |\n| 5 | 1,646,919 | 16.5% | 8,353,081 |\n\nThe cap applies both per transaction and per block.\n\nArithmetic on these measurements:\n- Each verification past the third adds 288,129 gas.\n- One block holds 9 three-approval publications or 6 five-approval ones.\n- The wallet's 25% dry-run margin would declare 1,338,327 or 2,058,649.\n- Extrapolating linearly, about 33 approvals would fit in one transaction. This is not measured; the vectors have only 5 signers.\n\nThe numbers are identical on both of LEZ's executor paths: r0vm IPC (standalone sequencer) and in-process with prove (Docker sequencer).\n\nWhat the result depends on:\n- RISC Zero's accelerated k256 fork, together with LEZ's existing crypto-bigint patch, is required. With crates.io k256, one verification alone costs 6,710,790, and 3 approvals run out of the 10M budget.\n- Adding RISC Zero's sha2 fork saves a further 8.1% at 3 approvals (984,028) and 7.2% at 5 (1,528,550). It is optional.\n\nDesign rule from the measurements: the on-chain program must reject with a non-zero exit code (env::exit), never a panic. A panic is charged the full gas limit, 10,000,000 here; an exit code is charged only the cycles used (about 1.07M for the forged case).",
+   "caveats": "1. Bench transaction. The transaction has no fee declaration and no signers, and it calls from_public_transaction_metered directly rather than going through classify and block assembly. It therefore excludes the unmetered reserve/refund and fee/clock tail (market.rs:13-14) and storage gas (the serialized transaction bytes, metered against MAX_GAS_STOR; the message is 739 bytes at 3 approvals and 895 at 5). The exec charge is the one apply.rs:752 computes for public transactions (verify_gas = 0).\n\n2. Genesis placement. The program was placed at genesis with GenesisBuilder::with_programs_at, which uses the same loader-header and segment-chain layout as a live deploy (genesis.rs:59-63). The deploy transactions themselves were not run. The receiving account was also seeded at genesis.\n\n3. Program scope. The gate program does not check statement expiry or any other time field.\n\n4. Vendored patches. The sandbox refused libgit2 checkouts (.git/hooks). LEZ's three git patches and the k256 and sha2 forks were therefore vendored at the exact same commits and patched in by path, not as git patches. bench/Cargo.lock was seeded from LEZ's Cargo.lock.\n\n5. Shared CARGO_HOME changes:\n- Six crates were unpacked by cargo-sandboxed.sh without their .gitmodules or .vscode entries, which the sandbox refused, and marked .cargo-ok by hand: wasi-0.11.1+wasi-snapshot-preview1, embedded-io-0.4.0, bit-vec-0.8.0, yaml-rust2-0.10.4, twox-hash-1.6.3 and liblzma-0.4.6. Those files are not compiled.\n- A valid bare git db remains at .cargo-home/git/db/rustcrypto-crypto-bigint-f5411ce8eb834006.\n\n6. Guest build. risc0-build strips CARGO_HOME, so its guest build was reproduced in build-guest.sh rather than executed. The guest was built locally with rzup rust 1.94.1, the version LEZ's risc0-base Dockerfile installs, not with cargo risczero's Docker build (LEZ uses tag r0.1.91.1 for its own programs). Image IDs therefore differ from a Docker build, and another compiler version could shift cycle counts slightly.\n\n7. Host builds:\n- The host was built with rustc 1.94.1, not LEZ's pinned 1.98.1. This affects host code only, not guest cycles.\n- The prove host was built with RISC0_SKIP_BUILD_KERNELS=1, which only skips the GPU proving kernels; execution does not use them.\n\n8. Direct-executor breakdown. The user_cycles and total_cycles figures come from a direct default_executor() run with a hand-built ReceiveInput. Its info.cycles() matched LEZ's charge exactly in every completed case.\n\n9. Sandbox. r0vm IPC fails inside the sandbox, and LEZ then charges the full 10,000,000 as an execution error. The IPC numbers come from runs with the sandbox disabled for the bench binary only. The in-process run stayed inside the sandbox and gives identical numbers.\n\n10. Not measured:\n- Proving cost (LEZ gas meters execution only).\n- More than 5 approvals (no real vectors exist).\n- A full end-to-end sequencer submission.\n\n11. Timing. Work stopped at 12:39 GMT, 27 minutes into the 90-minute budget. Nothing from the task scope is missing."
+  },
+  "risc0-bench": {
+   "versions": "LEZ: tag v0.4.1 = commit 347821138182b9daf09b5a8472ef003d959f51b2. I read the Cargo.lock through raw.githubusercontent.com and the source from a codeload snapshot; nothing was cloned.\n\nrisc0 crates. All of these have the same version and checksum as LEZ's Cargo.lock:\n- risc0-zkvm =3.1.0. LEZ root Cargo.toml:146 declares it, and Cargo.lock:10442 resolves it with checksum e204f853cb4e40174b1c1fb697cbc79fbd443595311e2d68c33a6a7be7ba6351.\n- risc0-zkvm-platform 2.2.3\n- risc0-binfmt 3.0.6\n- risc0-zkos-v1compat 2.2.3\n- risc0-build 3.0.7. It appears in the host lock, and build-guests.sh mirrors its guest build.\n- risc0-circuit-rv32im, risc0-circuit-keccak and risc0-circuit-recursion 4.1.0\n- risc0-core 3.0.2\n- risc0-zkp 3.0.6\n- risc0-groth16 3.0.6\n- risc0-bigint2 1.4.14 is the exception: only the accelerated guest has it, pulled in by the k256 fork, and LEZ's lock has no counterpart.\n\nAccelerated guest. These are the forks from the RISC Zero 3.1 docs, \"Precompiles > Patched Crates\". Each was fetched as a codeload tarball at its tag commit and patched in with [patch.crates-io] by path. Cargo.lock shows all three resolved to the path forks.\n- k256 0.13.4: risc0/RustCrypto-elliptic-curves, tag k256/v0.13.4-risczero.1, commit 7d4a8d6477e258ce4169ee4669cf92aee0582c39. Tarball sha256 800d05a46291b0dc1b8cfeb8d25b74c71925969c477a9df7e27f3c074dded153.\n- sha2 0.10.9: risc0/RustCrypto-hashes, tag sha2-v0.10.9-risczero.0, commit 8631fabdea7bdffa97b11868e04e73491d8e5bcf. Tarball sha256 f31a5b008bb68ceffaf9cc9400a3c8717fa88603bdef4b3ca3682a1d91c82eb9.\n- crypto-bigint 0.5.5: risc0/RustCrypto-crypto-bigint, tag v0.5.5-risczero.0, commit 3ab63a6f1048833f7047d5a50532e4a4cc789384. This is the same rev LEZ patches in at Cargo.toml:285. Tarball sha256 730a60cab7cafab391f146078df74b0ad2bcbb6d56bc1ae7fc26d13753b919bd.\n\nPlain guest (crates.io):\n- k256 0.13.4, checksum f6e3919b..., same as LEZ's lock.\n- sha2 0.10.9, checksum a7507d81..., same as LEZ's lock.\n- crypto-bigint 0.5.5, checksum 0dc92fb5.... LEZ's own workspace uses the git fork instead.\n\nToolchain. Everything was already installed by rzup 0.6.0; nothing was installed or changed. It matches lez/docker/risc0-base.Dockerfile:34-37:\n- rust 1.94.1 (rustc 1.94.1-dev 06e01cb0d 2026-04-09)\n- cpp 2024.1.5 (riscv32im-osx-arm64)\n- r0vm 3.1.0\n- cargo-risczero 3.1.0\n- host cargo 1.94.1\n- Guest target riscv32im-risc0-zkvm-elf, built with fat LTO and codegen-units=1, as in LEZ's release profile.",
+   "metering_rule": "All paths are at LEZ commit 3478211 (v0.4.1). Gas means user cycles.\n\nHow a call is metered:\n- lee/state_machine/src/program/mod.rs:107-119 (run) runs each call with ExecutorEnv session_limit(Some(cycle_budget)).\n- :124-165 (execute_session) returns info.cycles() and maps a hit limit to out-of-gas.\n- SessionInfo::cycles() is the sum of segment user cycles: risc0-zkvm-3.1.0 src/host/api/mod.rs:388-421 and src/host/api/server.rs:1111-1114. It includes no paging or po2 padding.\n- :83-91 (handle_message) runs with the remaining budget. :93-105 (handle_message_metered) adds the cycles to the transaction's count.\n- A deployed program is loaded with load_program and metered the same way (lee/state_machine/src/validated_state_diff/public_backend.rs:89-95).\n- Calling a deployed program has no per-byte loader charge. LOADER_CYCLES_PER_BYTE (validated_state_diff/mod.rs:31-33) only applies to messages sent to the loader itself (public_backend.rs:75-84).\n\nPer-transaction cap:\n- lez/chain_state/src/apply.rs:729-751 (settle_charged_transaction) runs a public transaction metered at its declared gas_limit, via from_public_transaction_metered (validated_state_diff/mod.rs:160-187).\n- apply.rs:752 charges cycles.min(gas_limit).\n- lez/programs/fee/core/src/validity.rs:56 rejects gas_limit > MAX_GAS_EXEC.\n- MAX_GAS_EXEC = 2*TARGET_GAS_EXEC = 10,000,000 (lez/programs/fee/core/src/market.rs:10, :13-15). Per its comment, it caps action-phase gas only; reserve/refund settlement and the fee/clock tail run unmetered.\n\nPer-block cap:\n- apply.rs:754-760 adds each charge through accumulate_exec_gas, which errors above MAX_GAS_EXEC (validity.rs:102-108).\n- The sequencer admits transactions by declared gas_limit against the same 10M (lez/sequencer/core/src/lib.rs:105-122), then snaps to the charged gas (:124-130).\n\nWhat failures are charged (validated_state_diff/mod.rs:538-552, charged_cycles):\n- Success: the metered cycles.\n- Non-zero exit (ProgramExitedWithCode, program/mod.rs:184-203): the metered cycles, including the failing call.\n- Panic or session limit: the full budget, i.e. the gas_limit.\n\nDEFAULT_PUBLIC_CYCLE_BUDGET:\n- It is 32M (program/mod.rs:23-26), \"for public execution paths that do not carry a transaction-specific budget\".\n- Re-checked, the task's \"only for dry runs\" is not exact. Outside tests its uses are:\n  - from_public_transaction (validated_state_diff/mod.rs:106-122). The chain uses it for genesis transactions and each block's fee and clock transactions (apply.rs:215-221, :286-287, :296-297).\n  - from_fee_settlement_invocation (:223).\n  - The unmetered from_privacy_preserving_transaction (:323).\n  - simulate_whole, the wallet-side simulation that prepares a private proof (privacy_preserving_transaction/circuit/mod.rs:609-631).\n- The wallet's public dry run does not use 32M. It simulates at the declared or configured gas limit, capped at MAX_GAS_EXEC (lez/wallet/src/lib.rs:2660-2663, :2845). DEFAULT_GAS_LIMIT = MAX_GAS_EXEC (:87), and a measured limit adds public_gas_margin_percent (:2431-2435).\n- A charged private transaction runs at most the block's remaining exec gas (apply.rs:535-563).\n- So the binding limit for the attestation call is 10M, per transaction and per block.\n\nStorage gas is a separate dimension: data_bytes, MAX_GAS_STOR 1,000,000 per transaction and per block (market.rs:25, :27; validity.rs:51, :112-118; apply.rs:761-767). This benchmark does not exercise it.\n\nProgram loader limits (lee/program_loader/src/lib.rs):\n- :19 MAX_PROGRAM_SEGMENTS 20\n- :24 MAX_SEGMENT_DATA_LEN 96 KiB. This is a recommended client chunk size, not enforced.\n- :27 MAX_LOAD_SEGMENTS 8\n- :30 MAX_LOADABLE_MEMORY 4 MiB\n- loadable_memory is at :147-165, and the limits are asserted at :377-387.\n\nHow my numbers map onto this:\n- lez_gas below = the measured user_cycles (SessionInfo::cycles()), which is exactly what LEZ meters, for every run under 10M.\n- Accepted runs are charged that amount. Rejections (exit 4 or 5) are charged it too, and the transaction reverts.\n- The plain runs over 10M would hit the session limit and be charged the full gas_limit. I measured this for 3 and 5 approvals: \"Session limit exceeded: 10000000 >= 10000000\".\n- total_cycles (sum of 2^po2) is the proving cost only; LEZ gas does not count it.\n- The real LEZ program's extra work around this check is not included: borsh ReceiveInput decode, account I/O and the Transition commit.",
+   "measurements": [
+    {
+     "case": "0 approvals (vector approvals-below-threshold-zero-approvals), protocol mode",
+     "approvals": 0,
+     "accelerated": true,
+     "user_cycles": 162261,
+     "total_cycles": 262144,
+     "lez_gas": 162261,
+     "notes": "How it was measured: the full pipeline runs with an empty approval list; verify_approvals returns BelowThreshold and the guest exits 5 (host asserted Halted(5)). In LEZ a non-zero exit is charged its metered cycles and the tx reverts. 1 segment, po2 18. Step deltas: entry 365; read+parse 535; Registry::decode 147,497; statement decode 3,324; policy+expiry 319; set-id check 4,613; statement_hash 2,307; verify_approvals 103; commit+exit 3,198. r0vm: 1,355 BigInt ecalls (46,070 cycles), 12 Sha2 (1,092). Per-signature-mode run: 162,264."
+    },
+    {
+     "case": "1 approval (vector approvals-below-threshold-1-of-3), protocol mode",
+     "approvals": 1,
+     "accelerated": true,
+     "user_cycles": 433334,
+     "total_cycles": 524288,
+     "lez_gas": 433334,
+     "notes": "How it was measured: one valid BIP-340 signature is verified, then BelowThreshold, exit 5 (host asserted Halted(5)). 1 segment, po2 19. verify_approvals 270,915. Per-signature mode: bip340::verify 270,797; run total 433,648. 3,208 BigInt ecalls (184,417 cycles)."
+    },
+    {
+     "case": "3 approvals (vector approvals-valid-exactly-t-3-of-5), protocol mode",
+     "approvals": 3,
+     "accelerated": true,
+     "user_cycles": 978386,
+     "total_cycles": 1048576,
+     "lez_gas": 978386,
+     "notes": "Accepted, Halted(0). That is 9.8% of MAX_GAS_EXEC, leaving 9,021,614 below 10M. 1 segment, po2 20. verify_approvals 815,154; everything else 163,232, of which Registry::decode is 147,497. Per-signature mode: 270,797 / 273,148 / 270,576; run 979,109. Rerun with session_limit(Some(10,000,000)): ran to completion, Halted(0), 978,386. 6,925 BigInt ecalls (462,649 cycles), 24 Sha2 (1,980)."
+    },
+    {
+     "case": "4 approvals (vector approvals-valid-t-plus-1), protocol mode",
+     "approvals": 4,
+     "accelerated": true,
+     "user_cycles": 1247536,
+     "total_cycles": 1572864,
+     "lez_gas": 1247536,
+     "notes": "Accepted, Halted(0); 12.5% of the cap. 2 segments, po2 20 and 19. verify_approvals 1,083,928. Per-signature mode: 270,797 / 270,576 / 270,191 / 270,993; run 1,248,475."
+    },
+    {
+     "case": "5 approvals (vector approvals-valid-all-n-5-of-5), protocol mode",
+     "approvals": 5,
+     "accelerated": true,
+     "user_cycles": 1521343,
+     "total_cycles": 2097152,
+     "lez_gas": 1521343,
+     "notes": "Accepted, Halted(0). That is 15.2% of the cap, leaving 8,478,657 below 10M. 2 segments, po2 20 and 20. verify_approvals 1,357,494. Per-signature mode: 270,797 / 273,148 / 270,576 / 270,191 / 270,993; run 1,522,830. Rerun with session_limit 10,000,000: ran to completion, Halted(0), 1,521,343. With n=5 this is the most verifications any input can trigger: more approvals than registry observers returns TooManyApprovals before any verify (approvals.rs:48-50). 10,629 BigInt ecalls (739,009 cycles)."
+    },
+    {
+     "case": "3 approvals, 3rd forged by flipping a bit of s (vector approvals-bad-signature-s-bit-flipped), protocol mode",
+     "approvals": 3,
+     "accelerated": true,
+     "user_cycles": 978580,
+     "total_cycles": 1048576,
+     "lez_gas": 978580,
+     "notes": "Must fail, and it does: BadSignature, exit 4 (host asserted Halted(4)). The cycle count shown is the cycles until failure; verify_approvals stops at the first bad signature, here the 3rd. 1 segment, po2 20. verify_approvals 815,347. Per-signature mode: 270,797 / 273,148 / 270,775 (the forged one fails); run 979,303. A forged signature in 1st position was not measured."
+    },
+    {
+     "case": "3 approvals, 3rd signs a different statement hash (vector approvals-bad-signature-over-other-statement-hash), protocol mode",
+     "approvals": 3,
+     "accelerated": true,
+     "user_cycles": 979322,
+     "total_cycles": 1048576,
+     "lez_gas": 979322,
+     "notes": "Must fail, and it does: BadSignature, exit 4. The cycle count shown is the cycles until failure. verify_approvals 816,089. Per-signature mode: 270,797 / 273,148 / 271,517 (fails); run 980,045."
+    },
+    {
+     "case": "0 approvals (approvals-below-threshold-zero-approvals), plain crates.io build",
+     "approvals": 0,
+     "accelerated": false,
+     "user_cycles": 1299366,
+     "total_cycles": 1572864,
+     "lez_gas": 1299366,
+     "notes": "BelowThreshold, exit 5. 2 segments, po2 20 and 19. Registry::decode 1,245,642; set-id 24,120; statement_hash 21,760. No BigInt ecalls; only the zkVM's own 5 Sha2 calls."
+    },
+    {
+     "case": "1 approval (approvals-below-threshold-1-of-3), plain crates.io build",
+     "approvals": 1,
+     "accelerated": false,
+     "user_cycles": 6708914,
+     "total_cycles": 7340032,
+     "lez_gas": 6708914,
+     "notes": "BelowThreshold after one verify, exit 5. 7 segments at po2 20. verify_approvals 5,409,390. Per-signature mode: bip340::verify 5,409,272; run 6,709,228."
+    },
+    {
+     "case": "3 approvals (approvals-valid-exactly-t-3-of-5), plain crates.io build",
+     "approvals": 3,
+     "accelerated": false,
+     "user_cycles": 17528786,
+     "total_cycles": 18874368,
+     "notes": "Accepted with no limit, but 175.3% of MAX_GAS_EXEC. Rerun with session_limit 10,000,000: 'Session limit exceeded: 10000000 >= 10000000'. In LEZ this is out-of-gas: the tx reverts and is charged its full gas_limit (charged_cycles), so lez_gas is left unset. 18 segments at po2 20. Per-signature: 5,409,272 each."
+    },
+    {
+     "case": "4 approvals (approvals-valid-t-plus-1), plain crates.io build",
+     "approvals": 4,
+     "accelerated": false,
+     "user_cycles": 22939172,
+     "total_cycles": 24117248,
+     "notes": "Accepted with no limit; over the 10M cap (229.4%). Not rerun with a session limit. 23 segments."
+    },
+    {
+     "case": "5 approvals (approvals-valid-all-n-5-of-5), plain crates.io build",
+     "approvals": 5,
+     "accelerated": false,
+     "user_cycles": 28349103,
+     "total_cycles": 29884416,
+     "notes": "Accepted with no limit; 283.5% of the cap. Rerun with session_limit 10,000,000: 'Session limit exceeded: 10000000 >= 10000000'. 29 segments: 28 at po2 20, 1 at 19."
+    },
+    {
+     "case": "3 approvals, 3rd forged by flipping a bit of s (approvals-bad-signature-s-bit-flipped), plain crates.io build",
+     "approvals": 3,
+     "accelerated": false,
+     "user_cycles": 17528781,
+     "total_cycles": 18874368,
+     "notes": "BadSignature, exit 4, with no limit. Cycles until failure 17,528,781, over the cap. Failing verify 5,409,272 (per-signature mode run 17,529,504)."
+    },
+    {
+     "case": "3 approvals, 3rd signs a different statement hash (approvals-bad-signature-over-other-statement-hash), plain crates.io build",
+     "approvals": 3,
+     "accelerated": false,
+     "user_cycles": 17528382,
+     "total_cycles": 18874368,
+     "notes": "BadSignature, exit 4, with no limit; over the cap. Failing verify 5,408,873 (per-signature mode run 17,529,105)."
+    }
+   ],
+   "elf": "Both builds fit LEZ's loader limits with wide margin. Each needs 3 of the 20 allowed segment accounts, 4 of the 8 allowed PT_LOAD segments, and under 4.4% of the 4 MiB loadable-memory cap.\n\nI measured the user ELF, which is what gets deployed; LEZ attaches the v1compat kernel at run time. PT_LOAD count and p_memsz were computed with LEZ's own loadable_memory logic and cross-checked with riscv32-unknown-elf-readelf -lW.\n\nAccelerated (xmr-gate-accel):\n- 220,240 bytes\n- 4 PT_LOAD; summed p_memsz 146,924 bytes. readelf MemSiz: 0x114 + 0x1dd28 + 0x5ec8 + 0xe8 = 146,924.\n- 3 segment accounts at 96 KiB (98,304-byte) chunks\n- ProgramBinary with the V1COMPAT kernel: 252,664 bytes\n- image id 7c94029d17bfd8f61ad8fc141bdb31762ed7466c6f5573272894ce7983cd1a72\n- ELF sha256 19f3212796c88d249772df23b61749e2239594776a87fb403b4bd1e7e51d15f8\n\nPlain (xmr-gate-plain):\n- 255,560 bytes\n- 4 PT_LOAD; p_memsz 182,404 bytes. readelf: 0x114 + 0x27758 + 0x4f30 + 0xe8.\n- 3 accounts\n- ProgramBinary 287,984 bytes\n- image id 98080ddf7e1f4b168abc185116f244a45c45402bc35aa86f2684eeeea4244898\n- ELF sha256 4e40f6b62b6cd5480af940cb5afa2d9faa6a75ce7f54eeae61989a2a7c9f9bba\n\nLEZ limits (lee/program_loader/src/lib.rs):\n- MAX_PROGRAM_SEGMENTS 20 (:19)\n- MAX_SEGMENT_DATA_LEN 96 KiB (:24). This is a recommended client-side chunk size, not enforced.\n- MAX_LOAD_SEGMENTS 8 (:27)\n- MAX_LOADABLE_MEMORY 4 MiB = 4,194,304 (:30)\n- The resolver asserts them at :377-387.",
+   "conclusion": "The gate passes, so the alpha keeps BIP-340; no switch to Ed25519 is needed.\n\nWith RISC Zero's accelerated k256, sha2 and crypto-bigint forks, the whole attestation check costs, in LEZ gas (user cycles):\n\n| Approvals | LEZ gas | Share of the 10M cap | Margin left |\n|---|---:|---:|---:|\n| 3 (threshold) | 978,386 | 9.8% | 9,021,614 |\n| 5 (all) | 1,521,343 | 15.2% | 8,478,657 |\n\nThe check covers frame read, registry decode, statement decode, policy and expiry, the set-id check, the statement hash and verify_approvals.\n\n- Both ran to completion under a 10,000,000 session limit, which is LEZ's MAX_GAS_EXEC per transaction and per block.\n- Five is also the most verifications any input can cause, since more approvals than observers is rejected with TooManyApprovals before any verify.\n- Forged signatures are rejected:\n  - 3rd signature's s flipped: BadSignature after 978,580 cycles.\n  - 3rd signature over another hash: BadSignature after 979,322 cycles.\n\nBreakdown (accelerated):\n- One BIP-340 verify costs 270,191–273,148 cycles.\n- The fixed part is 163,232 cycles, mostly Registry::decode at 147,497.\n\nAcceleration is mandatory. With plain crates.io crates, one verify costs 5,409,272 cycles. Then 3 approvals cost 17,528,786 cycles and 5 cost 28,349,103, and both hit the 10M session limit. In LEZ that means out-of-gas, a revert, and the full gas_limit charged.\n\nRequirements for the real program:\n- It must carry the k256, sha2 and crypto-bigint patches itself. LEZ's workspace patches only crypto-bigint.\n- It must reject by exiting non-zero, which is charged the metered cycles, never by panicking, which is charged the full gas_limit.\n\nBy exec gas alone, a 10M block holds 10 three-approval checks (9,783,860) or 6 five-approval checks (9,128,058). That is before the program's own overhead, and the sequencer packs by declared gas_limit.",
+   "caveats": "- Not measured: the rest of a real LEZ program. That means the borsh ReceiveInput decode, account state reads and writes, and the Transition journal commit. The real program's gas will be higher by that amount. LEZ's docs/benchmarks/cycle_bench.md:21-26 lists single transitions of small system programs at 6,697–30,373 user cycles, for scale only.\n- Not measured: a forged signature in 1st position, which would fail after one verify. Also not measured: the in-between build LEZ's workspace would give, with its patched crypto-bigint but crates.io k256 and sha2.\n- How 0 and 1 approvals were measured: as real rejection runs of the full pipeline. verify_approvals returns BelowThreshold and the guest exits 5. They are not the 3-approval cost with signatures subtracted.\n- The task's premise that DEFAULT_PUBLIC_CYCLE_BUDGET (32M) applies \"only for dry runs\" is not exact at this commit. It covers genesis, fee and clock transactions, fee settlement invocations, the unmetered private path and the private-proof simulation. The wallet's public dry run is capped at 10M. No charged transaction gets 32M.\n- The forks are patched by path to vendored codeload tarballs of the exact tag commits, not with git = ..., tag = ..., because the sandbox blocked cargo's git checkout. SHA-256s are recorded.\n- The guests were built by build-guests.sh, which mirrors risc0-build 3.0.7's command and environment but keeps CARGO_HOME. They were not built by risc0-build itself.\n- The k256 fork's bigint2 precompile sits behind risc0-bigint2's \"unstable\" feature. That is irrelevant to public execution but worth checking before relying on proving.\n- Proving was not run; total_cycles is the executor's po2 accounting only.\n- r0vm needed the sandbox disabled for its local socket.\n- Storage gas (data_bytes, a separate 1M cap) was not measured.\n- One design option: checking the registry bytes against a stored observer_set_id, without lifting all 5 keys again, could cut most of the 147,497-cycle registry decode. It was not measured.\n- results/host-output.txt and results/r0vm-info.log contain local absolute paths, including the username. Sanitize them per the log-sanitization process before sharing outside this machine.\n- The guest ELFs and the host binary live only in $TMPDIR/risc0-bench-target. Rebuild them with ./run-bench.sh build."
+  }
+ },
+ "verification": [
+  {
+   "gate_verdict": "pass",
+   "gate_numbers": "The cap is MAX_GAS_EXEC = 10,000,000 gas, per transaction and also per block (market.rs:15, validity.rs:56 and :104).\n\nGate configuration: RISC Zero k256 fork plus LEZ's crypto-bigint patch, with crates.io sha2, measured through LEZ's own `from_public_transaction_metered` at gas_limit 10M.\n\n| Approvals | Their ELF | My rebuild | Share of cap | Margin |\n|---|---:|---:|---:|---:|\n| 3 | 1,070,661 | 1,070,673 | 10.7% | 8,929,339 / 8,929,327 (89.3%) |\n| 5 | 1,646,919 | 1,646,931 | 16.5% | 8,353,081 / 8,353,069 |\n\nWith the sha2 fork added: 984,028 (mine 984,040) at 3 approvals and 1,528,550 (mine 1,528,562) at 5.\n\nThe bare check without LEZ framing (risc0-bench, accelerated) costs 978,386 (mine 978,363) at 3 and 1,521,343 (mine 1,521,320) at 5. Both ran to completion under session_limit 10,000,000.\n\nEven counting padded total cycles, which LEZ does not charge, 3 approvals are 1,179,648 and 5 are 2,097,152, still far under the cap.\n\nA forged 3rd signature is charged 1,067,661 (mine 1,067,673) if the program rejects with an exit code, and the full 10,000,000 if it panics.\n\nWithout the k256 fork the gate fails:\n- One approval alone costs 6,710,790 (mine 6,710,802).\n- 3 approvals take 17,528,786 cycles unlimited (175% of the cap); 5 take 28,349,103 (283%).\n- Both hit \"Session limit exceeded\", and LEZ charges the full 10,000,000.\n\nSo the gate passes with a wide margin, on condition that the real program uses RISC Zero's accelerated k256.",
+   "checks": [
+    {
+     "claim": "risc0-bench, accelerated guest (protocol mode): 0, 1, 3, 4 and 5 approvals cost 162,261 / 433,334 / 978,386 / 1,247,536 / 1,521,343 user cycles; the forged cases (s bit flipped, other hash) cost 978,580 / 979,322; 3 and 5 run to completion under session_limit 10,000,000",
+     "verdict": "confirmed",
+     "evidence": "My rebuild (./run-bench.sh build + run) gave 162,238 / 433,311 / 978,363 / 1,247,513 / 1,521,320 / 978,557 / 979,299. Each is exactly −23, all in the statement_hash step. Cap check under 10,000,000: Halted(0) at 978,363 and 1,521,320. Their surviving ELFs through my host reproduce their exact numbers (W/cross/their-elfs-my-risc0-host.json)."
+    },
+    {
+     "claim": "risc0-bench, plain crates.io guest: 1,299,366 / 6,708,914 / 17,528,786 / 22,939,172 / 28,349,103 / 17,528,781 / 17,528,382; 3 and 5 approvals hit 'Session limit exceeded: 10000000 >= 10000000'",
+     "verdict": "confirmed",
+     "evidence": "Identical to the cycle in my rebuild (cmp_risc0.py: diff +0 in every run), and the same session-limit error at 3 and 5 approvals."
+    },
+    {
+     "claim": "One accelerated BIP-340 verify costs 270,191–273,148 cycles; one plain verify costs 5,409,272; the accelerated fixed part is 163,232, of which Registry::decode is 147,497",
+     "verdict": "confirmed",
+     "evidence": "My per-signature runs: [270797, 273148, 270576, 270191, 270993] accelerated, 5,409,272 each plain. 978,363 − 815,154 = 163,209 (−23 against their 163,232); the registry step is 147,497 in both."
+    },
+    {
+     "claim": "lez-bench 'lez' variant through LEZ's from_public_transaction_metered at gas_limit = MAX_GAS_EXEC: null 5,929; 1 approval 489,725 (exit 24); 3 approvals 1,070,661; 5 approvals 1,646,919; forged with exit code 1,067,661 (code 23); forged with panic 10,000,000; identical on r0vm IPC and in-process prove",
+     "verdict": "confirmed",
+     "evidence": "My rebuilt ELF: 5,929 / 489,737 / 1,070,673 / 1,646,931 / 1,067,673 / 10,000,000, identical on both executor paths, with info.cycles() equal to LEZ's charge in every completed case. Their ELF (sha256 821c7f35…) on my no-prove and prove hosts gives their exact numbers and image id [6ee82447,…]. Records written: hash‖03 and hash‖05 (33 bytes)."
+    },
+    {
+     "claim": "lez-bench sha2 variant: 5,929 / 434,828 / 984,028 / 1,528,550 / 981,028 / 10M. plain-k256 ablation: 5,929 / 6,710,790, then out of gas (10,000,000) for 3, 5 and both forged cases",
+     "verdict": "confirmed",
+     "evidence": "Mine: sha2 5,929 / 434,840 / 984,040 / 1,528,562 / 981,040 / 10M. plain-k256: 5,929 / 6,710,802, then 'Execution exceeded its cycle budget of 10000000 cycles' ×4. Their ELFs on my host: exact. Only the unpaid po2 padding differs: sha2 null is po2 15 in mine vs 16 in theirs."
+    },
+    {
+     "claim": "The accelerated k256 fork is in the guest dependency graph",
+     "verdict": "confirmed",
+     "evidence": "guest-accel and lez-bench guest Cargo.lock: the single k256 0.13.4 entry is path-sourced and depends on risc0-bigint2 1.4.14. crypto-bigint is path-sourced in both. sha2 is path-sourced in guest-accel and guest-sha2, crates.io in lez. [patch.crates-io] points at vendor trees identical to fresh codeload tarballs of 7d4a8d64 / 8631fabd / 3ab63a6f (tags confirmed with git ls-remote). The plain locks use crates.io k256 (checksum f6e3919b…) with no bigint2."
+    },
+    {
+     "claim": "The accelerated fork is really used",
+     "verdict": "confirmed",
+     "evidence": "The same signature costs 270,797 accelerated vs 5,409,272 plain (≈20×). r0vm's own counts: 6,925 BigInt ecalls (462,649 cycles) in the accelerated 3-approval run and 10,629 (739,009) at 5; zero in plain. risc0-bigint2 1.4.14 src/lib.rs:49-60 fails compilation without RISC0_FEATURE_bigint2, so it cannot silently fall back. LEZ ablation without the fork runs out of gas at 3 approvals."
+    },
+    {
+     "claim": "The approvals are valid off-guest and the forged cases fail inside the guest",
+     "verdict": "confirmed",
+     "evidence": "Python reference (W/checks/py_offguest.py) and my own Rust check: 5/5 signatures valid; s-bit-flipped and other-hash both [ok, ok, bad] → BadSignature. The s forgery flips the low bit of byte 63 of the 3rd signature. In the guest: risc0-bench Halted(4) with per-signature [T, T, F]; lez-bench exit code 23 (= 20 + BadSignature, whose discriminant is 3 in approvals.rs), and the panic variant reports 'Guest panicked: attestation rejected, code 23'. verify_vectors.py: PASS, 654 entries."
+    },
+    {
+     "claim": "The inputs are what the reports say",
+     "verdict": "confirmed",
+     "evidence": "vectors/v1-alpha.json is identical to the original (sha256 1224d464…). All seven cases share one registry: reg-valid-pilot-n5-t3-unsorted-input-epoch-1, 227 bytes, t=3, n=5, epoch 1, set id 4e6a246f…. They share one statement: stmt-valid-stage-a-typical-app-id-len-27, 264 bytes, hash a35acdae…e397, not_after 920000, live at 900000. lez-bench's attest-typical-observer-1 has the same bytes. lez message sizes 583 / 739 / 895 = 505 + 78n. No new five-approval vector was needed."
+    },
+    {
+     "claim": "ELF figures: risc0 accel 220,240 B, 4 PT_LOAD, memsz 146,924, 3 accounts, ProgramBinary 252,664; plain 255,560 / 182,404 / 287,984; lez 284,224 / 195,800 / 316,648, stripped 198,084, entry 0x200d04; sha2 268,264 / 179,848; plain-k256 303,892, 4 accounts, 215,644; all within LEZ's loader caps (20 segments, 8 PT_LOAD, 4 MiB)",
+     "verdict": "confirmed",
+     "evidence": "Recomputed from their ELFs with W/checks/elfsum.py and riscv32-unknown-elf-readelf -lW: every value matches, including the SHA-256s and the lez PT_LOAD layout. Image IDs are confirmed by the host runs. Loader constants are at lee/program_loader/src/lib.rs:19, 24, 27, 30 and asserted at 380-387. My rebuilt ELFs are smaller only in read-only data (embedded paths), so my image IDs differ (accel 3c6ca75a…, plain e0b7ecf5…, lez [efd3539c,…])."
+    },
+    {
+     "claim": "LEZ v0.4.1 metering: gas = user cycles (precompile cycles included, no padding); MAX_GAS_EXEC = 10,000,000 per transaction and per block; a non-zero exit is charged the metered cycles; a panic or out-of-gas is charged the full gas_limit; the 32M DEFAULT_PUBLIC_CYCLE_BUDGET is not on the charged public path",
+     "verdict": "confirmed",
+     "evidence": "lez-src is identical to upstream 3478211. MAX_GAS_EXEC: market.rs:10, 15. Per-tx check: validity.rs:56. Block total: validity.rs:104 via apply.rs:752-755, charged as cycles.min(gas_limit). session_limit: program/mod.rs:113. info.cycles() / user_cycles: program/mod.rs:124-165, image_cache:173. Charging: validated_state_diff/mod.rs:542-552. risc0 limit compares cycles.user: rv32im-4.1.0 executor.rs:241-249; SessionInfo::cycles() sums segment user cycles (api/mod.rs:405-407). The 32M budget is used only at validated_state_diff/mod.rs:119, 244, 334 and circuit/mod.rs:630. The sequencer admits by declared gas_limit (sequencer/core/src/lib.rs:110-113)."
+    },
+    {
+     "claim": "risc0 crate versions and checksums match LEZ's Cargo.lock; LEZ patches only keccak, curve25519-dalek and crypto-bigint, so the real program must carry the k256 patch itself",
+     "verdict": "confirmed",
+     "evidence": "All risc0-* entries in both hosts' and guests' locks match LEZ's lock in version and checksum, except risc0-bigint2, which LEZ's lock lacks. LEZ Cargo.toml:283-286 patches only those three crates. LEZ's lock has crates.io k256 f6e3919b…. Release profile: Cargo.toml:270-272, fat LTO and codegen-units 1."
+    },
+    {
+     "claim": "Derived arithmetic: 9.8% / 9,021,614 and 15.2% / 8,478,657 (risc0); 10.7% / 8,929,339 and 16.5% / 8,353,081 (lez); 288,129 per extra verify; 9 or 6 publications per block; 1,338,327 / 2,058,649 with the wallet's 25% margin",
+     "verdict": "confirmed",
+     "evidence": "Recomputed from the measured values. The wallet margin is with_gas_margin = ceil(cycles × 125 / 100) at wallet/src/lib.rs:2431-2435."
+    },
+    {
+     "claim": "lez-bench: 'One unaccelerated verification costs about 13.7 times the accelerated case'",
+     "verdict": "refuted",
+     "evidence": "13.7 is the ratio of the whole 1-approval runs (6,710,790 / 489,725), which include the registry decode and framing. Per verification, the measured ratio is 5,409,272 / 270,797 ≈ 20×. Wording only; the gate is unaffected."
+    },
+    {
+     "claim": "risc0-bench: five is the most verifications any input can trigger",
+     "verdict": "confirmed",
+     "evidence": "True for the pilot's n=5 registry: verify_approvals returns TooManyApprovals before any verify (approvals.rs:48-50). But registry.rs:14 has MAX_OBSERVERS = 16, so the cap comes from the registry, not from verify_approvals."
+    },
+    {
+     "claim": "Not measured: a forgery in 1st position, storage gas, proving, a full sequencer submission or deploy transaction, registries with more than 5 observers",
+     "verdict": "unverified",
+     "evidence": "Neither the reports nor I measured these."
+    }
+   ],
+   "problems": "Nothing found changes the gate verdict. Minor points:\n\n1. **Rebuilt ELFs are not byte-identical.** Panic-location source paths are compiled in, so ELF bytes and image IDs depend on the build path. My rebuilt guests differ only in read-only data, and that moves cycles by +12 (lez-bench) or −23 (risc0-bench accelerated). If the real program needs reproducible image IDs, build at a fixed path or with path remapping.\n2. **lez-bench \"13.7×\" wording is inexact.** The per-verification ratio is about 20×.\n3. **The 5-verification bound depends on the registry.** It comes from the n=5 registry, and the protocol crate allows registries of up to 16 observers (MAX_OBSERVERS = 16). The LEZ program should cap approvals at the spec's 5 itself, or registries larger than 5 should be re-measured.\n4. **Conditions the pass depends on.** The real program must:\n   - patch in the k256 fork itself, because LEZ's workspace patches only keccak, curve25519-dalek and crypto-bigint;\n   - be built with RISC0_FEATURE_bigint2 set (risc0-build sets it; without it the build fails rather than silently losing acceleration);\n   - reject with a non-zero exit, never a panic, which is charged the full gas_limit.\n5. **Not measured** by them or me: a forgery in 1st position, storage gas (the messages are 739 and 895 bytes against a 1,000,000 cap), proving, a real deploy, a full sequencer submission, and registries over 5. The lez-bench gate program has no expiry check; risc0-bench includes one (319 cycles).\n6. **Sandbox.** r0vm IPC needed the sandbox disabled (EPERM on the local socket). The sandboxed lez attempt charged 10,000,000 for every case, so I discarded it. Setting `sandbox.network.allowLocalBinding: true` would allow these runs inside the sandbox.\n7. **Paths in outputs.** My outputs and their results/*.log and *.json contain absolute local paths that include the username. Sanitize them under the log-sanitization process before sharing outside this machine.\n8. **Disk use.** My work folder, $TMPDIR/gate-verify-reproduce, uses 3.9 GB, mostly build targets.\n\nNothing touched alpha/run, where the live stagenet test is waiting on your 0.1 sXMR confirmations. No Monero programs ran, no fixed ports were used, and ~/.risc0 and ~/.config/logos were left alone."
+  },
+  {
+   "gate_verdict": "pass",
+   "gate_numbers": "The cap is MAX_GAS_EXEC = 10,000,000, per transaction (validity.rs:56) and per block of charged gas (validity.rs:102-108).\n\n**Through LEZ's own from_public_transaction_metered** (my two-transition program, with the extra work; identical on r0vm IPC and in-process):\n\n| Case | LEZ gas | Share of cap | Margin | Cap ÷ charge |\n|---|---:|---:|---:|---:|\n| 3 approvals | 1,110,128 | 11.10% | 8,889,872 | 9.0× |\n| 5 approvals | 1,686,425 | 16.86% | 8,313,575 | 5.9× |\n| Max-size inputs, n=5, 3 approvals | 1,151,342 | 11.51% | 8,848,658 | |\n| Max-size inputs, n=5, 5 approvals | 1,726,991 | 17.27% | 8,273,009 | |\n| Protocol worst case, n=16 (9-of-16), 16 approvals | 5,306,761 | 53.07% | 4,693,239 | |\n\nMax-size means 64-character observer ids and a 128-character app_id.\n\n**Agents' figures, reproduced:**\n- lez-bench, single transition: 1,070,661 and 1,646,919.\n- risc0-bench, standalone guest, not a LEZ charge: 978,386 and 1,521,343.\n\n**Context, none of which changes the verdict:**\n- po2-padded totals are 1,441,792 (3) and 2,228,224 (5); LEZ does not charge these.\n- The wallet's +25% declared limits (arithmetic) would be 1,387,660 and 2,108,032.\n- Without RISC Zero's k256 fork, 3 approvals run out of gas and are charged 10,000,000. So the pass holds only with the accelerated fork.",
+   "checks": [
+    {
+     "claim": "The LEZ source used is tag v0.4.1 = commit 347821138182b9daf09b5a8472ef003d959f51b2.",
+     "verdict": "confirmed",
+     "evidence": "- api.github.com/repos/logos-blockchain/logos-execution-zone/commits/v0.4.1 returns that sha.\n- All 54 files I fetched match the commit tree's git blob hashes.\n- The agents' copy gate/lez-bench/lez-src is identical: 739 of 739 blobs, 0 modified."
+    },
+    {
+     "claim": "LEZ charges public execution in RISC Zero user cycles. Paging cycles and po2 padding are not charged.",
+     "verdict": "confirmed",
+     "evidence": "How LEZ reads the count:\n- Without `prove`: `default_executor().execute(..)`, then `info.cycles()` (lee/state_machine/src/program/mod.rs:131-140).\n- With `prove`: `session.user_cycles` (program/image_cache/mod.rs:159-174).\n\nWhat risc0 means by those counts:\n- `SessionInfo::cycles()` = sum of segment user cycles, \"without any overhead for continuations or po2 padding\" (risc0-zkvm-3.1.0/src/host/api/mod.rs:403-408).\n- r0vm reports each segment's `user_cycles` (api/server.rs:1111-1114).\n- In-process `Session.user_cycles` comes from the executor result (server/exec/executor.rs:291-300).\n- rv32im tracks paging, reserved and total cycles separately from user cycles (risc0-circuit-rv32im-4.1.0/src/execute/executor.rs:302-307, :380-384, :460-466).\n\nMeasured:\n- Each transition run alone on the executor sums exactly to LEZ's charge: 1,075,427 + 34,701 = 1,110,128; 1,651,724 + 34,701 = 1,686,425; 1,075,427 + 32,116 = 1,107,543.\n- The po2-padded totals (1,441,792 and 2,228,224) are not what LEZ charges."
+    },
+    {
+     "claim": "The per-transaction cap is MAX_GAS_EXEC = 10,000,000.",
+     "verdict": "confirmed",
+     "evidence": "- TARGET_GAS_EXEC = 5,000,000 and MAX_GAS_EXEC = 2×TARGET (lez/programs/fee/core/src/market.rs:10, :15).\n- A transaction with gas_limit > MAX_GAS_EXEC is rejected (fee/core/src/validity.rs:56-60).\n- The action runs metered at the declared gas_limit via from_public_transaction_metered (lez/chain_state/src/apply.rs:729-734).\n- The charge is clamped to the gas limit: charged = min(cycles + 0, gas_limit) (apply.rs:751-752)."
+    },
+    {
+     "claim": "The per-block cap is the same 10,000,000 of charged execution gas.",
+     "verdict": "confirmed",
+     "evidence": "- accumulate_exec_gas errors when the block total exceeds MAX_GAS_EXEC (validity.rs:102-108). It is called at apply.rs:754-760.\n- The sequencer admits transactions by declared gas_limit against the same 10M (lez/sequencer/core/src/lib.rs:110-113, :119-122) and then syncs to the gas actually charged (:127-130).\n- These run unmetered: fee reserve/refund (apply.rs:696-718, :781-808) and the fee/clock tail (apply.rs:286-298; comment at market.rs:13-14)."
+    },
+    {
+     "claim": "session_limit is applied per transition, as the transaction's remaining budget, against cumulative user cycles.",
+     "verdict": "confirmed",
+     "evidence": "- handle_message_metered passes cycle_budget minus cycles_used and adds each transition's cycles (program/mod.rs:93-105).\n- run sets ExecutorEnv session_limit(Some(budget)) (:112-113).\n- risc0 turns that into CycleLimit::Hard (risc0-zkvm-3.1.0/src/host/server/exec/executor.rs:191-193).\n- Before each step it bails when cycles.user >= limit (rv32im executor.rs:242-250).\n- LEZ maps \"Session limit exceeded:\" to OutOfGas (program/mod.rs:144-157).\n- Measured: plain-k256 with 3 approvals gives \"Execution exceeded its cycle budget of 10000000 cycles\" and is charged 10,000,000."
+    },
+    {
+     "claim": "A non-zero exit is charged the metered cycles. A panic, out-of-gas or validity-window failure is charged the whole gas_limit.",
+     "verdict": "confirmed",
+     "evidence": "Rules:\n- charged_cycles (lee/state_machine/src/validated_state_diff/mod.rs:542-552).\n- check_exit_code (program/mod.rs:184-203).\n- is_chargeable (lee/state_machine/src/error.rs:105-110).\n- The validity check in settle (validated_state_diff/mod.rs:625-628).\n\nMeasured:\n- Forged signature, exit 23: 1,069,543.\n- Replay, exit 32: 1,107,543.\n- lez-bench panic case: 10,000,000.\n- Expired statement at block 920,001: 10,000,000."
+    },
+    {
+     "claim": "Task premise: DEFAULT_PUBLIC_CYCLE_BUDGET (32M) applies only to dry runs.",
+     "verdict": "refuted",
+     "evidence": "It is 1024·1024·32 = 33,554,432 (program/mod.rs:23-26). It applies to every path that carries no transaction-specific budget:\n- from_public_transaction (validated_state_diff/mod.rs:105-122), used for:\n  - genesis transactions (apply.rs:215-221)\n  - fee-exempt transactions (apply.rs:438-442 via lez/common/src/transaction.rs:177-191; exempt classes at classify.rs:152-155 and :215-223)\n  - each block's fee and clock transactions (apply.rs:286-298 via state/mod.rs:329-337)\n- Fee reserve/refund (validated_state_diff/mod.rs:223-247).\n- The unmetered private path (:323-337).\n- Private-proof simulation, simulate_whole (circuit/mod.rs:609-631).\n\nThe wallet's public dry run simulates at min(declared or configured gas limit, MAX_GAS_EXEC) (lez/wallet/src/lib.rs:2661-2663; DEFAULT_GAS_LIMIT = MAX_GAS_EXEC at :88). A charged user public transaction must declare a fee (classify.rs:225-230), so it never gets 32M."
+    },
+    {
+     "claim": "RISC Zero's precompiles work on LEZ's public execution path.",
+     "verdict": "confirmed",
+     "evidence": "Nothing in LEZ disables them:\n- LEZ's ExecutorEnv sets only session_limit and the input frame (program/mod.rs:112-115).\n- A grep of lee/ and lez/ finds no other executor setting.\n\nPrecompile cycles count toward the limit and the charge: SHA, Poseidon2 and BigInt ecall cycles all go into user cycles (rv32im executor.rs:656-667).\n\nThe only gate is at compile time:\n- risc0-bigint2 requires RISC0_FEATURE_bigint2 (risc0-bigint2-1.4.14/src/lib.rs:49-60).\n- risc0-build sets it (risc0-build-3.0.7/src/lib.rs:434).\n- Its `unstable` feature is empty (Cargo.toml:34), so the host has no gate.\n\nMeasured through LEZ:\n- One verify run (1 approval) costs 489,725 accelerated vs 6,710,790 plain (lez-bench rerun).\n- My program's charges are identical on r0vm IPC (the standalone sequencer: Justfile:141-144, no prove) and in-process (the Docker default: lez/sequencer/service/Dockerfile:16, :25-27)."
+    },
+    {
+     "claim": "lez-bench measured the metric LEZ charges.",
+     "verdict": "confirmed",
+     "evidence": "- Its host calls ValidatedStateDiff::from_public_transaction_metered at MAX_GAS_EXEC, which is the call apply.rs:732-734 makes.\n- I reran its binary inside the sandbox and reproduced every figure: 5,929 / 489,725 / 1,070,661 / 1,646,919 / 1,067,661 / 10,000,000.\n- Its program omits expiry, the record read and a second transition. With those added the charge rises by 39,467 at 3 approvals and 39,506 at 5."
+    },
+    {
+     "claim": "risc0-bench's lez_gas numbers are what LEZ charges.",
+     "verdict": "refuted",
+     "evidence": "The unit is right (SessionInfo::cycles()), but the measured program is a standalone guest, not a lee_core program. It has none of:\n- the ReceiveInput frame and Borsh decode (lee_core program/mod.rs:757-783)\n- the Transition commit (:485-487)\n- a second transition\n\nSo its 978,386 and 1,521,343 are lower bounds, not LEZ charges. The same check through LEZ costs 1,070,661 / 1,646,919 (lez-bench, reproduced) and 1,110,128 / 1,686,425 (my two-transition model).\n\nIts numbers themselves are reproduced exactly: 0 differences over 664 fields."
+    },
+    {
+     "claim": "Three approvals plus decoding and overhead fit under the cap with margin.",
+     "verdict": "confirmed",
+     "evidence": "My two-transition program, measured on LEZ's metered path, covers:\n- the Borsh message decode\n- the registry read from the observer-set record's actor state\n- the set-id and PDA checks\n- the Stage A policy check\n- expiry as a block validity window\n- verify_approvals\n- the write-once VerifiedPayment record\n\nResults:\n- 3 approvals: 1,110,128 = 11.10% of 10,000,000, headroom 8,889,872.\n- Maximum-size ids and app_id (n=5): 1,151,342 = 11.51%.\n- Identical on both executors."
+    },
+    {
+     "claim": "Five approvals still fit.",
+     "verdict": "confirmed",
+     "evidence": "- 5 approvals: 1,686,425 = 16.86% of 10,000,000, headroom 8,313,575.\n- Maximum-size inputs: 1,726,991 = 17.27%.\n- Even the protocol's largest registry (MAX_OBSERVERS = 16, registry.rs:14) with 16 approvals costs 5,306,761, which is under the cap."
+    },
+    {
+     "claim": "The extra work the real program adds over the gate bench is small.",
+     "verdict": "confirmed",
+     "evidence": "Measured for my design:\n- T2, the write-once record transition, costs 34,701.\n- A null transition with the 227-byte record as pre-state costs 7,272.\n- T1 costs 4,766 more than lez-bench's single-transition program: 1,075,427 vs 1,070,661.\n- One more grant in an input costs 1,878 (34,701 − 32,823).\n\nExpiry is enforced host-side through the validity window, unmetered (lee_core program/mod.rs:542-545; validated_state_diff/mod.rs:625-628).\n\nThe real Phase D program does not exist yet. A design that reads the record through extra sync calls adds about one transition's overhead per call; that was not measured."
+    },
+    {
+     "claim": "Five is the most verifications any input can trigger.",
+     "verdict": "confirmed",
+     "evidence": "This holds for the alpha's registered 3-of-5 set: more approvals than observers returns TooManyApprovals before any verify (crates/xmr-attest-protocol/src/approvals.rs:48-50).\n\nIt is not a protocol-wide bound: the addendum and registry.rs:14 allow n up to 16. That case was measured at 16 approvals = 5,306,761, which still fits."
+    },
+    {
+     "claim": "The ELF figures fit LEZ's program loader limits.",
+     "verdict": "confirmed",
+     "evidence": "Limits (lee/program_loader/src/lib.rs):\n- MAX_PROGRAM_SEGMENTS = 20 (:19), enforced at :181 and :205.\n- MAX_LOAD_SEGMENTS = 8 (:27) and MAX_LOADABLE_MEMORY = 4 MiB (:30), asserted at :380-387.\n- MAX_SEGMENT_DATA_LEN = 96 KiB (:24) is a client-side chunk size, not an enforced limit (:21-23).\n\nMeasured with tools/elf_limits.py and readelf, all six ELFs fit:\n- 3 or 4 of 20 segment accounts.\n- 4 of 8 PT_LOAD segments.\n- 146,924 to 215,644 loadable bytes, at most 5.14% of 4 MiB.\n- My program: 293,396 bytes, 3 accounts, 4 PT_LOAD, 204,672 bytes (4.88%).\n\nThe agents' ELF figures are exact."
+    },
+    {
+     "claim": "Calling a deployed program has no loader charge. Loader messages cost 1 gas per byte read.",
+     "verdict": "confirmed",
+     "evidence": "- A deployed program is loaded with load_program and then handle_message_metered, with no extra charge (public_backend.rs:88-95).\n- The loader itself charges per byte read (public_backend.rs:75-84).\n- LOADER_CYCLES_PER_BYTE = 1 (validated_state_diff/mod.rs:31-33), charged in run_program_loader (:556-577).\n- My bench places the program the same way a deploy does: insert_program_at, loader header plus segment chain (state/genesis.rs:59-75)."
+    },
+    {
+     "claim": "Signer authentication and fee settlement are not metered as execution gas.",
+     "verdict": "confirmed",
+     "evidence": "- Signers are authenticated host-side before execution, and a failure costs ExecutionCharge::FREE (validated_state_diff/mod.rs:167-172, :674-733).\n- Fee reserve/refund run through from_fee_settlement_invocation, whose cycle count is discarded (\"dont care\", :232). See apply.rs:696-718 and :781-808."
+    },
+    {
+     "claim": "Transaction size and storage gas do not bind.",
+     "verdict": "confirmed",
+     "evidence": "Caps:\n- data_bytes must be in 1..=1,000,000 (validity.rs:51-55; market.rs:25-27).\n- The block storage total is capped at 1,000,000 (validity.rs:112-118).\n- One transaction is capped at max_block_size − 2,048 (sequencer/core/src/config.rs:22-25), with DEFAULT_MAX_BLOCK_SIZE = 1,048,576 (lez/system_accounts/src/lib.rs:22).\n\nMeasured Borsh sizes of unsigned transactions without a fee declaration:\n- 734 bytes (3 approvals) and 890 bytes (5).\n- Maximum-size inputs: 997 and 1,261.\n- n=16 with 16 approvals: 2,713."
+    },
+    {
+     "claim": "Acceleration is mandatory: crates.io k256 does not fit.",
+     "verdict": "confirmed",
+     "evidence": "Rerun of lez-bench's plain-k256 ELF on its in-process binary:\n- 1 approval: 6,710,790.\n- 3 approvals, 5 approvals and forged: out of gas, charged 10,000,000."
+    },
+    {
+     "claim": "The risc0 versions match LEZ v0.4.1, and the forks are the tagged RISC Zero sources.",
+     "verdict": "confirmed",
+     "evidence": "- The .crate sha256 equals LEZ's Cargo.lock checksum for risc0-zkvm 3.1.0, risc0-circuit-rv32im 4.1.0, risc0-binfmt 3.0.6, risc0-zkos-v1compat 2.2.3 and risc0-zkvm-platform 2.2.3.\n- The vendored k256 fork (7d4a8d64…, tag k256/v0.13.4-risczero.1) and crypto-bigint (3ab63a6f…) are identical to their GitHub trees.\n- The IPC executor uses rzup's r0vm 3.1.0 (risc0-zkvm-3.1.0/src/host/client/prove/mod.rs:255-281)."
+    },
+    {
+     "claim": "PLAN B: one publication can take half a block.",
+     "verdict": "refuted",
+     "evidence": "This is a conservative overstatement. Measured shares of a block's 10M execution gas are 11.10% (3 approvals) and 16.86% (5 approvals).\n\nBy charged gas alone (arithmetic, not measured), one block holds 9 three-approval publications (9,991,152) or 5 five-approval ones (8,432,125)."
+    }
+   ],
+   "problems": "**Not done, or only partly verified**\n\n1. **The real Phase D program does not exist.** My guest models it as two transitions: Publish at the observer-set record PDA, then the write-once VerifiedPayment PDA. A different design, such as reading the record through extra sync calls, adds per-transition overhead I did not measure. The measured pieces are:\n   - 7,272 for a null transition with the 227-byte record as pre-state.\n   - 34,701 for the record-write transition.\n   - 1,878 for one extra grant in an input.\n2. **The full block path was not run end to end.** That is classify, then settle_charged_transaction with a fee declaration, the payer's witness, and fee reserve/refund. I verified from source only that it calls the same metered function at gas_limit and clamps the charge (apply.rs:729-752). If the payer is declared as a public Signer actor, root_grants adds it to the T1 input (execution_state.rs:1125-1141). That costs about one grant (~1.9K by the measurement above); not measured on T1.\n3. **Guest build.** Guests were built with rzup Rust 1.94.1, mirroring risc0-build 3.0.7's flags. I did not use LEZ's Docker build, because Docker is not available here. A different compiler could shift cycle counts slightly.\n4. **Executors.** The maximum-size and n=16 cases ran only on the in-process executor. Every other case gave identical charges on r0vm IPC and in-process.\n5. **Not measured at all:**\n   - Deploy gas for the ELF. The loader charges 1 gas per byte read; segments are at most 96 KiB; storage gas is capped at 1,000,000 per transaction and per block.\n   - Proving. It is not used for public execution.\n\n**Sandbox**\n\nr0vm IPC fails inside the sandbox with EPERM (\"Operation not permitted (os error 1)\"), and LEZ then charges 10,000,000 for every case. Two commands therefore ran with the sandbox disabled: my r0vm bench and the risc0-bench rerun. Setting sandbox.network.allowLocalBinding would avoid this.\n\n**Design hazards found for Phase D (they do not affect the gate)**\n\n- A statement past its expiry fails the validity window and is charged the whole gas_limit: measured 10,000,000 at the maximum limit.\n- A malformed message panics in run_actor's Borsh decode (lee_core program/mod.rs:772), which is charged the full gas_limit.\n- lee_core's write_once helper asserts (program/mod.rs:787-793), which is also charged the full gas_limit. The program should reject with exit codes; my replay case exits with code 32 and is charged 1,107,543.\n- A replay is detected only after the signatures are verified, so it costs about as much as a publication.\n\n**Citation nits in the reports**\n\n- risc0-bench cites DEFAULT_GAS_LIMIT at wallet lib.rs:87; it is at :88.\n- risc0-bench's \"lez_gas\" label overstates what was measured (see the checks).\n\n**Log details**\n\n- results/full-ipc.log holds T2 direct-run values from before I added the PDA grant to T2's input: 32,823 and 30,592. results/full-prove.log has the corrected 34,701 and 32,116. LEZ's charges are the same in both.\n- The logs and JSON in $TMPDIR/gate-verify-semantics/results contain local absolute paths, including the username. Sanitize them per the global log-sanitization process before sharing outside this machine."
+  }
+ ]
+}

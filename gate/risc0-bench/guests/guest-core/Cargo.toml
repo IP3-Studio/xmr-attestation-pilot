@@ -1,0 +1,14 @@
+[package]
+name = "xmr-gate-guest-core"
+version = "0.1.0"
+description = "Phase B gate: the measured guest logic, shared by the accelerated and the plain guest"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# The risc0-zkvm version LEZ v0.4.1 locks (Cargo.lock at 3478211, risc0-zkvm 3.1.0),
+# with the features LEZ's workspace gives its guests (default-features = false, std).
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std"] }
+# The alpha's protocol crate, unchanged, as the LEZ program will use it (no_std + alloc).
+xmr-attest-protocol = { path = "../../../../crates/xmr-attest-protocol", default-features = false }

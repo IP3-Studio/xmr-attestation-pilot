@@ -1,0 +1,256 @@
+{
+ "format": "phase-e-exit/1",
+ "date": "2026-12-12",
+ "agent": "final (build-reports/phase-e-2026-12-11/final.md)",
+ "design": "spec/APP-v1-alpha.md draft 3",
+ "plan_exit": "the real flow runs through the app; UI tests pass at phone, tablet and desktop widths",
+ "started": "2026-12-12T16:04:20Z",
+ "finished": "2026-12-12T16:23:12Z",
+ "inputs_after": [
+  "build-reports/phase-e-2026-12-11/fix-pilot.md",
+  "build-reports/phase-e-2026-12-11/fix-app.md"
+ ],
+ "sha256": {
+  "target/release/xmr-pilot": "7049c3b507ce733544f30b355ace822f67029dcb4616d5e74de73af4a50a41d5",
+  "target/release/xmr-observer": "97f7beafc1827044f00933868c6475ac1675bfc844c580459dd6923e6037c532",
+  "target/release/xmr-coordinator": "5062e7ea616e8801cccac80d54dc6ad9c6cff7f1dccfa474f9000f1beb7648bb",
+  "target/release/xmr-lez-relayer": "9119171ec4a2d60f03d4978550a08e6e76054b7130c9d283a6f4c41a6bb0b075",
+  "target/release/xmr-lez-admin": "9adfef29155ca73793706b435df2cd6eaac20427416027adc915ba3f7ca1c737",
+  "lez standalone sequencer_service (XMR_LEZ_BIN_DIR)": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+  "lez standalone wallet (XMR_LEZ_BIN_DIR)": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142",
+  "/Applications/LogosBasecamp.app/Contents/MacOS/LogosBasecamp.bin (0.4.0, 4ae39f36)": "6aa338fd7fb8af0467303867a1c76713a4308b725b49e512f18306f574dad8e1"
+ },
+ "sha256_check": "shasum -a 256 -c target/release/SHA256SUMS: 5/5 OK; no source under crates/, lez/ or Cargo.* newer than target/release/xmr-pilot",
+ "commands": [
+  {
+   "id": "1a",
+   "what": "workspace tests",
+   "cwd": "alpha",
+   "sandbox": "off (loopback ports)",
+   "cmd": "CARGO_TARGET_DIR=$TMPDIR/xmr-e-final XMR_PILOT_TEST_BASE=19600 cargo test --offline --workspace --no-fail-fast",
+   "env": "CARGO_HOME=alpha/.cargo-home, --offline",
+   "passed": 582,
+   "failed": 0,
+   "ignored": 33,
+   "test_binaries": 23,
+   "exit": 0,
+   "seconds": 47,
+   "ended": "16:05:48"
+  },
+  {
+   "id": "1b",
+   "what": "LEZ programs tests",
+   "cwd": "alpha/lez/programs",
+   "sandbox": "on",
+   "cmd": "CARGO_TARGET_DIR=$TMPDIR/xmr-e-final-programs XMR_LEZ_BUILD_ROOT=$TMPDIR/xmr-e-build-final cargo test --offline --no-fail-fast",
+   "env": "CARGO_HOME=alpha/.cargo-home, --offline",
+   "passed": 92,
+   "failed": 0,
+   "ignored": 1,
+   "exit": 0,
+   "seconds": 18,
+   "ended": "16:06:20"
+  },
+  {
+   "id": "1c",
+   "what": "Node tests",
+   "cwd": "alpha/basecamp",
+   "sandbox": "on",
+   "cmd": "node node-tests/alpha-tests.mjs; node node-tests/lez-view-tests.mjs",
+   "passed": 30,
+   "failed": 0,
+   "detail": {
+    "alpha-tests": "9/0",
+    "lez-view-tests": "21/0"
+   },
+   "exit": 0,
+   "seconds": 1
+  },
+  {
+   "id": "1d",
+   "what": "fake pilot tests (extra)",
+   "cwd": "alpha/basecamp",
+   "sandbox": "on",
+   "cmd": "python3 -I -B fake-pilot/test_fake_pilot.py",
+   "passed": 60,
+   "failed": 0,
+   "exit": 0,
+   "seconds": 18,
+   "ended": "16:23:12"
+  },
+  {
+   "id": "2a",
+   "what": "E1 build",
+   "cwd": "alpha",
+   "sandbox": "on",
+   "cmd": "cargo build --offline -p xmr-pilot -p xmr-observer -p xmr-coordinator -p xmr-lez-relayer -p xmr-lez-admin",
+   "exit": 0,
+   "seconds": 2,
+   "ended": "16:06:04"
+  },
+  {
+   "id": "2b",
+   "what": "E1: dev end-to-end of xmr-pilot against the real programs",
+   "cwd": "alpha",
+   "sandbox": "off",
+   "cmd": "XMR_PILOT_PORT_BASE=19600 XMR_LEZ_BIN_DIR=<lez standalone release> XMR_PILOT_PROGRAMS=$TMPDIR/xmr-e-final/debug XMR_E2E_DATA='$TMPDIR/final/e1 data' cargo test --offline -p xmr-pilot --test dev_e2e -- --ignored --nocapture dev_e2e",
+   "passed": 1,
+   "failed": 0,
+   "steps_passed": 15,
+   "steps_failed": 0,
+   "finding_lines": 0,
+   "timings_s": {
+    "start_with_dev_lez_setup": 80.7,
+    "create": 9.9,
+    "pay": 0.3,
+    "attested_and_verified": 21.8,
+    "publish": 1.9,
+    "consume": 1.7,
+    "stop": 1.1,
+    "restart_without_setup": 8.8,
+    "shutdown_with_stack_running": 0.6
+   },
+   "after": "nothing listens on 19600-19699; no process of the run; run/ unchanged",
+   "exit": 0,
+   "seconds": 129,
+   "ended": "16:08:18"
+  },
+  {
+   "id": "3",
+   "what": "E2: real dev flow through the app (tests/real-dev-e2e.mjs)",
+   "cwd": "alpha/basecamp",
+   "sandbox": "off",
+   "cmd": "env -u XMR_PILOT_BIN -u XMR_FAKE_CONTROL -u CARGO LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 LOGOS_TEST_TIMEOUT=900 QML_INSPECTOR_PORT=19690 XMR_PILOT_PROGRAMS=alpha/target/release XMR_LEZ_BIN_DIR=<lez standalone release> XMR_PILOT_PORT_BASE=19700 XMR_ALPHA_DIR=alpha TMPDIR=$TMPDIR/final/e2tmp nix run .#ui-tests -- --user-dir '$TMPDIR/final/e2 user dir' --width 1600 --height 900",
+   "workarounds": "none: no CARGO, no PATH change",
+   "files": {
+    "fake-1-header-environment.mjs": "12/0 (all skipped: real pilot)",
+    "fake-2-lanes-pay.mjs": "19/0 (all skipped: real pilot)",
+    "real-dev-e2e.mjs": "7/0"
+   },
+   "passed": 7,
+   "failed": 0,
+   "skipped_by_design": 31,
+   "timings_s": {
+    "start_to_sequencer_ok": 67.8,
+    "tab_close_all_processes_gone": 1.0,
+    "depth_line_after_consumed_panel": 35.2
+   },
+   "tab_close": "14 processes in 8 groups and 14 listeners before; all gone at 1.0 s, view unloaded 0.7 s, backend host gone 1.0 s, 0 listeners on 19700-19799",
+   "log_checks": "0 Failed to compile, 0 .qml:N, 0 TypeError/ReferenceError, 0 binding loop; only warning: capability_module eventResponse (known)",
+   "after": "nothing listens on 19690 or 19700-19799; no process of the run; run/ unchanged",
+   "exit": 0,
+   "seconds": 193,
+   "ended": "16:11:39"
+  },
+  {
+   "id": "4a",
+   "what": "U03: fake UI tests at 1600x900 with the project fake",
+   "cwd": "alpha/basecamp",
+   "sandbox": "off",
+   "cmd": "env -u XMR_PILOT_PROGRAMS -u XMR_LEZ_BIN_DIR -u XMR_PILOT_PORT_BASE -u CARGO LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 LOGOS_TEST_TIMEOUT=900 QML_INSPECTOR_PORT=19691 XMR_ALPHA_DIR=<exit-1 stub> XMR_PILOT_BIN=basecamp/fake-pilot/xmr-pilot-fake XMR_FAKE_CONTROL=<{}> TMPDIR=<scratch> nix run .#ui-tests -- --user-dir <scratch> --width 1600 --height 900",
+   "files": {
+    "fake-1-header-environment.mjs": "12/0",
+    "fake-2-lanes-pay.mjs": "19/0",
+    "real-dev-e2e.mjs": "7/0 (all skipped: fake)"
+   },
+   "passed": 31,
+   "failed": 0,
+   "skipped_by_design": 7,
+   "log_checks": "0 Failed to compile, 0 .qml:N, 0 TypeError/ReferenceError, 0 binding loop, 0 'qml: ', 0 file:///, 0 FAKE DEVIATION; warnings: capability_module eventResponse (known) and fake-2's scripted crash",
+   "exit": 0,
+   "seconds": 155,
+   "ended": "16:14:31"
+  },
+  {
+   "id": "4b",
+   "what": "U03: fake UI tests at 768x1024 with the project fake",
+   "cwd": "alpha/basecamp",
+   "sandbox": "off",
+   "cmd": "env -u XMR_PILOT_PROGRAMS -u XMR_LEZ_BIN_DIR -u XMR_PILOT_PORT_BASE -u CARGO LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 LOGOS_TEST_TIMEOUT=900 QML_INSPECTOR_PORT=19691 XMR_ALPHA_DIR=<exit-1 stub> XMR_PILOT_BIN=basecamp/fake-pilot/xmr-pilot-fake XMR_FAKE_CONTROL=<{}> TMPDIR=<scratch> nix run .#ui-tests -- --user-dir <scratch> --width 768 --height 1024",
+   "files": {
+    "fake-1-header-environment.mjs": "12/0",
+    "fake-2-lanes-pay.mjs": "19/0",
+    "real-dev-e2e.mjs": "7/0 (all skipped: fake)"
+   },
+   "passed": 31,
+   "failed": 0,
+   "skipped_by_design": 7,
+   "log_checks": "0 Failed to compile, 0 .qml:N, 0 TypeError/ReferenceError, 0 binding loop, 0 'qml: ', 0 file:///, 0 FAKE DEVIATION; warnings: capability_module eventResponse (known) and fake-2's scripted crash",
+   "exit": 0,
+   "seconds": 155,
+   "ended": "16:17:06"
+  },
+  {
+   "id": "4c",
+   "what": "U03: fake UI tests at 560x1100 with the project fake",
+   "cwd": "alpha/basecamp",
+   "sandbox": "off",
+   "cmd": "env -u XMR_PILOT_PROGRAMS -u XMR_LEZ_BIN_DIR -u XMR_PILOT_PORT_BASE -u CARGO LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 LOGOS_TEST_TIMEOUT=900 QML_INSPECTOR_PORT=19691 XMR_ALPHA_DIR=<exit-1 stub> XMR_PILOT_BIN=basecamp/fake-pilot/xmr-pilot-fake XMR_FAKE_CONTROL=<{}> TMPDIR=<scratch> nix run .#ui-tests -- --user-dir <scratch> --width 560 --height 1100",
+   "files": {
+    "fake-1-header-environment.mjs": "12/0",
+    "fake-2-lanes-pay.mjs": "19/0",
+    "real-dev-e2e.mjs": "7/0 (all skipped: fake)"
+   },
+   "passed": 31,
+   "failed": 0,
+   "skipped_by_design": 7,
+   "log_checks": "0 Failed to compile, 0 .qml:N, 0 TypeError/ReferenceError, 0 binding loop, 0 'qml: ', 0 file:///, 0 FAKE DEVIATION; warnings: capability_module eventResponse (known) and fake-2's scripted crash",
+   "exit": 0,
+   "seconds": 155,
+   "ended": "16:19:41"
+  },
+  {
+   "id": "4d",
+   "what": "width probe (scratch copy of basecamp/, tests/ = lib + U03's u03-narrow.mjs)",
+   "sandbox": "off",
+   "results": {
+    "560x1100": "4/0; view 459 px, class phone, shortTitle 'XMR Attestation', combo bottom sheet",
+    "768x1024": "4/0; view 667 px, class tablet, full title, combo not a sheet"
+   },
+   "passed": 8,
+   "failed": 0,
+   "seconds": 126,
+   "exit": 0
+  },
+  {
+   "id": "5a",
+   "what": "S1 build",
+   "cwd": "alpha/basecamp",
+   "sandbox": "off",
+   "cmd": "nix build .#install-portable -o $TMPDIR/xmr-e-final-S1/install -L",
+   "exit": 0,
+   "seconds": 7,
+   "ended": "16:06:37"
+  },
+  {
+   "id": "5b",
+   "what": "S1: release Basecamp 0.4.0 standalone, scratch --user-dir",
+   "sandbox": "off",
+   "cmd": "/Applications/LogosBasecamp.app/Contents/MacOS/LogosBasecamp --module <install> --user-dir $TMPDIR/xmr-e-final-S1/user-dir (QT_QPA_PLATFORM=offscreen, TMPDIR=<scratch>, XMR_PILOT_PROGRAMS=alpha/target/release, XMR_LEZ_BIN_DIR, XMR_ALPHA_DIR, XMR_PILOT_PORT_BASE=19800); hold 15 s; SIGTERM to that pid",
+   "checks": {
+    "module_loaded_s": 0.56,
+    "hello": "protocol 2, version 0.2.0",
+    "failed_to_compile": 0,
+    "processes_of_run": 7,
+    "pilot_alive_after_hold": true,
+    "socket_contacts_with_everyday": 0,
+    "internet_sockets": 0,
+    "listeners_on_19800_19899": 0,
+    "sigterm_all_gone_s": 0.43,
+    "basecamp_exit": 0
+   },
+   "everyday_basecamp": "24 processes (pid, command) identical before (16:06), during and after (16:20); profile listing (LogosBasecamp modules, plugins, module_data, QML; LogosStandalone/module_data; ui-host; names and mtimes) identical; 0 entries named xmr_attestation_alpha; single-instance sockets unchanged",
+   "passed": 1,
+   "failed": 0,
+   "exit": 0,
+   "seconds": 20,
+   "ended": "16:20:22"
+  }
+ ],
+ "totals": {
+  "commands_run": 13,
+  "commands_failed": 0
+ },
+ "exit_met": true,
+ "notice": "No secrets, no Monero or LEZ addresses. Paths relative to alpha/ where they are inside it; $TMPDIR is /tmp/claude-<uid>."
+}

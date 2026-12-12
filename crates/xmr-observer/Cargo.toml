@@ -1,0 +1,27 @@
+[package]
+name = "xmr-observer"
+version = "0.1.0"
+description = "Observer service for the XMR attestation pilot alpha (spec/OBSERVER-v1-alpha.md)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+xmr-monero = { path = "../xmr-monero" }
+xmr-pilot-json = { path = "../xmr-pilot-json" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.2"
+zeroize = "1"
+# The API is served over TLS 1.3 with a key and certificate the observer
+# keeps (api_tls.rs). xmr-monero already uses both with ring, so no new
+# native code is built.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[dev-dependencies]
+curve25519-dalek = "4"
+# The socket tests also call the API as the coordinator does: ureq with TLS
+# pinned to the API certificate.
+ureq = { version = "2", default-features = false, features = ["tls"] }

@@ -1,0 +1,22 @@
+[package]
+name = "xmr-lez-relayer"
+version = "0.1.0"
+description = "Relayer CLI for the XMR attestation pilot on LEZ: publish, consume, status, registry, plan (spec/LEZ-PROGRAMS-v1-alpha.md 7.3)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xmr-lez-relayer"
+path = "src/main.rs"
+
+[dependencies]
+xmr-lez-client = { path = "../xmr-lez-client" }
+xmr-lez-wire = { path = "../xmr-lez-wire" }
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+xmr-pilot-json = { path = "../xmr-pilot-json" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# libc: umask in main. ureq, sha2 and getrandom were declared and never used
+# (relayer build report, open problem 1); removed by the fix agent.
+libc = "0.2"

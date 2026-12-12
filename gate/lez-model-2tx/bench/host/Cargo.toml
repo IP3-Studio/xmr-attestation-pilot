@@ -1,0 +1,20 @@
+[package]
+name = "xmr_attest_full_bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+lee = { path = "../../../../gate/lez-bench/lez-src/lee/state_machine" }
+lee_core = { path = "../../../../gate/lez-bench/lez-src/lee/state_machine/core", features = ["host"] }
+fee_core = { path = "../../../../gate/lez-bench/lez-src/lez/programs/fee/core" }
+program_loader_core = { path = "../../../../gate/lez-bench/lez-src/lee/program_loader" }
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "client"] }
+borsh = { version = "1.5.7", features = ["derive"] }
+serde_json = "1"
+xmr-attest-protocol = { path = "../../../../crates/xmr-attest-protocol" }
+risc0-binfmt = "=3.0.6"
+risc0-zkos-v1compat = "=2.2.3"
+
+[features]
+prove = ["lee/prove", "risc0-zkvm/prove"]

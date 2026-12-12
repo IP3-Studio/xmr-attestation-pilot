@@ -1,0 +1,160 @@
+{
+  "cases": [
+    {
+      "approvals": 0,
+      "case": "null message",
+      "direct_executor": {
+        "exit_code": "Halted(0)",
+        "info_cycles": 5929,
+        "segments": [
+          {
+            "po2": 16,
+            "user_cycles": 5929
+          }
+        ],
+        "sum_pow2_segment_sizes": 65536,
+        "sum_segment_user_cycles": 5929
+      },
+      "gas_charged": 5929,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 5929,
+      "message_bytes": 1,
+      "native_expected": "Ok(0)",
+      "record_written": "",
+      "revert_or_error": "",
+      "success": true,
+      "vector": "-",
+      "wall_ms_lez_call": 22.333916
+    },
+    {
+      "approvals": 1,
+      "case": "1 approval (valid, below threshold 3: rejected, exit code)",
+      "direct_executor": {
+        "exit_code": "Halted(24)",
+        "info_cycles": 6710790,
+        "segments": [
+          {
+            "po2": 20,
+            "user_cycles": 994578
+          },
+          {
+            "po2": 20,
+            "user_cycles": 977938
+          },
+          {
+            "po2": 20,
+            "user_cycles": 1000578
+          },
+          {
+            "po2": 20,
+            "user_cycles": 1003567
+          },
+          {
+            "po2": 20,
+            "user_cycles": 1003567
+          },
+          {
+            "po2": 20,
+            "user_cycles": 1003567
+          },
+          {
+            "po2": 20,
+            "user_cycles": 726995
+          }
+        ],
+        "sum_pow2_segment_sizes": 7340032,
+        "sum_segment_user_cycles": 6710790
+      },
+      "gas_charged": 6710790,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 6710790,
+      "message_bytes": 583,
+      "native_expected": "Err(BelowThreshold)",
+      "record_written": "",
+      "revert_or_error": "Program exited with non-zero code 24 after 6710790 cycles",
+      "success": false,
+      "vector": "approvals-valid-exactly-t-3-of-5, first approval only",
+      "wall_ms_lez_call": 68.459625
+    },
+    {
+      "approvals": 3,
+      "case": "3 approvals (valid, accepted)",
+      "direct_executor": {
+        "error": "Session limit exceeded: 10000000 >= 10000000"
+      },
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "message_bytes": 739,
+      "native_expected": "Ok(3)",
+      "record_written": "",
+      "revert_or_error": "Execution exceeded its cycle budget of 10000000 cycles",
+      "success": false,
+      "vector": "approvals-valid-exactly-t-3-of-5",
+      "wall_ms_lez_call": 88.462375
+    },
+    {
+      "approvals": 5,
+      "case": "5 approvals (valid, accepted)",
+      "direct_executor": {
+        "error": "Session limit exceeded: 10000000 >= 10000000"
+      },
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "message_bytes": 895,
+      "native_expected": "Ok(5)",
+      "record_written": "",
+      "revert_or_error": "Execution exceeded its cycle budget of 10000000 cycles",
+      "success": false,
+      "vector": "approvals-valid-all-n-5-of-5",
+      "wall_ms_lez_call": 87.322875
+    },
+    {
+      "approvals": 3,
+      "case": "forged: 3rd of 3 signatures forged (rejected, exit code)",
+      "direct_executor": {
+        "error": "Session limit exceeded: 10000000 >= 10000000"
+      },
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "message_bytes": 739,
+      "native_expected": "Err(BadSignature)",
+      "record_written": "",
+      "revert_or_error": "Execution exceeded its cycle budget of 10000000 cycles",
+      "success": false,
+      "vector": "approvals-bad-signature-s-bit-flipped",
+      "wall_ms_lez_call": 90.414083
+    },
+    {
+      "approvals": 3,
+      "case": "forged: same, rejected by panic",
+      "direct_executor": {
+        "error": "Session limit exceeded: 10000000 >= 10000000"
+      },
+      "gas_charged": 10000000,
+      "gas_limit": 10000000,
+      "lez_charge_cycles": 10000000,
+      "message_bytes": 739,
+      "native_expected": "Err(BadSignature)",
+      "record_written": "",
+      "revert_or_error": "Execution exceeded its cycle budget of 10000000 cycles",
+      "success": false,
+      "vector": "approvals-bad-signature-s-bit-flipped",
+      "wall_ms_lez_call": 90.842334
+    }
+  ],
+  "gas_limit": 10000000,
+  "lee_prove_feature": false,
+  "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+  "program": {
+    "image_id": "[2e6e3154, cef10a33, 99ff6b59, 44f77163, f3784df0, fca3aaa2, 177f79d7, 692ed8c8]",
+    "loadable_memory_bytes": 215644,
+    "program_binary_bytes": 336316,
+    "pt_load_segments": 4,
+    "user_elf_bytes": 303892,
+    "user_elf_path": "results/elf/xmr_attest_bench-plain-k256.elf"
+  },
+  "statement_hash": "a35acdaea7281dce4f29cdec4e91b9505ba853f5dadff1c6d7a4f891c197e397"
+}

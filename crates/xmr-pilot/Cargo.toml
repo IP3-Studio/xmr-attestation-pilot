@@ -1,0 +1,35 @@
+[package]
+name = "xmr-pilot"
+version = "0.1.0"
+description = "Supervisor behind the XMR attestation alpha's Basecamp app: runs the Monero side (a dev regtest chain or stagenet, five observers, the coordinator) and speaks JSON lines with the app's backend (spec/APP-v1-alpha.md sections 2 to 4)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+xmr-monero = { path = "../xmr-monero" }
+xmr-pilot-json = { path = "../xmr-pilot-json" }
+# The LEZ side (spec/APP-v1-alpha.md section 2): the deployment manifest,
+# readback and identity checks of spec/LEZ-PROGRAMS-v1-alpha.md 8.4. A
+# workspace member; it adds no external crate.
+xmr-lez-client = { path = "../xmr-lez-client" }
+serde_json = "1"
+# Observer APIs over TLS pinned to each observer's certificate, and the dev
+# daemon's loopback RPC, as the coordinator reaches them.
+ureq = { version = "2", default-features = false, features = ["json", "tls"] }
+# kill(2) and killpg(2) for child process groups, as xmr-monero does.
+libc = "0.2"
+zeroize = "1"
+sha2 = "0.10"
+# The QR matrix of a stagenet payment URI (reveal_payment): nayuki's
+# qrcodegen, the code the Basecamp Monero wallet vendors; pure Rust, no
+# dependencies.
+qrcodegen = "1.8"
+
+[dev-dependencies]
+# The fake child programs (examples/fake_child.rs) serve TLS as the real
+# wallet RPC and observer API do.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+getrandom = "0.2"

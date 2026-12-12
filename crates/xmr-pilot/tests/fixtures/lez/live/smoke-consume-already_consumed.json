@@ -1,0 +1,32 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-smoke-2026-12-11.json commands[23]",
+ "stdout": {
+  "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "block": "139",
+  "command": "consume",
+  "deployment": "smoke",
+  "detail": "USED and ACT already hold this statement's hash; nothing sent",
+  "op": "Consume",
+  "records": {
+   "act": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "agreement_id": "b070ad72eeb563b928efafe0b06aa9b6bab7525baf5d01a209dafd6612931206",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "6dxgR7yyGSz2JYiPgT5KDExPwPDjCVoXfU3vHcpfEtMf",
+    "completed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   },
+   "used": {
+    "action_reference": "e4dc5d703622eaa424a65983d9cc4b65b37aec444fa5578f6f94a25cff41c005",
+    "consumed_at_lez_height": "139",
+    "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+   }
+  },
+  "sequencer": "ok",
+  "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+  "stage": "already_consumed",
+  "statement_hash": "f5da1635f9a56652883abe24c004b8a7cccc09beb305c19affb078f7ec1827d2"
+ }
+}

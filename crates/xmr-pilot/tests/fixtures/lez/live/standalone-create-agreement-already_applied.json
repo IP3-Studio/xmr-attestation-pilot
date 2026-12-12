@@ -1,0 +1,45 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[106]",
+ "stdout": {
+  "agr": {
+   "action_reference": "a0dfbec18b835334262c98bc411cd1cadb4ed3893a77b3a41e4d3a08068aa5b0",
+   "agreement_id": "b25815769fe4542c5708adf486ad152b724ad067d7e14ea862747d5cb4896d7a",
+   "amount_atomic": "1000000000000",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "beneficiary": "Gns2EC6M5SJNMTzASEYy9KrCQSVYRuoXDnXQe5FpyGG3",
+   "confirmations_required": "10",
+   "created_at_lez_height": "83",
+   "not_after_lez_height": "100000000",
+   "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+   "recipient_commitment": "a36b8520769f1b8f8cdf6372a6fe28122c014b294893a14f08ad0e3597f9adf3",
+   "xmr_chain_id": "76ee3cc98646292206cd3e86f74d88b4dcc1d937088645e9b0cbca84b7ce74eb",
+   "xmr_network": 1
+  },
+  "agreement_id": "b25815769fe4542c5708adf486ad152b724ad067d7e14ea862747d5cb4896d7a",
+  "agreements_log": {
+   "appended": false,
+   "path": "/private/tmp/xmr-lez-it-final-20261211-122517/a/it-final-a/agreements.jsonl"
+  },
+  "app_id": "xmr-attestation-pilot-alpha",
+  "command": "create-agreement",
+  "deployment": "it-final-a",
+  "lez_agreement": {
+   "content": {
+    "agr_block": "83",
+    "consumer_program": "4fmkXpdLq2LRkFR6DKEN9otUgxikSoavfVftW4WsCWeZ",
+    "created_at_lez_height": "83",
+    "deployment": "it-final-a",
+    "zone_id": "9b34feac9e3b708ff936d44768101b16a5ec00cf76ae569fd6401dd366536297"
+   },
+   "path": "/private/tmp/xmr-lez-it-final-20261211-122517/a/work/con007-coordinator/agreements/b25815769fe4542c5708adf486ad152b724ad067d7e14ea862747d5cb4896d7a/lez-agreement.json"
+  },
+  "mode_warnings": [],
+  "outcome": {
+   "detail": "the requested state already holds; nothing sent",
+   "op": "CreateAgreement",
+   "stage": "already_applied"
+  },
+  "stage": "already_applied"
+ }
+}

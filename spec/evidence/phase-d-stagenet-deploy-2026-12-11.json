@@ -1,0 +1,1812 @@
+{
+ "format": "xmr-lez-stagenet-deploy-evidence/v1-alpha",
+ "date": "2026-12-11",
+ "what": "The real stagenet deployment of phase D (design 8.1 to 8.3): steps 1 to 5 of 8.2 and the show of step 6. consumer-unpause was NOT run; CFG stays paused until the verify agent has checked this deployment.",
+ "design": "spec/LEZ-PROGRAMS-v1-alpha.md 7.1, 7.6, 8.1-8.3",
+ "approval": "user, 11 December 2026: \"Yes, deploy\"",
+ "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+ "deployment": {
+  "name": "stagenet",
+  "kind": "stagenet",
+  "port": "18840",
+  "ops_port": "18841",
+  "block_interval": "15s",
+  "policy": "stage-a",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "zone_id": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e",
+  "init_complete": true,
+  "files": {
+   "deployment_dir": "run/lez/stagenet",
+   "secrets_dir (not in evidence)": "run/lez/secrets/stagenet",
+   "bin": "run/lez/bin",
+   "ledger": "run/lez/registered-sets.jsonl"
+  },
+  "admin": {
+   "account_id": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt",
+   "initial_key": "0052d57105f0aa66daa99430b4147428b25631acd2f0e8a85c439e9e314f269636"
+  },
+  "relayer": {
+   "account_id": "ubTvFKm9bxoVDUxJGfcMDzF2Lypaa4GJau3ajbKiofG",
+   "initial_key": "00089997b4e48628660ca28fcfb08bb5cba6b07ab9461acfa1db40a430fad7e80c"
+  },
+  "genesis_supply": {
+   "balance": "30000000000000",
+   "to": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt"
+  }
+ },
+ "binaries": {
+  "sha256": {
+   "sequencer_service": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+   "wallet": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+  },
+  "copied_to": "run/lez/bin (SHA256SUMS alongside)",
+  "copied_from": "$TMPDIR/lez-standalone-d/target-prove/release (PROVE=1 in-process build, not rebuilt)",
+  "SHA256SUMS": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3  sequencer_service\n2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142  wallet\n",
+  "on_disk_sha256": {
+   "sequencer_service": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+   "wallet": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+  },
+  "xmr-lez-admin": {
+   "built": "cargo build --offline --release -p xmr-lez-admin, CARGO_TARGET_DIR=$TMPDIR/xmr-t-deploy",
+   "sha256": "71fa8a2db308d53b6cfb2117cd38013e4a3ee673a6ee7a19ffe192fdb5b1f61c"
+  },
+  "running_process": {
+   "argv": [
+    "ps -o pid=,comm= -p <sequencer.pid>",
+    "lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN",
+    "curl getZoneId http://127.0.0.1:18840/"
+   ],
+   "rc": 0,
+   "binary": "run/lez/bin/sequencer_service",
+   "listeners": [
+    "127.0.0.1:18840",
+    "127.0.0.1:18841"
+   ],
+   "getZoneId": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e"
+  }
+ },
+ "programs": {
+  "attest": {
+   "program_id (header account)": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+   "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+   "bin": "run/lez/stagenet/programs/xmr_attest.bin",
+   "bin_sha256": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+   "bin_sha256_on_disk": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+   "user_elf_bytes": 325232,
+   "user_elf_sha256": "ae58a88bb7bb29c032ac453a6c5ebd5515c2697cf9245fa97081b830b07f47b6",
+   "segments": [
+    "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+    "8Fdf7JjRMgydDoQtft8AX4rDVrf4DaANrsPrfmKcWVjB",
+    "7phWb5A8rSByRysCD14ZoUTHYrXvLuKRSf1xcuq9hruW",
+    "Gpishg5Q5QvSPWRMWLxXSv9Z28oWhJ6VGQw47CF5vFq3"
+   ],
+   "header_readback": {
+    "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+    "immutable": true,
+    "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+    "read_at_height": "12"
+   }
+  },
+  "consumer": {
+   "program_id (header account)": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM",
+   "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+   "bin": "run/lez/stagenet/programs/xmr_consumer.bin",
+   "bin_sha256": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+   "bin_sha256_on_disk": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+   "user_elf_bytes": 308068,
+   "user_elf_sha256": "e4945a30797b53d0e952acf1abebc1bf82d30738777466b70424727ebc31726c",
+   "segments": [
+    "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+    "6fF9afRXR7NYjz4S3rNgHCwxECkmjDxpBJ2i9r7vMsyB",
+    "8gecwn7Y7AiLQCFJCaUVoMafFgW1op2uh3vbJFLewvDP",
+    "FtiePd7Buc67CipZB4DX4hXQyJU4XM1UJ3MGiP8EgHUL"
+   ],
+   "header_readback": {
+    "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+    "immutable": true,
+    "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+    "read_at_height": "17"
+   }
+  }
+ },
+ "build": {
+  "params_mark": "584d522d4c455a2d504152414d532f31d2b52f9eb6da75df3e94e28d47ed1ad76dafc76e989cb65798bb8cdcd78ee5a3040cc9ca9b49b7291bb71c997b54647017e92a8e6633e65983885cc18ffc6fcf53",
+  "compiled_admin": {
+   "hex": "d2b52f9eb6da75df3e94e28d47ed1ad76dafc76e989cb65798bb8cdcd78ee5a3",
+   "base58": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt"
+  },
+  "compiled_attest_program": {
+   "hex": "040cc9ca9b49b7291bb71c997b54647017e92a8e6633e65983885cc18ffc6fcf",
+   "base58": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot"
+  },
+  "policy": "stage-a",
+  "log": "run/lez/stagenet/evidence/build-programs.log"
+ },
+ "observer_set": {
+  "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+  "threshold": 3,
+  "set_epoch": "101",
+  "n": 5,
+  "source": "run/stagenet/deployment.json (read-only; only its deployment section was read)",
+  "pre_register_check": {
+   "computed_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+   "configured_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+   "package_set_ids": [
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+   ],
+   "threshold": 3,
+   "set_epoch": "101",
+   "n": 5,
+   "match": true,
+   "method": "independent Python reference (reference/python, encode_registry + observer_set_id), compared with the configured id and with every set id in run/stagenet/coordinator/agreements/8df31436.../attestation.json, before register-set"
+  },
+  "ledger_line": {
+   "time": "2026-12-11T13:14:08Z",
+   "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+   "deployment": "stagenet",
+   "kind": "stagenet",
+   "zone_id": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e",
+   "attest_program": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+   "consumer_program": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM"
+  }
+ },
+ "records_after_setup": {
+  "agreements": {},
+  "app": {
+   "app_id": "xmr-attestation-pilot-alpha",
+   "paused": false,
+   "sets": [
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+   ]
+  },
+  "balances": {
+   "admin": "58999984507320",
+   "published_test_accounts": {
+    "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+    "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+   },
+   "relayer": "1000000000000"
+  },
+  "cfg": {
+   "allowed_sets": [
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+   ],
+   "app_id": "xmr-attestation-pilot-alpha",
+   "max_amount_atomic": "10000000000000",
+   "min_threshold": 3,
+   "paused": true
+  },
+  "headers": {
+   "attest": {
+    "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+    "immutable": true,
+    "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV"
+   },
+   "consumer": {
+    "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+    "immutable": true,
+    "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E"
+   }
+  },
+  "sets": {
+   "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25": {
+    "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+    "observers": [
+     {
+      "observer_id": "observer-1",
+      "public_key": "7cd724159b7880e52314d0a85b288d0c00b9ef91d0c081e272cfb4071b477a3e"
+     },
+     {
+      "observer_id": "observer-2",
+      "public_key": "561eb73d21c2f15ff940e2218899a1497ed2db562c31a82725a4e30546556901"
+     },
+     {
+      "observer_id": "observer-3",
+      "public_key": "5c083241ede379868b952c10562b4b4dc6eb9c8ea7a4d7363e624f6e89bea677"
+     },
+     {
+      "observer_id": "observer-4",
+      "public_key": "e8c80c361f81b22ab748ccab7498271cb69310db5091bb8b30fb2912dd99115d"
+     },
+     {
+      "observer_id": "observer-5",
+      "public_key": "b37e65a03979591fb70e094ca9707d68a98e2e68a889cc64131ecf5f288e61f7"
+     }
+    ],
+    "registry_bytes": "227",
+    "set_epoch": "101",
+    "threshold": 3
+   }
+  }
+ },
+ "published_test_accounts_sweep": {
+  "accounts": [
+   {
+    "account_id": "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+    "balance_before": "10000000000000",
+    "fees": "4696",
+    "name": "PRIVATE_KEY_PUB_ACC_A",
+    "residue": "0",
+    "swept_to_admin": "9999999995304",
+    "transfers": [
+     {
+      "amount": "9999999995304",
+      "block": "2",
+      "fee": {
+       "fee_base": "4696",
+       "gas_exec": "0",
+       "gas_stor": "587",
+       "refund": "0",
+       "tip": "0"
+      },
+      "op": "Fund",
+      "reserve": "4696",
+      "round": 1,
+      "stage": "applied",
+      "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a"
+     }
+    ],
+    "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+   },
+   {
+    "account_id": "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+    "balance_before": "20000000000000",
+    "fees": "4696",
+    "name": "PRIVATE_KEY_PUB_ACC_B",
+    "residue": "0",
+    "swept_to_admin": "19999999995304",
+    "transfers": [
+     {
+      "amount": "19999999995304",
+      "block": "3",
+      "fee": {
+       "fee_base": "4696",
+       "gas_exec": "0",
+       "gas_stor": "587",
+       "refund": "0",
+       "tip": "0"
+      },
+      "op": "Fund",
+      "reserve": "4696",
+      "round": 1,
+      "stage": "applied",
+      "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f"
+     }
+    ],
+    "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+   }
+  ],
+  "complete": true,
+  "fees": "9392",
+  "residues": {
+   "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+   "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+  },
+  "source": "LEZ Justfile:178-179; lez/testnet_initial_state/src/lib.rs:14-23, :36-37",
+  "swept_to_admin": "29999999990608",
+  "temporary_wallet_home_deleted": true
+ },
+ "checks_against_8_2": {
+  "passed": 30,
+  "failed": 0,
+  "checks": [
+   {
+    "check": "stage ok, sequencer ok",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "kind stagenet, port 18840, 15s, stage-a, init complete",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "zone id = init's",
+    "ok": true,
+    "got": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e"
+   },
+   {
+    "check": "attest: immutable header",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "attest: header image id = built image id",
+    "ok": true,
+    "got": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031"
+   },
+   {
+    "check": "attest: first segment recorded",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "attest: segment count = ceil(len/98304) = 4",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "attest: n+1 transactions, all success",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "attest: .bin sha256 on disk = recorded",
+    "ok": true,
+    "got": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3"
+   },
+   {
+    "check": "consumer: immutable header",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "consumer: header image id = built image id",
+    "ok": true,
+    "got": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1"
+   },
+   {
+    "check": "consumer: first segment recorded",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "consumer: segment count = ceil(len/98304) = 4",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "consumer: n+1 transactions, all success",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "consumer: .bin sha256 on disk = recorded",
+    "ok": true,
+    "got": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f"
+   },
+   {
+    "check": "P header id = P id compiled into C",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "C header id = sequencer's consumer id",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "admin compiled in = deployment admin",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "SET: id, threshold 3, epoch 101, 5 observers = real set",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "SET id = real package's set id",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "APP: app id, not paused, sets = [SET]",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "CFG: [SET], T=3, max 10^13, paused",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "no agreements yet",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "published test accounts at 0",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "sweep complete, residues 0, temp home deleted, no leftovers",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "relayer balance 10^12",
+    "ok": true,
+    "got": null
+   },
+   {
+    "check": "admin after init = genesis + swept - relayer funding - fee",
+    "ok": true,
+    "got": "58999999985640"
+   },
+   {
+    "check": "admin now = after init - fee_base of every later send",
+    "ok": true,
+    "got": {
+     "admin": "58999984507320",
+     "fees_since_init": 15478320
+    }
+   },
+   {
+    "check": "bin/sequencer_service sha256 = SHA256SUMS = deployment",
+    "ok": true,
+    "got": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3"
+   },
+   {
+    "check": "bin/wallet sha256 = SHA256SUMS = deployment",
+    "ok": true,
+    "got": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+   }
+  ]
+ },
+ "gas_and_fees": {
+  "transactions": [
+   {
+    "op": "sweep 7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+    "block": "2",
+    "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a",
+    "fee_base": "4696",
+    "gas_exec": "0",
+    "gas_stor": "587",
+    "refund": "0",
+    "tip": "0"
+   },
+   {
+    "op": "sweep 6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+    "block": "3",
+    "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f",
+    "fee_base": "4696",
+    "gas_exec": "0",
+    "gas_stor": "587",
+    "refund": "0",
+    "tip": "0"
+   },
+   {
+    "op": "Fund relayer (10^12)",
+    "block": "4",
+    "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539",
+    "fee_base": "4968",
+    "gas_exec": "0",
+    "gas_stor": "621",
+    "refund": "0",
+    "tip": "0"
+   },
+   {
+    "op": "deploy attest header",
+    "block": "8",
+    "tx": "c205f7c6b1e3b4bf8b67d7d492819c86c3dcf5066af6bfedd6fed6da997b2689",
+    "fee_base": "248096",
+    "gas_exec": "0",
+    "gas_stor": "31012",
+    "refund": "0",
+    "tip": "0"
+   },
+   {
+    "op": "deploy attest tx 2",
+    "block": "9",
+    "tx": "baf8dda06ead1371102b6223d8a7dbd7904beb7df0d942d37dcb8b2cc6c73cc9",
+    "fee_base": "1034832",
+    "gas_exec": "30326",
+    "gas_stor": "99028",
+    "refund": "60656",
+    "tip": "0"
+   },
+   {
+    "op": "deploy attest tx 3",
+    "block": "10",
+    "tx": "bc80d0e6383b9ae709e4f5d1f1d7c9c699b0a74d54c6aacc8312275ad85b63b9",
+    "fee_base": "1578960",
+    "gas_exec": "98342",
+    "gas_stor": "99028",
+    "refund": "196688",
+    "tip": "0"
+   },
+   {
+    "op": "deploy attest tx 4",
+    "block": "11",
+    "tx": "8ca069020d312b1d2bc581c895432425bd57c3af41e87afb787a7a84ddc12e29",
+    "fee_base": "1578960",
+    "gas_exec": "98342",
+    "gas_stor": "99028",
+    "refund": "196688",
+    "tip": "0"
+   },
+   {
+    "op": "deploy attest tx 5",
+    "block": "12",
+    "tx": "23484f7ebbcf4bbe21d1ce59f3e6ad8504e0ce6d160118ec92d19305ec4d669e",
+    "fee_base": "2608576",
+    "gas_exec": "325352",
+    "gas_stor": "720",
+    "refund": "650704",
+    "tip": "0"
+   },
+   {
+    "op": "deploy consumer header",
+    "block": "13",
+    "tx": "19dd0e71571014e63a91e34256202854a1b6f8d5fbb9861c62f19f7dd0702331",
+    "fee_base": "110784",
+    "gas_exec": "0",
+    "gas_stor": "13848",
+    "refund": "0",
+    "tip": "0"
+   },
+   {
+    "op": "deploy consumer tx 2",
+    "block": "14",
+    "tx": "c731b64c0ef852db795c36678bd9e6f08e5a3c1ced81756567017fba236a8c27",
+    "fee_base": "897520",
+    "gas_exec": "13162",
+    "gas_stor": "99028",
+    "refund": "26328",
+    "tip": "0"
+   },
+   {
+    "op": "deploy consumer tx 3",
+    "block": "15",
+    "tx": "f8f7e761f1c917737193cc6f5ab626cfc4f7099f443fbb506a7c329c7645c734",
+    "fee_base": "1578960",
+    "gas_exec": "98342",
+    "gas_stor": "99028",
+    "refund": "196688",
+    "tip": "0"
+   },
+   {
+    "op": "deploy consumer tx 4",
+    "block": "16",
+    "tx": "576b74ba1f45e0989efb33f84631a81b36c6d4cb60e2a989d9fcf2f2959d5b11",
+    "fee_base": "1578960",
+    "gas_exec": "98342",
+    "gas_stor": "99028",
+    "refund": "196688",
+    "tip": "0"
+   },
+   {
+    "op": "deploy consumer tx 5",
+    "block": "17",
+    "tx": "18bf072ca67a64f6e57fafdb4d72acbe95726ed723874789115da5cdd8f6bac8",
+    "fee_base": "2471264",
+    "gas_exec": "308188",
+    "gas_stor": "720",
+    "refund": "616376",
+    "tip": "0"
+   },
+   {
+    "op": "RegisterSet",
+    "block": "18",
+    "tx": "ebee5c7d1c347c0721d74b4a1c64ac21504d19c9e1cecd3ab692ff3e2d943310",
+    "declared_gas": "208012",
+    "metered_cycles": "166409",
+    "fee_base": "1337688",
+    "gas_exec": "166409",
+    "gas_stor": "802",
+    "refund": "332824",
+    "tip": "0"
+   },
+   {
+    "op": "AllowSet",
+    "block": "19",
+    "tx": "e7cefaf6e52c17b4ecc2b14f22c914fb3d2f30dd519f95c1375ae91e7f036a8e",
+    "declared_gas": "50523",
+    "metered_cycles": "40418",
+    "fee_base": "328936",
+    "gas_exec": "40418",
+    "gas_stor": "699",
+    "refund": "80840",
+    "tip": "0"
+   },
+   {
+    "op": "SetConfig",
+    "block": "20",
+    "tx": "8e3613c1a6c50af7b090883076ca40ccc76e76aecb0bcf2cfd0b096188656e4e",
+    "declared_gas": "18689",
+    "metered_cycles": "14951",
+    "fee_base": "124784",
+    "gas_exec": "14951",
+    "gas_stor": "647",
+    "refund": "29904",
+    "tip": "0"
+   }
+  ],
+  "total_fee_base": "15492680",
+  "note": "the payer is charged fee_base (refund already netted): admin balance after = genesis 3e13 + swept 29999999990608 - 1e12 relayer funding - every fee_base the admin paid; checked exactly in checks_against_8_2. The sweep fees were paid by the published accounts."
+ },
+ "tx_log": [
+  {
+   "time": "2026-12-11T13:10:17Z",
+   "op": "Fund",
+   "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a",
+   "stage": "submitted",
+   "declared_gas": "0",
+   "note": "sweep round 1: 9999999995304 from published test account 7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain to the admin (design 8.2)"
+  },
+  {
+   "time": "2026-12-11T13:10:17Z",
+   "op": "Fund",
+   "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a",
+   "stage": "included",
+   "block": "2"
+  },
+  {
+   "time": "2026-12-11T13:10:17Z",
+   "op": "Fund",
+   "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a",
+   "stage": "applied",
+   "block": "2",
+   "fee": {
+    "gas_exec": "0",
+    "gas_stor": "587",
+    "fee_base": "4696",
+    "tip": "0",
+    "refund": "0"
+   }
+  },
+  {
+   "time": "2026-12-11T13:10:33Z",
+   "op": "Fund",
+   "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f",
+   "stage": "submitted",
+   "declared_gas": "0",
+   "note": "sweep round 1: 19999999995304 from published test account 6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh to the admin (design 8.2)"
+  },
+  {
+   "time": "2026-12-11T13:10:33Z",
+   "op": "Fund",
+   "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f",
+   "stage": "included",
+   "block": "3"
+  },
+  {
+   "time": "2026-12-11T13:10:33Z",
+   "op": "Fund",
+   "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f",
+   "stage": "applied",
+   "block": "3",
+   "fee": {
+    "gas_exec": "0",
+    "gas_stor": "587",
+    "fee_base": "4696",
+    "tip": "0",
+    "refund": "0"
+   }
+  },
+  {
+   "time": "2026-12-11T13:10:33Z",
+   "op": "Fund",
+   "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539",
+   "stage": "submitted",
+   "declared_gas": "0"
+  },
+  {
+   "time": "2026-12-11T13:10:47Z",
+   "op": "Fund",
+   "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539",
+   "stage": "included",
+   "block": "4",
+   "declared_gas": "0"
+  },
+  {
+   "time": "2026-12-11T13:10:47Z",
+   "op": "Fund",
+   "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539",
+   "stage": "applied",
+   "block": "4",
+   "fee": {
+    "gas_exec": "0",
+    "gas_stor": "621",
+    "fee_base": "4968",
+    "tip": "0",
+    "refund": "0"
+   },
+   "declared_gas": "0"
+  },
+  {
+   "time": "2026-12-11T13:14:08Z",
+   "op": "RegisterSet",
+   "tx": "ebee5c7d1c347c0721d74b4a1c64ac21504d19c9e1cecd3ab692ff3e2d943310",
+   "stage": "submitted",
+   "declared_gas": "208012"
+  },
+  {
+   "time": "2026-12-11T13:14:17Z",
+   "op": "RegisterSet",
+   "tx": "ebee5c7d1c347c0721d74b4a1c64ac21504d19c9e1cecd3ab692ff3e2d943310",
+   "stage": "included",
+   "block": "18",
+   "declared_gas": "208012"
+  },
+  {
+   "time": "2026-12-11T13:14:17Z",
+   "op": "RegisterSet",
+   "tx": "ebee5c7d1c347c0721d74b4a1c64ac21504d19c9e1cecd3ab692ff3e2d943310",
+   "stage": "applied",
+   "block": "18",
+   "fee": {
+    "gas_exec": "166409",
+    "gas_stor": "802",
+    "fee_base": "1337688",
+    "tip": "0",
+    "refund": "332824"
+   },
+   "declared_gas": "208012"
+  },
+  {
+   "time": "2026-12-11T13:14:22Z",
+   "op": "AllowSet",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "e7cefaf6e52c17b4ecc2b14f22c914fb3d2f30dd519f95c1375ae91e7f036a8e",
+   "stage": "submitted",
+   "declared_gas": "50523"
+  },
+  {
+   "time": "2026-12-11T13:14:33Z",
+   "op": "AllowSet",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "e7cefaf6e52c17b4ecc2b14f22c914fb3d2f30dd519f95c1375ae91e7f036a8e",
+   "stage": "included",
+   "block": "19",
+   "declared_gas": "50523"
+  },
+  {
+   "time": "2026-12-11T13:14:33Z",
+   "op": "AllowSet",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "e7cefaf6e52c17b4ecc2b14f22c914fb3d2f30dd519f95c1375ae91e7f036a8e",
+   "stage": "applied",
+   "block": "19",
+   "fee": {
+    "gas_exec": "40418",
+    "gas_stor": "699",
+    "fee_base": "328936",
+    "tip": "0",
+    "refund": "80840"
+   },
+   "declared_gas": "50523"
+  },
+  {
+   "time": "2026-12-11T13:14:33Z",
+   "op": "SetConfig",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "8e3613c1a6c50af7b090883076ca40ccc76e76aecb0bcf2cfd0b096188656e4e",
+   "stage": "submitted",
+   "declared_gas": "18689"
+  },
+  {
+   "time": "2026-12-11T13:14:48Z",
+   "op": "SetConfig",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "8e3613c1a6c50af7b090883076ca40ccc76e76aecb0bcf2cfd0b096188656e4e",
+   "stage": "included",
+   "block": "20",
+   "declared_gas": "18689"
+  },
+  {
+   "time": "2026-12-11T13:14:48Z",
+   "op": "SetConfig",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "tx": "8e3613c1a6c50af7b090883076ca40ccc76e76aecb0bcf2cfd0b096188656e4e",
+   "stage": "applied",
+   "block": "20",
+   "fee": {
+    "gas_exec": "14951",
+    "gas_stor": "647",
+    "fee_base": "124784",
+    "tip": "0",
+    "refund": "29904"
+   },
+   "declared_gas": "18689"
+  }
+ ],
+ "deployment_json": {
+  "format": "xmr-lez-deployment/v1-alpha",
+  "name": "stagenet",
+  "kind": "stagenet",
+  "port": 18840,
+  "zone_id": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e",
+  "policy": "stage-a",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+  "block_interval": "15s",
+  "sequencer_home": "run/lez/secrets/stagenet/sequencer",
+  "bin_dir": "run/lez/bin",
+  "binaries_sha256": {
+   "sequencer_service": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+   "wallet": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+  },
+  "admin": {
+   "account_id": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt",
+   "initial_key": "0052d57105f0aa66daa99430b4147428b25631acd2f0e8a85c439e9e314f269636",
+   "wallet_home": "run/lez/secrets/stagenet/admin-wallet"
+  },
+  "relayer": {
+   "account_id": "ubTvFKm9bxoVDUxJGfcMDzF2Lypaa4GJau3ajbKiofG",
+   "initial_key": "00089997b4e48628660ca28fcfb08bb5cba6b07ab9461acfa1db40a430fad7e80c",
+   "wallet_home": "run/lez/secrets/stagenet/relayer-wallet"
+  },
+  "attest": {
+   "header_account": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+   "header_initial_key": "002d5fc5550388a646ca1f09de40e37e8957dc5ba45db68535d32bfc74d5e1eee4",
+   "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+   "bin_sha256": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+   "segments": [
+    "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+    "8Fdf7JjRMgydDoQtft8AX4rDVrf4DaANrsPrfmKcWVjB",
+    "7phWb5A8rSByRysCD14ZoUTHYrXvLuKRSf1xcuq9hruW",
+    "Gpishg5Q5QvSPWRMWLxXSv9Z28oWhJ6VGQw47CF5vFq3"
+   ],
+   "header_readback": {
+    "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+    "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+    "immutable": true,
+    "read_at_height": "12"
+   }
+  },
+  "consumer": {
+   "header_account": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM",
+   "header_initial_key": "0057289b5ad3abe1295dcc1339d3cf07d67ec3171ed3b17977e9556788ce468dfb",
+   "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+   "bin_sha256": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+   "segments": [
+    "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+    "6fF9afRXR7NYjz4S3rNgHCwxECkmjDxpBJ2i9r7vMsyB",
+    "8gecwn7Y7AiLQCFJCaUVoMafFgW1op2uh3vbJFLewvDP",
+    "FtiePd7Buc67CipZB4DX4hXQyJU4XM1UJ3MGiP8EgHUL"
+   ],
+   "header_readback": {
+    "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+    "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+    "immutable": true,
+    "read_at_height": "17"
+   }
+  },
+  "deploy_attempts": {
+   "attest": 1,
+   "consumer": 1
+  },
+  "genesis_supply": {
+   "balance": "30000000000000",
+   "initial_key": "0052d57105f0aa66daa99430b4147428b25631acd2f0e8a85c439e9e314f269636"
+  },
+  "init": {
+   "at": "2026-12-11T13:10:47Z",
+   "complete": true
+  },
+  "initialized_at": "2026-12-11T13:10:01Z",
+  "programs_build": {
+   "attest": {
+    "bin": "run/lez/stagenet/programs/xmr_attest.bin",
+    "bin_sha256": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+    "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+    "segments": 4,
+    "user_elf_bytes": "325232"
+   },
+   "build_root": "$TMPDIR/xmr-t-build-deploy/src",
+   "consumer": {
+    "bin": "run/lez/stagenet/programs/xmr_consumer.bin",
+    "bin_sha256": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+    "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+    "segments": 4,
+    "user_elf_bytes": "308068"
+   },
+   "log": "run/lez/stagenet/evidence/build-programs.log",
+   "programs_json": "run/lez/stagenet/programs/programs.json"
+  },
+  "published_test_accounts_sweep": {
+   "accounts": [
+    {
+     "account_id": "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+     "balance_before": "10000000000000",
+     "fees": "4696",
+     "name": "PRIVATE_KEY_PUB_ACC_A",
+     "residue": "0",
+     "swept_to_admin": "9999999995304",
+     "transfers": [
+      {
+       "amount": "9999999995304",
+       "block": "2",
+       "fee": {
+        "fee_base": "4696",
+        "gas_exec": "0",
+        "gas_stor": "587",
+        "refund": "0",
+        "tip": "0"
+       },
+       "op": "Fund",
+       "reserve": "4696",
+       "round": 1,
+       "stage": "applied",
+       "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a"
+      }
+     ],
+     "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+    },
+    {
+     "account_id": "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+     "balance_before": "20000000000000",
+     "fees": "4696",
+     "name": "PRIVATE_KEY_PUB_ACC_B",
+     "residue": "0",
+     "swept_to_admin": "19999999995304",
+     "transfers": [
+      {
+       "amount": "19999999995304",
+       "block": "3",
+       "fee": {
+        "fee_base": "4696",
+        "gas_exec": "0",
+        "gas_stor": "587",
+        "refund": "0",
+        "tip": "0"
+       },
+       "op": "Fund",
+       "reserve": "4696",
+       "round": 1,
+       "stage": "applied",
+       "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f"
+      }
+     ],
+     "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+    }
+   ],
+   "complete": true,
+   "fees": "9392",
+   "residues": {
+    "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+    "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+   },
+   "source": "LEZ Justfile:178-179; lez/testnet_initial_state/src/lib.rs:14-23, :36-37",
+   "swept_to_admin": "29999999990608",
+   "temporary_wallet_home_deleted": true
+  },
+  "relayer_funding": {
+   "amount": "1000000000000",
+   "balance_after": "1000000000000",
+   "block": "4",
+   "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539"
+  }
+ },
+ "commands": [
+  {
+   "id": "01-init",
+   "started": "2026-12-11T13:09:59Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "init",
+    "--deployment",
+    "stagenet",
+    "--port",
+    "18840",
+    "--kind",
+    "stagenet",
+    "--bin-dir",
+    "$TMPDIR/lez-standalone-d/target-prove/release",
+    "--copy-binaries"
+   ],
+   "exit_status": 0,
+   "seconds": 48,
+   "stderr_bytes": 0,
+   "output": {
+    "accounts": {
+     "admin": {
+      "account_id": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt",
+      "initial_key": "0052d57105f0aa66daa99430b4147428b25631acd2f0e8a85c439e9e314f269636"
+     },
+     "attest_header": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+     "consumer_header": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM",
+     "relayer": {
+      "account_id": "ubTvFKm9bxoVDUxJGfcMDzF2Lypaa4GJau3ajbKiofG",
+      "initial_key": "00089997b4e48628660ca28fcfb08bb5cba6b07ab9461acfa1db40a430fad7e80c"
+     }
+    },
+    "admin_balance": "58999999985640",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "binaries_sha256": {
+     "sequencer_service": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+     "wallet": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+    },
+    "block_interval": "15s",
+    "command": "init",
+    "deployment": "stagenet",
+    "deployment_dir": "run/lez/stagenet",
+    "fund_relayer": {
+     "amount": "1000000000000",
+     "balance_after": "1000000000000",
+     "balance_before": "0",
+     "outcome": {
+      "block": "4",
+      "dry_run": {
+       "declared_gas": "0",
+       "fee_at_head": "4968",
+       "height": "3",
+       "metered_cycles": "0",
+       "reserve_at_head": "4968",
+       "wire_bytes": "621"
+      },
+      "fee": {
+       "fee_base": "4968",
+       "gas_exec": "0",
+       "gas_stor": "621",
+       "refund": "0",
+       "tip": "0"
+      },
+      "op": "Fund",
+      "stage": "applied",
+      "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539"
+     },
+     "recipient": "ubTvFKm9bxoVDUxJGfcMDzF2Lypaa4GJau3ajbKiofG"
+    },
+    "genesis_supply": {
+     "balance": "30000000000000",
+     "to": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt"
+    },
+    "init_complete": true,
+    "kind": "stagenet",
+    "mode_warnings": [],
+    "note": "the sequencer runs; stop it with lez_standalone.py stop --home run/lez/secrets/stagenet/sequencer",
+    "policy": "stage-a",
+    "port": "18840",
+    "published_test_accounts_sweep": {
+     "accounts": [
+      {
+       "account_id": "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+       "balance_before": "10000000000000",
+       "fees": "4696",
+       "name": "PRIVATE_KEY_PUB_ACC_A",
+       "residue": "0",
+       "swept_to_admin": "9999999995304",
+       "transfers": [
+        {
+         "amount": "9999999995304",
+         "block": "2",
+         "fee": {
+          "fee_base": "4696",
+          "gas_exec": "0",
+          "gas_stor": "587",
+          "refund": "0",
+          "tip": "0"
+         },
+         "op": "Fund",
+         "reserve": "4696",
+         "round": 1,
+         "stage": "applied",
+         "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a"
+        }
+       ],
+       "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+      },
+      {
+       "account_id": "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+       "balance_before": "20000000000000",
+       "fees": "4696",
+       "name": "PRIVATE_KEY_PUB_ACC_B",
+       "residue": "0",
+       "swept_to_admin": "19999999995304",
+       "transfers": [
+        {
+         "amount": "19999999995304",
+         "block": "3",
+         "fee": {
+          "fee_base": "4696",
+          "gas_exec": "0",
+          "gas_stor": "587",
+          "refund": "0",
+          "tip": "0"
+         },
+         "op": "Fund",
+         "reserve": "4696",
+         "round": 1,
+         "stage": "applied",
+         "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f"
+        }
+       ],
+       "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+      }
+     ],
+     "complete": true,
+     "fees": "9392",
+     "residues": {
+      "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+      "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+     },
+     "source": "LEZ Justfile:178-179; lez/testnet_initial_state/src/lib.rs:14-23, :36-37",
+     "swept_to_admin": "29999999990608",
+     "temporary_wallet_home_deleted": true
+    },
+    "secrets_dir": "run/lez/secrets/stagenet",
+    "sequencer": {
+     "deployment": "stagenet",
+     "height": "4",
+     "programs": {
+      "attest": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+      "consumer": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM"
+     },
+     "sequencer": "ok"
+    },
+    "stage": "applied",
+    "zone_id": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e"
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "02-build-programs",
+   "started": "2026-12-11T13:10:55Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "build-programs",
+    "--deployment",
+    "stagenet",
+    "--build-root",
+    "$TMPDIR/xmr-t-build-deploy/src"
+   ],
+   "exit_status": 0,
+   "seconds": 29,
+   "stderr_bytes": 0,
+   "output": {
+    "admin": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt",
+    "attest_program": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+    "command": "build-programs",
+    "deployment": "stagenet",
+    "policy": "stage-a",
+    "programs": {
+     "attest": {
+      "bin": "run/lez/stagenet/programs/xmr_attest.bin",
+      "bin_sha256": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+      "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+      "segments": 4,
+      "user_elf_bytes": "325232"
+     },
+     "build_root": "$TMPDIR/xmr-t-build-deploy/src",
+     "consumer": {
+      "bin": "run/lez/stagenet/programs/xmr_consumer.bin",
+      "bin_sha256": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+      "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+      "segments": 4,
+      "user_elf_bytes": "308068"
+     },
+     "log": "run/lez/stagenet/evidence/build-programs.log",
+     "programs_json": "run/lez/stagenet/programs/programs.json"
+    },
+    "stage": "applied"
+   },
+   "sandbox": "on"
+  },
+  {
+   "id": "03-deploy",
+   "started": "2026-12-11T13:11:33Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "deploy",
+    "--deployment",
+    "stagenet",
+    "--immutable"
+   ],
+   "exit_status": 0,
+   "seconds": 150,
+   "stderr_bytes": 0,
+   "output": {
+    "command": "deploy",
+    "deployment": "stagenet",
+    "immutable": true,
+    "mode_warnings": [],
+    "programs": {
+     "attest": {
+      "header": {
+       "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+       "immutable": true,
+       "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV"
+      },
+      "header_account": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+      "read_at_height": "12",
+      "segments": [
+       "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+       "8Fdf7JjRMgydDoQtft8AX4rDVrf4DaANrsPrfmKcWVjB",
+       "7phWb5A8rSByRysCD14ZoUTHYrXvLuKRSf1xcuq9hruW",
+       "Gpishg5Q5QvSPWRMWLxXSv9Z28oWhJ6VGQw47CF5vFq3"
+      ],
+      "transactions": [
+       {
+        "block": "8",
+        "fee": {
+         "fee_base": "248096",
+         "gas_exec": "0",
+         "gas_stor": "31012",
+         "refund": "0",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "c205f7c6b1e3b4bf8b67d7d492819c86c3dcf5066af6bfedd6fed6da997b2689"
+       },
+       {
+        "block": "9",
+        "fee": {
+         "fee_base": "1034832",
+         "gas_exec": "30326",
+         "gas_stor": "99028",
+         "refund": "60656",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "baf8dda06ead1371102b6223d8a7dbd7904beb7df0d942d37dcb8b2cc6c73cc9"
+       },
+       {
+        "block": "10",
+        "fee": {
+         "fee_base": "1578960",
+         "gas_exec": "98342",
+         "gas_stor": "99028",
+         "refund": "196688",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "bc80d0e6383b9ae709e4f5d1f1d7c9c699b0a74d54c6aacc8312275ad85b63b9"
+       },
+       {
+        "block": "11",
+        "fee": {
+         "fee_base": "1578960",
+         "gas_exec": "98342",
+         "gas_stor": "99028",
+         "refund": "196688",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "8ca069020d312b1d2bc581c895432425bd57c3af41e87afb787a7a84ddc12e29"
+       },
+       {
+        "block": "12",
+        "fee": {
+         "fee_base": "2608576",
+         "gas_exec": "325352",
+         "gas_stor": "720",
+         "refund": "650704",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "23484f7ebbcf4bbe21d1ce59f3e6ad8504e0ce6d160118ec92d19305ec4d669e"
+       }
+      ]
+     },
+     "consumer": {
+      "header": {
+       "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+       "immutable": true,
+       "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E"
+      },
+      "header_account": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM",
+      "read_at_height": "17",
+      "segments": [
+       "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+       "6fF9afRXR7NYjz4S3rNgHCwxECkmjDxpBJ2i9r7vMsyB",
+       "8gecwn7Y7AiLQCFJCaUVoMafFgW1op2uh3vbJFLewvDP",
+       "FtiePd7Buc67CipZB4DX4hXQyJU4XM1UJ3MGiP8EgHUL"
+      ],
+      "transactions": [
+       {
+        "block": "13",
+        "fee": {
+         "fee_base": "110784",
+         "gas_exec": "0",
+         "gas_stor": "13848",
+         "refund": "0",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "19dd0e71571014e63a91e34256202854a1b6f8d5fbb9861c62f19f7dd0702331"
+       },
+       {
+        "block": "14",
+        "fee": {
+         "fee_base": "897520",
+         "gas_exec": "13162",
+         "gas_stor": "99028",
+         "refund": "26328",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "c731b64c0ef852db795c36678bd9e6f08e5a3c1ced81756567017fba236a8c27"
+       },
+       {
+        "block": "15",
+        "fee": {
+         "fee_base": "1578960",
+         "gas_exec": "98342",
+         "gas_stor": "99028",
+         "refund": "196688",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "f8f7e761f1c917737193cc6f5ab626cfc4f7099f443fbb506a7c329c7645c734"
+       },
+       {
+        "block": "16",
+        "fee": {
+         "fee_base": "1578960",
+         "gas_exec": "98342",
+         "gas_stor": "99028",
+         "refund": "196688",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "576b74ba1f45e0989efb33f84631a81b36c6d4cb60e2a989d9fcf2f2959d5b11"
+       },
+       {
+        "block": "17",
+        "fee": {
+         "fee_base": "2471264",
+         "gas_exec": "308188",
+         "gas_stor": "720",
+         "refund": "616376",
+         "tip": "0"
+        },
+        "success": true,
+        "tx": "18bf072ca67a64f6e57fafdb4d72acbe95726ed723874789115da5cdd8f6bac8"
+       }
+      ]
+     }
+    },
+    "stage": "applied"
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "04-register-set",
+   "started": "2026-12-11T13:14:08Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "register-set",
+    "--deployment",
+    "stagenet",
+    "--observers",
+    "run/stagenet/deployment.json"
+   ],
+   "exit_status": 0,
+   "seconds": 9,
+   "stderr_bytes": 0,
+   "output": {
+    "command": "register-set",
+    "deployment": "stagenet",
+    "ledger": {
+     "appended": "run/lez/registered-sets.jsonl",
+     "before_send": true
+    },
+    "mode_warnings": [],
+    "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+    "outcome": {
+     "block": "18",
+     "dry_run": {
+      "declared_gas": "208012",
+      "fee_at_head": "1337688",
+      "height": "17",
+      "metered_cycles": "166409",
+      "reserve_at_head": "1670512",
+      "wire_bytes": "802"
+     },
+     "fee": {
+      "fee_base": "1337688",
+      "gas_exec": "166409",
+      "gas_stor": "802",
+      "refund": "332824",
+      "tip": "0"
+     },
+     "op": "RegisterSet",
+     "stage": "applied",
+     "tx": "ebee5c7d1c347c0721d74b4a1c64ac21504d19c9e1cecd3ab692ff3e2d943310"
+    },
+    "set": {
+     "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+     "observers": [
+      {
+       "observer_id": "observer-1",
+       "public_key": "7cd724159b7880e52314d0a85b288d0c00b9ef91d0c081e272cfb4071b477a3e"
+      },
+      {
+       "observer_id": "observer-2",
+       "public_key": "561eb73d21c2f15ff940e2218899a1497ed2db562c31a82725a4e30546556901"
+      },
+      {
+       "observer_id": "observer-3",
+       "public_key": "5c083241ede379868b952c10562b4b4dc6eb9c8ea7a4d7363e624f6e89bea677"
+      },
+      {
+       "observer_id": "observer-4",
+       "public_key": "e8c80c361f81b22ab748ccab7498271cb69310db5091bb8b30fb2912dd99115d"
+      },
+      {
+       "observer_id": "observer-5",
+       "public_key": "b37e65a03979591fb70e094ca9707d68a98e2e68a889cc64131ecf5f288e61f7"
+      }
+     ],
+     "registry_bytes": "227",
+     "set_epoch": "101",
+     "threshold": 3
+    },
+    "stage": "applied"
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "05-allow-set",
+   "started": "2026-12-11T13:14:21Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "allow-set",
+    "--deployment",
+    "stagenet",
+    "--app-id",
+    "xmr-attestation-pilot-alpha",
+    "--set-id",
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+   ],
+   "exit_status": 0,
+   "seconds": 12,
+   "stderr_bytes": 0,
+   "output": {
+    "app": {
+     "app_id": "xmr-attestation-pilot-alpha",
+     "paused": false,
+     "sets": [
+      "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+     ]
+    },
+    "app_id": "xmr-attestation-pilot-alpha",
+    "command": "allow-set",
+    "deployment": "stagenet",
+    "mode_warnings": [],
+    "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+    "outcome": {
+     "block": "19",
+     "dry_run": {
+      "declared_gas": "50523",
+      "fee_at_head": "328936",
+      "height": "18",
+      "metered_cycles": "40418",
+      "reserve_at_head": "409776",
+      "wire_bytes": "699"
+     },
+     "fee": {
+      "fee_base": "328936",
+      "gas_exec": "40418",
+      "gas_stor": "699",
+      "refund": "80840",
+      "tip": "0"
+     },
+     "op": "AllowSet",
+     "stage": "applied",
+     "tx": "e7cefaf6e52c17b4ecc2b14f22c914fb3d2f30dd519f95c1375ae91e7f036a8e"
+    },
+    "stage": "applied"
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "06-consumer-config",
+   "started": "2026-12-11T13:14:33Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "consumer-config",
+    "--deployment",
+    "stagenet",
+    "--app-id",
+    "xmr-attestation-pilot-alpha",
+    "--allowed-set",
+    "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+    "--min-threshold",
+    "3",
+    "--max-amount",
+    "10000000000000"
+   ],
+   "exit_status": 0,
+   "seconds": 15,
+   "stderr_bytes": 0,
+   "output": {
+    "app_id": "xmr-attestation-pilot-alpha",
+    "cfg": {
+     "allowed_sets": [
+      "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+     ],
+     "app_id": "xmr-attestation-pilot-alpha",
+     "max_amount_atomic": "10000000000000",
+     "min_threshold": 3,
+     "paused": true
+    },
+    "command": "consumer-config",
+    "deployment": "stagenet",
+    "dropped_sets": [],
+    "emergency": false,
+    "mode_warnings": [],
+    "outcome": {
+     "block": "20",
+     "dry_run": {
+      "declared_gas": "18689",
+      "fee_at_head": "124784",
+      "height": "19",
+      "metered_cycles": "14951",
+      "reserve_at_head": "154688",
+      "wire_bytes": "647"
+     },
+     "fee": {
+      "fee_base": "124784",
+      "gas_exec": "14951",
+      "gas_stor": "647",
+      "refund": "29904",
+      "tip": "0"
+     },
+     "op": "SetConfig",
+     "stage": "applied",
+     "tx": "8e3613c1a6c50af7b090883076ca40ccc76e76aecb0bcf2cfd0b096188656e4e"
+    },
+    "paused": true,
+    "stage": "applied",
+    "stranded": []
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "07-show",
+   "started": "2026-12-11T13:14:51Z",
+   "argv": [
+    "$TMPDIR/xmr-t-deploy/release/xmr-lez-admin",
+    "show",
+    "--deployment",
+    "stagenet",
+    "--app-id",
+    "xmr-attestation-pilot-alpha"
+   ],
+   "exit_status": 0,
+   "seconds": 0,
+   "stderr_bytes": 0,
+   "output": {
+    "admin": {
+     "account_id": "FBWrnXSDPP2i4T3CAb82d17zdQEqhbxiJgfanKJH3Kmt",
+     "initial_key": "0052d57105f0aa66daa99430b4147428b25631acd2f0e8a85c439e9e314f269636"
+    },
+    "app_id": "xmr-attestation-pilot-alpha",
+    "binaries_sha256": {
+     "sequencer_service": "7e0e0a54e4332252da7e0ae0a003b68bfb99c16b39b8357efe7fcacf7a2735b3",
+     "wallet": "2777b5755bcf61e0d81ea08932ab5568c4d9f746d9fc58e9cde0e8619192e142"
+    },
+    "block_interval": "15s",
+    "command": "show",
+    "deployment": "stagenet",
+    "evidence_file": "run/lez/stagenet/evidence/show-2026-12-11T13-14-51Z.json",
+    "height": "20",
+    "init_complete": true,
+    "kind": "stagenet",
+    "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+    "mode_warnings": [],
+    "policy": "stage-a",
+    "port": "18840",
+    "programs": {
+     "attest": {
+      "bin_sha256": "8454dcba7a55701002ae097fa93e843b816177c61fb6aa3001876aae60971cc3",
+      "header_account": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+      "header_readback": {
+       "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+       "immutable": true,
+       "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+       "read_at_height": "12"
+      },
+      "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+      "segments": [
+       "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV",
+       "8Fdf7JjRMgydDoQtft8AX4rDVrf4DaANrsPrfmKcWVjB",
+       "7phWb5A8rSByRysCD14ZoUTHYrXvLuKRSf1xcuq9hruW",
+       "Gpishg5Q5QvSPWRMWLxXSv9Z28oWhJ6VGQw47CF5vFq3"
+      ]
+     },
+     "consumer": {
+      "bin_sha256": "67050c7159aa5b3efe80751639199ff329f957be71d78225e6680cd56e24400f",
+      "header_account": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM",
+      "header_readback": {
+       "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+       "immutable": true,
+       "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+       "read_at_height": "17"
+      },
+      "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+      "segments": [
+       "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E",
+       "6fF9afRXR7NYjz4S3rNgHCwxECkmjDxpBJ2i9r7vMsyB",
+       "8gecwn7Y7AiLQCFJCaUVoMafFgW1op2uh3vbJFLewvDP",
+       "FtiePd7Buc67CipZB4DX4hXQyJU4XM1UJ3MGiP8EgHUL"
+      ]
+     }
+    },
+    "published_test_accounts_sweep": {
+     "accounts": [
+      {
+       "account_id": "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain",
+       "balance_before": "10000000000000",
+       "fees": "4696",
+       "name": "PRIVATE_KEY_PUB_ACC_A",
+       "residue": "0",
+       "swept_to_admin": "9999999995304",
+       "transfers": [
+        {
+         "amount": "9999999995304",
+         "block": "2",
+         "fee": {
+          "fee_base": "4696",
+          "gas_exec": "0",
+          "gas_stor": "587",
+          "refund": "0",
+          "tip": "0"
+         },
+         "op": "Fund",
+         "reserve": "4696",
+         "round": 1,
+         "stage": "applied",
+         "tx": "b6d7c099a7239d4e2d24bd1b333f9988f4126465d67177b09326ac2711f6656a"
+        }
+       ],
+       "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+      },
+      {
+       "account_id": "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh",
+       "balance_before": "20000000000000",
+       "fees": "4696",
+       "name": "PRIVATE_KEY_PUB_ACC_B",
+       "residue": "0",
+       "swept_to_admin": "19999999995304",
+       "transfers": [
+        {
+         "amount": "19999999995304",
+         "block": "3",
+         "fee": {
+          "fee_base": "4696",
+          "gas_exec": "0",
+          "gas_stor": "587",
+          "refund": "0",
+          "tip": "0"
+         },
+         "op": "Fund",
+         "reserve": "4696",
+         "round": 1,
+         "stage": "applied",
+         "tx": "cb328b2cadf235463cd1326529e73aff44789d553c1c4603111b2679dc4e7b1f"
+        }
+       ],
+       "unable_to_pay": "a one-unit transfer's dry run is refused: Can not pay for operation"
+      }
+     ],
+     "complete": true,
+     "fees": "9392",
+     "residues": {
+      "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+      "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+     },
+     "source": "LEZ Justfile:178-179; lez/testnet_initial_state/src/lib.rs:14-23, :36-37",
+     "swept_to_admin": "29999999990608",
+     "temporary_wallet_home_deleted": true
+    },
+    "records": {
+     "agreements": {},
+     "app": {
+      "app_id": "xmr-attestation-pilot-alpha",
+      "paused": false,
+      "sets": [
+       "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+      ]
+     },
+     "balances": {
+      "admin": "58999984507320",
+      "published_test_accounts": {
+       "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh": "0",
+       "7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain": "0"
+      },
+      "relayer": "1000000000000"
+     },
+     "cfg": {
+      "allowed_sets": [
+       "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25"
+      ],
+      "app_id": "xmr-attestation-pilot-alpha",
+      "max_amount_atomic": "10000000000000",
+      "min_threshold": 3,
+      "paused": true
+     },
+     "headers": {
+      "attest": {
+       "image_id": "fe5743f2764256c0fd186442911716c8c0bd2d358f462b0a5a3f01a65cda1031",
+       "immutable": true,
+       "program_first_segment": "1xuuPoRAZbGEzkSkhKic4ksQUGyxAhnRCs8LCKSH1HV"
+      },
+      "consumer": {
+       "image_id": "48abcbc2478d44a62628d1e12cda8d682789c8b9207059baafda5f38f501b2b1",
+       "immutable": true,
+       "program_first_segment": "CJzwZ9RiRGbQj8KpGM6kuRyCFBB9ecZufEWuhaA9c16E"
+      }
+     },
+     "sets": {
+      "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25": {
+       "observer_set_id": "9b609612f691fac1e2976f0dcce5679bf6f2ceed138d178ee881d0a32836fa25",
+       "observers": [
+        {
+         "observer_id": "observer-1",
+         "public_key": "7cd724159b7880e52314d0a85b288d0c00b9ef91d0c081e272cfb4071b477a3e"
+        },
+        {
+         "observer_id": "observer-2",
+         "public_key": "561eb73d21c2f15ff940e2218899a1497ed2db562c31a82725a4e30546556901"
+        },
+        {
+         "observer_id": "observer-3",
+         "public_key": "5c083241ede379868b952c10562b4b4dc6eb9c8ea7a4d7363e624f6e89bea677"
+        },
+        {
+         "observer_id": "observer-4",
+         "public_key": "e8c80c361f81b22ab748ccab7498271cb69310db5091bb8b30fb2912dd99115d"
+        },
+        {
+         "observer_id": "observer-5",
+         "public_key": "b37e65a03979591fb70e094ca9707d68a98e2e68a889cc64131ecf5f288e61f7"
+        }
+       ],
+       "registry_bytes": "227",
+       "set_epoch": "101",
+       "threshold": 3
+      }
+     }
+    },
+    "relayer": {
+     "account_id": "ubTvFKm9bxoVDUxJGfcMDzF2Lypaa4GJau3ajbKiofG",
+     "initial_key": "00089997b4e48628660ca28fcfb08bb5cba6b07ab9461acfa1db40a430fad7e80c"
+    },
+    "relayer_funding": {
+     "amount": "1000000000000",
+     "balance_after": "1000000000000",
+     "block": "4",
+     "tx": "efcd21a27fe57923a9b255848fbcb90dddf7c60d73a8bcb8afc79b97de23c539"
+    },
+    "sequencer": {
+     "deployment": "stagenet",
+     "height": "20",
+     "programs": {
+      "attest": "GowZnu8ZTndyCPCXQmkUReQ6n5fJXQ4RAhRH3UXs9ot",
+      "consumer": "6W3N4MVCoZWytHitKMsunD6EBX2x8Y6c6exyTuj1tKaM"
+     },
+     "sequencer": "ok"
+    },
+    "stage": "ok",
+    "sweep_leftovers": [],
+    "zone_id": "0fae7f83cb7cdb8ef93ba46048bc4c2dddb73338b9cbd5cf4916cae269e0cb7e"
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  },
+  {
+   "id": "10-stop",
+   "started": "2026-12-11T13:15:27Z",
+   "argv": [
+    "python3",
+    "-I",
+    "lez/standalone/lez_standalone.py",
+    "stop",
+    "--home",
+    "run/lez/secrets/stagenet/sequencer"
+   ],
+   "exit_status": 0,
+   "seconds": 0,
+   "stderr_bytes": 0,
+   "output": {
+    "home": "run/lez/secrets/stagenet/sequencer",
+    "pid": 73996,
+    "stopped": true,
+    "forced": false,
+    "took_s": 0.01
+   },
+   "sandbox": "off (binds or reaches 127.0.0.1:18840-18841, or signals the sequencer)"
+  }
+ ],
+ "notes": [
+  "consumer-unpause not run (task): CFG.paused = true.",
+  "deploy's 10 loader transactions are in the deploy output and here, not in run/lez/stagenet/tx-log.jsonl (the tool logs only the sweep, fund and admin-instruction sends there).",
+  "The sequencer was stopped at the end (10-stop, SIGTERM, not forced); its home run/lez/secrets/stagenet/sequencer is the chain and was kept."
+ ],
+ "sanitization": "no keys, recovery phrases or wallet storage; paths relative to alpha/, $TMPDIR for $TMPDIR, ~ for the home folder. initial keys are public account keys, as in deployment.json (7.1). Scanned with the smoke run's scan_secrets.py against run/lez/secrets/stagenet."
+}

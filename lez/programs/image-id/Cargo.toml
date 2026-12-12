@@ -1,0 +1,11 @@
+[package]
+name = "xmr-lez-image-id"
+version = "0.1.0"
+description = "Host tool for build.sh: the RISC Zero image id of a ProgramBinary (.bin), as LEZ's loader records it"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# The version LEZ v0.4.1 pins (lez-src/Cargo.toml) and the guests' risc0-zkvm uses.
+risc0-binfmt = "=3.0.6"

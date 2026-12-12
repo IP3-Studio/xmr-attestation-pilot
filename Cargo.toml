@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xmr-attest-protocol",
+    "crates/xmr-monero",
+    "crates/xmr-pilot-json",
+    "crates/xmr-observer",
+    "crates/xmr-coordinator",
+    # Phase E (spec/APP-v1-alpha.md): the app's supervisor, unpacked from
+    # wip/xmr-pilot-2026-12-09.tar.gz on 11 December.
+    "crates/xmr-pilot",
+    # Phase D (spec/LEZ-PROGRAMS-v1-alpha.md section 1). The LEZ programs
+    # themselves live in their own workspace, alpha/lez/programs.
+    "crates/xmr-lez-wire",
+    "crates/xmr-lez-client",
+    "crates/xmr-lez-relayer",
+    "crates/xmr-lez-admin",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false

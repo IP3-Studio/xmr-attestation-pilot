@@ -1,0 +1,48 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[35]",
+ "stdout": {
+  "agreement_id": "fad6ae3a2508061492839afe728776371b923efa2874bc6ccccbe19da5fe952f",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "approvals": {
+   "invalid": [],
+   "submitted": [
+    "observer-2",
+    "observer-3",
+    "observer-4"
+   ],
+   "threshold": 3,
+   "unused": []
+  },
+  "code": 50,
+  "code_name": "AlreadyPublished",
+  "command": "publish",
+  "deployment": "it-final-a",
+  "detail": "VP holds another statement's hash for this agreement; equivocation evidence kept",
+  "evidence": "/private/tmp/xmr-lez-it-final-20261211-122517/a/it-final-a/evidence/conflict-fad6ae3a2508061492839afe728776371b923efa2874bc6ccccbe19da5fe952f.json",
+  "expiry": {
+   "earliest_block": "43",
+   "last_block": "42",
+   "margin": "3",
+   "not_after_lez_height": "100000000"
+  },
+  "observers_on_both_hashes": 2,
+  "op": "Publish",
+  "published_found": true,
+  "record": {
+   "agreement_id": "fad6ae3a2508061492839afe728776371b923efa2874bc6ccccbe19da5fe952f",
+   "app_id": "xmr-attestation-pilot-alpha",
+   "approval_count": 3,
+   "not_after_lez_height": "100000000",
+   "observer_set_id": "1112eba80310decb89779dd778d1cfb8cb850e8bd2b89ba07120b73b0731b8c0",
+   "protocol_version": "xmr-lez-attestation-pilot/0.1",
+   "published_at_lez_height": "42",
+   "statement_hash": "6b4da54d6a1b2348366c655dfbb632062a194a6e396e10a086c27f669060d196",
+   "threshold": 3
+  },
+  "sequencer": "ok",
+  "shown_as": "refused before sending: AlreadyPublished",
+  "stage": "refused_locally",
+  "statement_hash": "47abe20a8b9db43223de7c285b80d92faee85f4ad758c2d85815f46151233617"
+ }
+}

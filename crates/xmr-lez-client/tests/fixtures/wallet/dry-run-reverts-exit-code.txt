@@ -1,0 +1,10 @@
+Dry run: nothing sent
+  fee payer:        FT615jciBs3YNutuuVT4fGgWVJxZkydZcd5e6m4oHPN4
+  declared gas:     51538
+  metered cycles:   41230
+  wire bytes:       1342
+  base fees:        exec 8 / stor 8 (height 40)
+  fee at head:      340576 (tip 0)
+  reserve at head:  423040 (max fee 846080)
+  signer authority: none
+  action REVERTS:   Program exited with non-zero code 50 after 41230 cycles (fee is still charged)

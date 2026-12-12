@@ -1,0 +1,382 @@
+{
+ "what": "scripts/phase_c_regtest.py on a private regtest network: 7 official monerod v0.18.5.5, 5 xmr-observer, xmr-coordinator, payer wallet; all on 127.0.0.1",
+ "date": "2026-12-09",
+ "code": "after the revision 3 fixes and the second verification round (observer API over pinned TLS 1.3)",
+ "run_seconds": 339,
+ "checks": 93,
+ "failed": 0,
+ "results": [
+  {
+   "check": "bootstrap accepted by all observers (3d164b39)",
+   "pass": true
+  },
+  {
+   "check": "pool: every observer retryable (TxInPool or TxNotFound)",
+   "pass": true
+  },
+  {
+   "check": "coordinator finds the candidate and every observer stores it",
+   "pass": true
+  },
+  {
+   "check": "1 confirmation: every observer says Shallow (retryable)",
+   "pass": true
+  },
+  {
+   "check": "coordinator does not ask any observer before K confirmations on its own daemon",
+   "pass": true
+  },
+  {
+   "check": "K-1 confirmations: every observer still says Shallow",
+   "pass": true
+  },
+  {
+   "check": "concurrent identical requests: every observer returns one signature",
+   "pass": true
+  },
+  {
+   "check": "one signature per observer in its signature log",
+   "pass": true
+  },
+  {
+   "check": "K confirmations: attested",
+   "pass": true
+  },
+  {
+   "check": "five observers signed the same statement hash (observer 3 over pinned TLS)",
+   "pass": true
+  },
+  {
+   "check": "package: the Python reference recomputes the set id and accepts the approvals",
+   "pass": true
+  },
+  {
+   "check": "package statement matches the deposit",
+   "pass": true
+  },
+  {
+   "check": "Python reference decodes the package and gets the same hash",
+   "pass": true
+  },
+  {
+   "check": "Python reference verifies every approval signature",
+   "pass": true
+  },
+  {
+   "check": "observer-1: a different candidate is CandidateLocked",
+   "pass": true
+  },
+  {
+   "check": "observer-1: a different statement is Equivocation",
+   "pass": true
+  },
+  {
+   "check": "observer-2: a different candidate is CandidateLocked",
+   "pass": true
+  },
+  {
+   "check": "observer-2: a different statement is Equivocation",
+   "pass": true
+  },
+  {
+   "check": "observer-1 after restart: different statement still Equivocation",
+   "pass": true
+  },
+  {
+   "check": "observer-1 after restart: candidate still locked",
+   "pass": true
+  },
+  {
+   "check": "observer-1 after restart: same statement returns the stored signature",
+   "pass": true
+  },
+  {
+   "check": "observer-2 after kill -9 and restart: different statement still Equivocation",
+   "pass": true
+  },
+  {
+   "check": "observer-2 after kill -9 and restart: candidate still locked",
+   "pass": true
+  },
+  {
+   "check": "observer-2 after kill -9 and restart: same statement returns the stored signature",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (b1dccc61)",
+   "pass": true
+  },
+  {
+   "check": "one output, one statement: a second agreement for the same output is Equivocation",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (31e22d48)",
+   "pass": true
+  },
+  {
+   "check": "wrong amount: the agreement's output is WrongAmount at every observer",
+   "pass": true
+  },
+  {
+   "check": "someone else's output (the payer's change) is NotPaidToAgreement",
+   "pass": true
+  },
+  {
+   "check": "out of range output index is OutputIndexOutOfRange",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (7289a385)",
+   "pass": true
+  },
+  {
+   "check": "split payment: no output is signed (WrongAmount on the agreement's outputs)",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (886dd20a)",
+   "pass": true
+  },
+  {
+   "check": "two exact outputs: AmbiguousOutputs, nothing signed",
+   "pass": true
+  },
+  {
+   "check": "coordinator refuses to pick between two exact outputs",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (b77483b5)",
+   "pass": true
+  },
+  {
+   "check": "coinbase to the agreement address is Coinbase",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (9f36a1b9)",
+   "pass": true
+  },
+  {
+   "check": "a candidate may change before any signature",
+   "pass": true
+  },
+  {
+   "check": "coordinator statement with wrong amount_atomic: rejected StatementMismatch",
+   "pass": true
+  },
+  {
+   "check": "coordinator statement with wrong confirmations_required: rejected StatementMismatch",
+   "pass": true
+  },
+  {
+   "check": "coordinator statement with wrong deposit_block_hash: retryable DepositViewMismatch",
+   "pass": true
+  },
+  {
+   "check": "coordinator statement with wrong deposit_height: retryable DepositViewMismatch",
+   "pass": true
+  },
+  {
+   "check": "after the mismatches, the correct statement is attested",
+   "pass": true
+  },
+  {
+   "check": "view key that does not match the address: ViewKeyMismatch",
+   "pass": true
+  },
+  {
+   "check": "commitment mismatch: CommitmentMismatch",
+   "pass": true
+  },
+  {
+   "check": "stagenet agreement on a regtest observer: PolicyNetwork",
+   "pass": true
+  },
+  {
+   "check": "restore height above the observer's daemon: retryable DaemonBehind",
+   "pass": true
+  },
+  {
+   "check": "bootstrap carrying a spend key: HTTP 400 BadJson",
+   "pass": true
+  },
+  {
+   "check": "K below the observer's floor: ConfirmationsBelowPolicy",
+   "pass": true
+  },
+  {
+   "check": "duplicate JSON key: HTTP 400 BadJson",
+   "pass": true
+  },
+  {
+   "check": "wrong API token: HTTP 401",
+   "pass": true
+  },
+  {
+   "check": "no API token: HTTP 401",
+   "pass": true
+  },
+  {
+   "check": "oversized body: HTTP 413",
+   "pass": true
+  },
+  {
+   "check": "good bootstrap accepted",
+   "pass": true
+  },
+  {
+   "check": "identical re-send accepted",
+   "pass": true
+  },
+  {
+   "check": "a different bootstrap for the same agreement: AgreementConflict",
+   "pass": true
+  },
+  {
+   "check": "public state has no view key, spend key or address",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (eea47308)",
+   "pass": true
+  },
+  {
+   "check": "payment to a subaddress: NotPaidToAgreement, nothing signed",
+   "pass": true
+  },
+  {
+   "check": "bootstrap with a restore height above the deposit is accepted",
+   "pass": true
+  },
+  {
+   "check": "deposit below the restore height: RestoreHeightAboveDeposit",
+   "pass": true
+  },
+  {
+   "check": "daemon down: health retryable DaemonUnreachable",
+   "pass": true
+  },
+  {
+   "check": "daemon down: an already-signed statement still returns its stored signature",
+   "pass": true
+  },
+  {
+   "check": "daemon back: health ok",
+   "pass": true
+  },
+  {
+   "check": "testnet daemon behind a regtest observer: rejected WrongNetwork",
+   "pass": true
+  },
+  {
+   "check": "tip older than the limit: retryable StaleTip",
+   "pass": true
+  },
+  {
+   "check": "observer 5 healthy again",
+   "pass": true
+  },
+  {
+   "check": "observer API: a client pinned to another fingerprint gets no reply",
+   "pass": true
+  },
+  {
+   "check": "observer 3 reads its daemon over TLS pinned to the daemon's certificate",
+   "pass": true
+  },
+  {
+   "check": "a wrong certificate pin: retryable DaemonUnreachable",
+   "pass": true
+  },
+  {
+   "check": "observer 3 healthy again with the right pin",
+   "pass": true
+  },
+  {
+   "check": "close: the agreement is closed",
+   "pass": true
+  },
+  {
+   "check": "close: the view key file and the wallet files are deleted",
+   "pass": true
+  },
+  {
+   "check": "close: the stored signature is still returned",
+   "pass": true
+  },
+  {
+   "check": "close: the candidate cannot change",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (4dc148bd)",
+   "pass": true
+  },
+  {
+   "check": "with two observers' daemons down, the other three reach the threshold",
+   "pass": true
+  },
+  {
+   "check": "the two observers without a daemon answered retryable",
+   "pass": true
+  },
+  {
+   "check": "three blocks later, the other two sign the same statement hash",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (3e9f6d2a)",
+   "pass": true
+  },
+  {
+   "check": "before the reorg: Shallow everywhere",
+   "pass": true
+  },
+  {
+   "check": "the network reorganized onto B's chain",
+   "pass": true
+  },
+  {
+   "check": "after the reorg: the orphaned block's transaction is back in every observer's pool (retryable TxInPool)",
+   "pass": true
+  },
+  {
+   "check": "the payment was mined again on the new chain",
+   "pass": true
+  },
+  {
+   "check": "the old statement is refused once the payment is in another block",
+   "pass": true
+  },
+  {
+   "check": "the new deposit block is attested",
+   "pass": true
+  },
+  {
+   "check": "bootstrap accepted by all observers (2e990863)",
+   "pass": true
+  },
+  {
+   "check": "signed before the deep reorg",
+   "pass": true
+  },
+  {
+   "check": "before the reorg every observer reports signed",
+   "pass": true
+  },
+  {
+   "check": "the signed deposit block was replaced (a reorg deeper than K)",
+   "pass": true
+  },
+  {
+   "check": "every observer reports SUSPECT_REORG",
+   "pass": true
+  },
+  {
+   "check": "health lists the suspect agreement on every observer",
+   "pass": true
+  }
+ ]
+}

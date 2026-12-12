@@ -1,0 +1,40 @@
+{
+ "exit": 0,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[232]",
+ "stdout": {
+  "agreement_id": "76c2770b034a03338cdb98929721c71b213336472ef80600bdf0162900bc51f8",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "block": "153",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "fee": {
+   "fee_base": "1542360",
+   "gas_exec": "191599",
+   "gas_stor": "1196",
+   "refund": "383200",
+   "tip": "0"
+  },
+  "op": "Consume",
+  "records": {
+   "act": {
+    "action_reference": "870b38607ca45c19077d705027a5d533319f91ab22d6c6de9c9d7a5a7f2e6519",
+    "agreement_id": "76c2770b034a03338cdb98929721c71b213336472ef80600bdf0162900bc51f8",
+    "app_id": "xmr-attestation-pilot-alpha",
+    "beneficiary": "Gns2EC6M5SJNMTzASEYy9KrCQSVYRuoXDnXQe5FpyGG3",
+    "completed_at_lez_height": "153",
+    "statement_hash": "177059714df7a0d0200a4184534b99a589057bbabdb7796038a477a0e2ff48f0"
+   },
+   "used": {
+    "action_reference": "870b38607ca45c19077d705027a5d533319f91ab22d6c6de9c9d7a5a7f2e6519",
+    "consumed_at_lez_height": "153",
+    "statement_hash": "177059714df7a0d0200a4184534b99a589057bbabdb7796038a477a0e2ff48f0"
+   }
+  },
+  "resumed": true,
+  "sequencer": "ok",
+  "shown_as": "accepted by LEZ (one sequencer on this Mac), block 153",
+  "stage": "consumed",
+  "statement_hash": "177059714df7a0d0200a4184534b99a589057bbabdb7796038a477a0e2ff48f0",
+  "tx": "3f27ac0b5ef1b641704632c07ee0296de4662915034c6ed980a42b8206862c52"
+ }
+}

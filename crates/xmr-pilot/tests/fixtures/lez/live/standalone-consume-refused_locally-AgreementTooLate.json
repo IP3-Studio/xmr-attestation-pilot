@@ -1,0 +1,18 @@
+{
+ "exit": 2,
+ "source": "spec/evidence/phase-d-standalone-2026-12-11.json commands[99]",
+ "stdout": {
+  "agreement_id": "69821a6740c6e5e09b1ca70b0e3ad08b425c6100417a72a13d277c4313a0be40",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "code": 78,
+  "code_name": "AgreementTooLate",
+  "command": "consume",
+  "deployment": "it-final-a",
+  "detail": "the agreement was created at 81, not before the publication at 80",
+  "op": "Consume",
+  "sequencer": "ok",
+  "shown_as": "refused before sending: AgreementTooLate",
+  "stage": "refused_locally",
+  "statement_hash": "ef809ea68c38eca0b8cdf86adb49cdf03f531a1a647b81201cfdfc227d3158d3"
+ }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "xmr-lez-admin"
+version = "0.1.0"
+description = "Admin CLI for the XMR attestation pilot on LEZ: deployment setup, deploys, sets, allow lists, pauses, consumer configuration, agreements (spec/LEZ-PROGRAMS-v1-alpha.md 7.6)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xmr-lez-admin"
+path = "src/main.rs"
+
+[dependencies]
+xmr-lez-client = { path = "../xmr-lez-client" }
+xmr-lez-wire = { path = "../xmr-lez-wire" }
+xmr-attest-protocol = { path = "../xmr-attest-protocol" }
+xmr-pilot-json = { path = "../xmr-pilot-json" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json"] }
+sha2 = "0.10"
+libc = "0.2"
+getrandom = "0.2"

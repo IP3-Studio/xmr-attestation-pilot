@@ -1,0 +1,1918 @@
+//! LEZ setup (`APP` section 4): the dev setup steps (resume, skip held
+//! steps, `init` retry), the stagenet `lez_setup` checks, and the reorg and
+//! equivocation pause.
+//!
+//! Task P05 (phase E, 12 December). Three parts:
+//!
+//! - **Dev setup** ([`run_dev_setup`]): the six steps of `APP` 4 as eight
+//!   `xmr-lez-admin` commands, in order, each read back (exit 0) before the
+//!   next. A step whose readback already holds is skipped; the progress
+//!   persists through [`SetupStore`], so `lez_setup` resumes from the step
+//!   that failed. A failed `init` runs `lez_standalone.py stop --home`,
+//!   requires B+40 and B+41 free, and only then deletes `dev/lez/dev` and
+//!   `dev/lez/secrets/dev` and runs `init` once more (M5, F6). `build-programs`
+//!   gets `--build-root $TMPDIR/xmr-pilot-build-<instance>/src` and the
+//!   resolved `cargo`'s folder first on `PATH` (L5, M4).
+//! - **Stagenet setup** ([`run_stagenet_setup`]): the setup-file checks
+//!   (F16), `register-set`, `allow-set`, and `consumer-config` with the sets
+//!   `CFG` allows now, in order, then S once (L1), `CFG`'s own threshold and
+//!   maximum, and `--expect-allowed-set` (F12). `AllowedSetChanged` re-reads
+//!   `CFG` and retries once, with an alert. Nothing else is ever run there
+//!   ([`stagenet_may_run`]).
+//! - **The pause rule** ([`request_pause`], [`pause_job`],
+//!   [`apply_pause_reply`], [`run_pause`]): "pause requested" is recorded
+//!   before anything is sent; a recorded request is never sent again, after
+//!   a restart included; retries only on exit 3, exit 1 `unknown` and exit 1
+//!   `error`; exit 2, `reverted` included, stops with a red alert (F8, M7).
+//!
+//! Pause records and setup progress persist through [`SetupStore`]; tests
+//! use [`MemoryStore`], and the engine (P08) implements it on
+//! `pilot-state.json`.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::lanes::{Job, JobKind};
+use crate::layout;
+use crate::lez::{self, BusyRetry, PauseWhy, ReplyKind, Tool, ToolCommand, ToolEnv, ToolReply, APP_ID};
+use crate::protocol::Mode;
+use crate::state::{Alert, LezSetupView, LezStage, PauseMark, SetupPhase, SetupStep};
+
+/// Dev's consumer configuration (`APP` section 4, dev step 5).
+pub const DEV_MIN_THRESHOLD: u8 = 3;
+pub const DEV_MAX_AMOUNT: u64 = 10_000_000_000_000;
+
+/// Exit-3 reruns of one setup step within one run of the setup; after that
+/// the setup stops as failed and `lez_setup` resumes it.
+pub const MAX_OPEN_RERUNS: u32 = 60;
+
+/// `init` gets this long (it starts the sequencer, sweeps and funds).
+pub const INIT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The commands the pilot never runs on stagenet (`APP` section 4).
+pub const NEVER_ON_STAGENET: [&str; 9] =
+    ["init", "build-programs", "deploy", "fund", "disallow-set", "pause-app", "unpause-app", "consumer-unpause", "block-agreement"];
+
+// ----- the store -----------------------------------------------------------------------
+
+/// How far a mode's LEZ setup got. Persisted, so `lez_setup` resumes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SetupProgress {
+    /// Steps that read back (exit 0) or whose readback was found holding.
+    pub done: Vec<SetupStep>,
+    /// The one `init` retry was used (a further failure needs `reset_dev`).
+    pub init_retried: bool,
+    /// The step that stopped the last run, and its code name.
+    pub failed: Option<(SetupStep, Option<String>)>,
+    /// `register-set`'s ledger action (`before_send`, `already_listed`).
+    pub ledger: Option<String>,
+}
+
+impl SetupProgress {
+    pub fn has(&self, step: SetupStep) -> bool {
+        self.done.contains(&step)
+    }
+
+    fn mark(&mut self, step: SetupStep) {
+        if !self.has(step) {
+            self.done.push(step);
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "done": self.done.iter().map(|s| s.name()).collect::<Vec<_>>(),
+            "init_retried": self.init_retried,
+            "failed": self.failed.as_ref().map(|(s, c)| json!({"step": s.name(), "code_name": c})),
+            "ledger": self.ledger,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<SetupProgress> {
+        let done = v["done"].as_array()?.iter().map(|s| s.as_str().and_then(SetupStep::parse)).collect::<Option<Vec<_>>>()?;
+        let failed = match &v["failed"] {
+            Value::Null => None,
+            f => Some((SetupStep::parse(f["step"].as_str()?)?, f["code_name"].as_str().map(str::to_owned))),
+        };
+        Some(SetupProgress {
+            done,
+            init_retried: v["init_retried"].as_bool().unwrap_or(false),
+            failed,
+            ledger: v["ledger"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+/// The once-only pause of one agreement (`APP` section 4, reorg and
+/// equivocation rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseRecord {
+    pub agreement_id: String,
+    pub why: PauseWhy,
+    /// The observer that marked it (`None` for an `AlreadyPublished`
+    /// publish) and its node.
+    pub observer: Option<String>,
+    pub node: Option<String>,
+    /// `Requested` before the send, then `Applied` or `Failed`.
+    pub state: PauseMark,
+    /// fix-pilot (review-pilot M5): set, on disk, just before the first
+    /// `consumer-pause` is spawned. A `Requested` record that was never sent
+    /// is sent after a restart; one that may have left never is again, so an
+    /// operator's unpause stands. A record from before this field counts as
+    /// sent.
+    pub sent: bool,
+}
+
+fn why_name(why: PauseWhy) -> &'static str {
+    match why {
+        PauseWhy::SuspectReorg => "SUSPECT_REORG",
+        PauseWhy::Equivocation => "EQUIVOCATION",
+    }
+}
+
+impl PauseRecord {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "agreement_id": self.agreement_id,
+            "why": why_name(self.why),
+            "observer": self.observer,
+            "node": self.node,
+            "state": self.state.name(),
+            "sent": self.sent,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<PauseRecord> {
+        let why = match v["why"].as_str()? {
+            "SUSPECT_REORG" => PauseWhy::SuspectReorg,
+            "EQUIVOCATION" => PauseWhy::Equivocation,
+            _ => return None,
+        };
+        let state = match v["state"].as_str()? {
+            "requested" => PauseMark::Requested,
+            "applied" => PauseMark::Applied,
+            "failed" => PauseMark::Failed,
+            _ => return None,
+        };
+        Some(PauseRecord {
+            agreement_id: v["agreement_id"].as_str().filter(|s| is_hex64(s))?.to_owned(),
+            why,
+            observer: v["observer"].as_str().map(str::to_owned),
+            node: v["node"].as_str().map(str::to_owned),
+            state,
+            sent: v["sent"].as_bool().unwrap_or(true),
+        })
+    }
+}
+
+/// Where setup progress and pause records persist. Every save must be
+/// durable before it returns `Ok` (P08: `pilot-state.json`, written
+/// atomically).
+pub trait SetupStore: Send + Sync {
+    fn setup_progress(&self, mode: Mode) -> Result<SetupProgress, String>;
+    fn save_setup_progress(&self, mode: Mode, progress: &SetupProgress) -> Result<(), String>;
+    fn pause_record(&self, agreement_id: &str) -> Result<Option<PauseRecord>, String>;
+    fn save_pause_record(&self, record: &PauseRecord) -> Result<(), String>;
+    fn pause_records(&self) -> Result<Vec<PauseRecord>, String>;
+}
+
+/// An in-memory store (tests). `fail_saves` makes every save fail.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    pub progress: Mutex<BTreeMap<&'static str, SetupProgress>>,
+    pub pauses: Mutex<BTreeMap<String, PauseRecord>>,
+    pub fail_saves: Mutex<bool>,
+}
+
+impl MemoryStore {
+    fn failing(&self) -> Result<(), String> {
+        if *self.fail_saves.lock().unwrap() {
+            Err("the pilot's state could not be saved".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl SetupStore for MemoryStore {
+    fn setup_progress(&self, mode: Mode) -> Result<SetupProgress, String> {
+        Ok(self.progress.lock().unwrap().get(mode.name()).cloned().unwrap_or_default())
+    }
+    fn save_setup_progress(&self, mode: Mode, progress: &SetupProgress) -> Result<(), String> {
+        self.failing()?;
+        self.progress.lock().unwrap().insert(mode.name(), progress.clone());
+        Ok(())
+    }
+    fn pause_record(&self, agreement_id: &str) -> Result<Option<PauseRecord>, String> {
+        Ok(self.pauses.lock().unwrap().get(agreement_id).cloned())
+    }
+    fn save_pause_record(&self, record: &PauseRecord) -> Result<(), String> {
+        self.failing()?;
+        self.pauses.lock().unwrap().insert(record.agreement_id.clone(), record.clone());
+        Ok(())
+    }
+    fn pause_records(&self) -> Result<Vec<PauseRecord>, String> {
+        Ok(self.pauses.lock().unwrap().values().cloned().collect())
+    }
+}
+
+// ----- readback ---------------------------------------------------------------------------
+
+/// The deployment's `init` as its files show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitState {
+    /// Neither `deployment.json` nor `secrets/<name>` exists.
+    #[default]
+    Absent,
+    /// Something exists, but `init.complete` is not `true` (`InitIncomplete`).
+    Incomplete,
+    Complete,
+}
+
+/// `CFG` as read from LEZ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfgRead {
+    /// 64-hex set ids, in `CFG`'s order.
+    pub allowed_sets: Vec<String>,
+    pub min_threshold: u8,
+    pub max_amount: u64,
+    pub paused: bool,
+}
+
+/// What the pilot reads before each step to decide whether its readback
+/// already holds. LEZ parts are `None` when they could not be read (then
+/// the step runs; every step is idempotent in the tool).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Readback {
+    pub init: InitState,
+    /// Both programs built (image id and sha256 recorded).
+    pub built: bool,
+    /// Both headers read back at the loader.
+    pub deployed: bool,
+    /// `SET` exists for this mode's set.
+    pub set_registered: Option<bool>,
+    /// `APP`'s allowed sets.
+    pub app_sets: Option<Vec<String>>,
+    /// `CFG`: `Some(None)` when there is no `CFG` record.
+    pub cfg: Option<Option<CfgRead>>,
+}
+
+/// The file parts of a readback, from `<dep_dir>/deployment.json` and
+/// `<secrets>` (the deployment's `secrets/<name>` folder).
+pub fn file_readback(dep_dir: &Path, secrets: &Path) -> (InitState, bool, bool) {
+    let file = dep_dir.join("deployment.json");
+    let Ok(text) = fs::read_to_string(&file) else {
+        let init = if dep_dir.exists() || secrets.exists() { InitState::Incomplete } else { InitState::Absent };
+        return (init, false, false);
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return (InitState::Incomplete, false, false);
+    };
+    let init = if v["init"]["complete"].as_bool() == Some(true) { InitState::Complete } else { InitState::Incomplete };
+    let progs = [&v["attest"], &v["consumer"]];
+    let built = progs.iter().all(|p| p["image_id"].as_str().is_some_and(|s| s.len() == 64) && p["bin_sha256"].is_string());
+    let deployed = progs.iter().all(|p| p["header_readback"].is_object());
+    (init, built, deployed)
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether a step's readback already holds (`APP` section 4). Dev's
+/// `consumer-unpause` and `show` hold only by the store's record: the app
+/// never unpauses consumption again once setup unpaused it.
+pub fn holds(step: SetupStep, rb: &Readback, set_id: &str, progress: &SetupProgress, mode: Mode) -> bool {
+    match step {
+        SetupStep::Init => rb.init == InitState::Complete,
+        SetupStep::BuildPrograms => rb.built,
+        SetupStep::Deploy => rb.deployed,
+        SetupStep::RegisterSet => rb.set_registered == Some(true),
+        SetupStep::AllowSet => rb.app_sets.as_ref().is_some_and(|s| s.iter().any(|x| x == set_id)),
+        SetupStep::ConsumerConfig => match &rb.cfg {
+            Some(Some(c)) if c.allowed_sets.iter().any(|x| x == set_id) => {
+                mode == Mode::Stagenet || (c.min_threshold == DEV_MIN_THRESHOLD && c.max_amount == DEV_MAX_AMOUNT)
+            }
+            _ => false,
+        },
+        SetupStep::ConsumerUnpause | SetupStep::Show => progress.has(step),
+    }
+}
+
+// ----- the host ------------------------------------------------------------------------------
+
+/// What setup needs from the pilot besides running `xmr-lez-admin`.
+pub trait SetupHost {
+    /// The readback before a step (files and in-process LEZ reads).
+    fn readback(&self, mode: Mode, set_id: &str) -> Readback;
+    /// `lez_standalone.py stop --home <home>`.
+    fn stop_sequencer(&self, home: &Path) -> Result<(), String>;
+    /// The pid the home's `sequencer.pid` names, if it runs and its command
+    /// line vouches for the home.
+    fn vouched(&self, home: &Path) -> Option<u32>;
+    /// `Some(pid if known)` when something listens on `port`.
+    fn listener(&self, port: u16) -> Option<Option<u32>>;
+    /// Waits for the next LEZ block before an exit-3 rerun.
+    fn wait_block(&self) {}
+    /// Setup moved to `step` (for state; optional).
+    fn running(&self, _step: SetupStep) {}
+    /// fix-pilot (review-pilot H2): record an admin command's process group
+    /// while it runs, so that the stop kills it and the `children` event
+    /// names it. False once the stop has begun: the caller kills the group.
+    fn register_cli(&self, _pgid: u32) -> bool {
+        true
+    }
+    fn unregister_cli(&self, _pgid: u32) {}
+    /// The stack is stopping: no further command starts.
+    fn stopping(&self) -> bool {
+        false
+    }
+}
+
+/// The real sequencer probe a host delegates to: `lez_standalone.py` run as
+/// `stack.rs` runs it, `stack::vouched_sequencer`, and `procs::listeners_in`.
+#[derive(Debug, Clone)]
+pub struct StandaloneProbe {
+    pub python3: PathBuf,
+    pub lez_standalone: PathBuf,
+    pub bin_dir: PathBuf,
+    /// Its stderr goes here, 0600 (`<data>/dev/secrets/logs/lez_standalone.log`).
+    pub log: Option<PathBuf>,
+}
+
+impl StandaloneProbe {
+    /// `python3 -I lez_standalone.py --bin-dir <bin> stop --home H --timeout 3`,
+    /// cleared environment, stdin `/dev/null`, its own group, killed after 6 s.
+    pub fn stop(&self, home: &Path) -> Result<(), String> {
+        let mut cmd = Command::new(&self.python3);
+        cmd.arg("-I").arg(&self.lez_standalone).arg("--bin-dir").arg(&self.bin_dir);
+        cmd.args(["stop".as_ref(), "--home".as_ref(), home.as_os_str(), "--timeout".as_ref(), "3".as_ref()]);
+        cmd.env_clear().env("PATH", layout::LAUNCHD_PATH);
+        for k in ["HOME", "TMPDIR"] {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+        let err = match &self.log {
+            Some(p) => fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(p)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null()),
+            None => Stdio::null(),
+        };
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(err);
+        let mut child = crate::procs::spawn_in_own_group(&mut cmd).map_err(|e| format!("lez_standalone.py did not start: {e}"))?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            match child.try_wait() {
+                Ok(Some(s)) if s.success() => return Ok(()),
+                Ok(Some(s)) => return Err(format!("lez_standalone.py stop exited {}", s.code().unwrap_or(-1))),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    if let Ok(pg) = libc::pid_t::try_from(child.id()) {
+                        crate::procs::killpg(pg, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    return Err("lez_standalone.py stop did not finish within 6 s".into());
+                }
+            }
+        }
+    }
+
+    pub fn vouched(home: &Path) -> Option<u32> {
+        crate::stack::vouched_sequencer(home)
+    }
+
+    pub fn listener(port: u16) -> Option<Option<u32>> {
+        crate::procs::listeners_in(port, port).into_iter().next().map(|(_, pid)| pid)
+    }
+}
+
+// ----- running the admin tool -----------------------------------------------------------
+
+/// How the admin tool is run: its folder, the base environment (`PATH`,
+/// `HOME`, `TMPDIR`), the resolved `cargo`, and its stderr log.
+/// Runs one command in place of the process (tests): exit status and stdout.
+pub type AdminExec = std::sync::Arc<dyn Fn(&ToolCommand) -> (Option<i32>, String) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AdminRun {
+    /// The folder of `xmr-lez-admin` (`target/release` or `XMR_PILOT_PROGRAMS`).
+    pub programs: PathBuf,
+    pub alpha: PathBuf,
+    /// The process environment's `PATH`, `HOME`, `TMPDIR`.
+    pub env: Vec<(String, String)>,
+    /// The resolved `cargo` (`layout::Toolchain`); its folder goes first on `PATH`.
+    pub cargo: Option<PathBuf>,
+    /// The dev LEZ bin (`LEZ_BIN_DIR`), dev only.
+    pub lez_bin: Option<PathBuf>,
+    pub stderr_log: Option<PathBuf>,
+    pub busy: BusyRetry,
+    /// `None`: the real process. Tests may run commands in process.
+    pub exec: Option<AdminExec>,
+}
+
+impl std::fmt::Debug for AdminRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminRun").field("programs", &self.programs).field("in_process", &self.exec.is_some()).finish()
+    }
+}
+
+impl AdminRun {
+    /// The tool's environment: only `ADMIN_ENV`'s names; `PATH` with
+    /// `cargo`'s folder first (as `Toolchain::admin_path`), `CARGO_HOME`
+    /// the alpha's, `XMR_ALPHA_DIR`, and `LEZ_BIN_DIR` in dev.
+    pub fn tool_env(&self) -> ToolEnv {
+        let mut env = ToolEnv::new(Tool::Admin, self.env.clone());
+        let path = env.vars().get("PATH").cloned().unwrap_or_default();
+        let tc = layout::Toolchain { cargo: self.cargo.clone(), risc0: Vec::new(), missing: Vec::new() };
+        let _ = env.set("PATH", tc.admin_path(&path));
+        let _ = env.set("CARGO_HOME", self.alpha.join(layout::CARGO_HOME_DIR).to_string_lossy().into_owned());
+        let _ = env.set("XMR_ALPHA_DIR", self.alpha.to_string_lossy().into_owned());
+        if let Some(b) = &self.lez_bin {
+            let _ = env.set("LEZ_BIN_DIR", b.to_string_lossy().into_owned());
+        }
+        env
+    }
+
+    pub fn command(&self, args: Vec<OsString>, timeout: Duration) -> ToolCommand {
+        let c = ToolCommand::new(Tool::Admin, &self.programs, args, self.tool_env(), timeout);
+        match &self.stderr_log {
+            Some(l) => c.stderr_to(l.clone()),
+            None => c,
+        }
+    }
+
+    /// One counted try (lock-busy runs are rerun and not counted). Each
+    /// process's group is registered with `host` while it runs (review-pilot
+    /// H2); none starts once the stack is stopping.
+    pub fn run(&self, args: Vec<OsString>, timeout: Duration, host: &dyn SetupHost) -> io::Result<(ToolReply, Option<i32>, String)> {
+        let stopping = || io::Error::new(io::ErrorKind::Interrupted, "the stack is stopping");
+        if host.stopping() {
+            return Err(stopping());
+        }
+        if let Some(exec) = &self.exec {
+            let (exit, stdout) = exec(&self.command(args, timeout));
+            return Ok((lez::parse_reply(ReplyKind::Admin, exit, false, &stdout), exit, stdout));
+        }
+        let cmd = self.command(args, timeout);
+        let mut busy = 0;
+        loop {
+            let mut running = lez::spawn(&cmd)?;
+            let pgid = u32::try_from(running.pgid()).unwrap_or(0);
+            if !host.register_cli(pgid) {
+                running.kill_group();
+                let _ = running.wait();
+                return Err(stopping());
+            }
+            let output = running.wait();
+            host.unregister_cli(pgid);
+            let reply = lez::parse_reply(ReplyKind::Admin, output.exit, output.timed_out, output.stdout());
+            if reply.lock_busy && busy < self.busy.max_busy && !host.stopping() {
+                busy += 1;
+                std::thread::sleep(self.busy.pause);
+                continue;
+            }
+            if host.stopping() {
+                // Killed by the stop, or ended during it: not a failure of
+                // the step, and not a used retry.
+                return Err(stopping());
+            }
+            return Ok((reply, output.exit, output.stdout().to_owned()));
+        }
+    }
+}
+
+fn os(s: &str) -> OsString {
+    OsString::from(s)
+}
+
+/// The words of a setup outcome, the pilot's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetupOutcome {
+    pub view: LezSetupView,
+    pub alerts: Vec<Alert>,
+    /// `register-set`'s ledger action.
+    pub ledger: Option<String>,
+    /// The mode's set id S.
+    pub set_id: Option<String>,
+    /// The commands run, in order (the admin command names).
+    pub ran: Vec<String>,
+}
+
+impl SetupOutcome {
+    fn new() -> SetupOutcome {
+        SetupOutcome { view: LezSetupView::default(), alerts: Vec::new(), ledger: None, set_id: None, ran: Vec::new() }
+    }
+
+    fn fail(mut self, step: Option<SetupStep>, code: Option<String>, detail: impl Into<String>) -> SetupOutcome {
+        self.view = LezSetupView { phase: SetupPhase::Failed, step, code_name: code, detail: detail.into() };
+        self
+    }
+}
+
+/// How one step's command ended.
+enum StepEnd {
+    Ok(ToolReply, String),
+    Failed(ToolReply),
+    /// Still open after the reruns, or the tool did not start.
+    Stuck(String),
+    /// The stack is stopping (review-pilot H2): nothing is recorded as
+    /// failed, and the next start resumes the step.
+    Stopped,
+}
+
+/// The outcome of a setup cut short by the stop.
+fn stopped_by_stop(mut out: SetupOutcome, step: SetupStep) -> SetupOutcome {
+    out.view = LezSetupView {
+        phase: SetupPhase::NotStarted,
+        step: Some(step),
+        code_name: None,
+        detail: "LEZ setup stopped with the stack; it resumes at the next start".into(),
+    };
+    out
+}
+
+fn show_ok(exit: Option<i32>, stdout: &str) -> bool {
+    exit == Some(0) && serde_json::from_str::<Value>(stdout.trim()).ok().is_some_and(|v| v["stage"] == "ok")
+}
+
+/// Runs a step's command: exit 3 reruns it (after a block) up to
+/// [`MAX_OPEN_RERUNS`] times; exit 0 is done; anything else fails it.
+fn run_step(run: &AdminRun, host: &dyn SetupHost, step: SetupStep, args: &[OsString], timeout: Duration, ran: &mut Vec<String>) -> StepEnd {
+    for i in 0..=MAX_OPEN_RERUNS {
+        if i > 0 {
+            host.wait_block();
+        }
+        if host.stopping() {
+            return StepEnd::Stopped;
+        }
+        ran.push(step.name().to_owned());
+        let (reply, exit, stdout) = match run.run(args.to_vec(), timeout, host) {
+            Ok(r) => r,
+            Err(_) if host.stopping() => return StepEnd::Stopped,
+            Err(e) => return StepEnd::Stuck(format!("xmr-lez-admin did not start ({})", e.kind())),
+        };
+        if step == SetupStep::Show {
+            if show_ok(exit, &stdout) {
+                return StepEnd::Ok(reply, stdout);
+            }
+            if exit == Some(3) {
+                continue;
+            }
+            return StepEnd::Failed(reply);
+        }
+        match lez::exit_class(reply.stage) {
+            Some(0) if matches!(reply.stage, LezStage::Applied | LezStage::AlreadyApplied) => return StepEnd::Ok(reply, stdout),
+            Some(3) => continue,
+            _ => return StepEnd::Failed(reply),
+        }
+    }
+    StepEnd::Stuck(format!("{} is still open on LEZ; lez_setup resumes it", step.name()))
+}
+
+/// The ledger action of a `register-set` reply.
+fn ledger_of(stdout: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+    if v["ledger"]["before_send"] == true {
+        Some("before_send".into())
+    } else if v["ledger"]["already_listed"] == true {
+        Some("already_listed".into())
+    } else {
+        None
+    }
+}
+
+fn step_failed(out: SetupOutcome, step: SetupStep, r: &ToolReply) -> SetupOutcome {
+    let detail = match (r.stage, r.code_name.as_deref()) {
+        (_, Some(_)) => format!("{} was refused: {}", step.name(), crate::wording::lez_refusal_words(r.code_name.as_deref(), None)),
+        (LezStage::Unknown, _) => format!("{} stopped: the LEZ sequencer failed the identity check", step.name()),
+        (LezStage::Reverted, _) => format!("{} was reverted on LEZ", step.name()),
+        _ => format!("{} failed ({})", step.name(), r.stage.name()),
+    };
+    out.fail(Some(step), r.code_name.clone(), detail)
+}
+
+// ----- dev setup ----------------------------------------------------------------------------
+
+/// The dev deployment's paths and parameters.
+#[derive(Debug, Clone)]
+pub struct DevSetup {
+    /// `<data>/dev`.
+    pub dev: PathBuf,
+    /// The port base B; the sequencer takes B+40 and B+41.
+    pub base: u16,
+    /// The dev LEZ bin (`--bin-dir`).
+    pub lez_bin: PathBuf,
+    /// `$TMPDIR`; the build root is `<tmp>/xmr-pilot-build-<instance>/src`.
+    pub tmp: PathBuf,
+}
+
+impl DevSetup {
+    pub fn root(&self) -> PathBuf {
+        self.dev.join("lez")
+    }
+    pub fn dep_dir(&self) -> PathBuf {
+        self.root().join("dev")
+    }
+    pub fn secrets(&self) -> PathBuf {
+        self.root().join("secrets").join("dev")
+    }
+    pub fn home(&self) -> PathBuf {
+        self.secrets().join("sequencer")
+    }
+    pub fn ledger(&self) -> PathBuf {
+        self.root().join("registered-sets.jsonl")
+    }
+    pub fn observers_file(&self) -> PathBuf {
+        self.dev.join("setup.json")
+    }
+
+    fn rpc_ports(&self) -> [(u16, &'static str); 2] {
+        let p = layout::Ports::at(Mode::Dev, self.base);
+        [(p.lez_rpc, "the dev LEZ sequencer's RPC"), (p.lez_ops, "the dev LEZ sequencer's ops port")]
+    }
+
+    /// The command line of `step` (`APP` section 4, dev steps 1 to 6).
+    pub fn args(&self, step: SetupStep, set_id: &str, build_root: &Path) -> Vec<OsString> {
+        let root = self.root();
+        let rest: Vec<OsString> = match step {
+            SetupStep::Init => vec![
+                os("--kind"),
+                os("app-dev"),
+                os("--port"),
+                os(&self.rpc_ports()[0].0.to_string()),
+                os("--block-interval"),
+                os("2s"),
+                os("--policy"),
+                os("development"),
+                os("--bin-dir"),
+                self.lez_bin.as_os_str().to_owned(),
+            ],
+            SetupStep::BuildPrograms => vec![os("--build-root"), build_root.as_os_str().to_owned()],
+            SetupStep::Deploy => vec![os("--immutable")],
+            SetupStep::RegisterSet => vec![os("--observers"), self.observers_file().into_os_string()],
+            SetupStep::AllowSet => vec![os("--app-id"), os(APP_ID), os("--set-id"), os(set_id)],
+            SetupStep::ConsumerConfig => vec![
+                os("--app-id"),
+                os(APP_ID),
+                os("--allowed-set"),
+                os(set_id),
+                os("--min-threshold"),
+                os(&DEV_MIN_THRESHOLD.to_string()),
+                os("--max-amount"),
+                os(&DEV_MAX_AMOUNT.to_string()),
+            ],
+            SetupStep::ConsumerUnpause => vec![os("--app-id"), os(APP_ID), os("--reason"), os("dev setup")],
+            SetupStep::Show => vec![os("--app-id"), os(APP_ID)],
+        };
+        lez::admin_args(step.name(), "dev", Some(&root), &rest)
+    }
+}
+
+/// The set id S of a mode's setup file (`deployment.observer_set_id`).
+pub fn set_id_of(setup_file: &Path) -> Result<String, String> {
+    let v: Value = fs::read_to_string(setup_file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or("the observers' setup file cannot be read")?;
+    v["deployment"]["observer_set_id"].as_str().filter(|s| is_hex64(s)).map(str::to_owned).ok_or_else(|| "the observers' setup file has no set id".into())
+}
+
+/// Before `init` runs again after a failed one: stop the home's sequencer,
+/// require no vouched pid and B+40, B+41 free, refuse if `register-set`
+/// wrote its ledger line, and only then delete `dev/lez/dev` and
+/// `dev/lez/secrets/dev`. On any refusal nothing is deleted.
+pub fn clear_failed_init(cfg: &DevSetup, host: &dyn SetupHost) -> Result<(), String> {
+    let refuse = |why: String| Err(format!("the failed dev LEZ init was not cleared and nothing was deleted: {why}"));
+    let ledger_used = fs::read_to_string(cfg.ledger()).map(|t| t.lines().any(|l| !l.trim().is_empty())).unwrap_or(false);
+    if ledger_used {
+        return refuse("register-set already wrote its ledger line; reset dev to set it up again".into());
+    }
+    let home = cfg.home();
+    if let Err(e) = host.stop_sequencer(&home) {
+        crate::diag!("before the init retry: {e}");
+    }
+    let vouched = host.vouched(&home);
+    if let Some(pid) = vouched {
+        return refuse(format!("its sequencer (pid {pid}) is still running"));
+    }
+    for (port, what) in cfg.rpc_ports() {
+        if let Some(pid) = host.listener(port) {
+            let who = pid.map(|p| format!(" by pid {p}")).unwrap_or_default();
+            return refuse(format!("port {port}, {what}, is in use{who}, and nothing vouches for it"));
+        }
+    }
+    for dir in [cfg.dep_dir(), cfg.secrets()] {
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| format!("the failed dev LEZ init could not be cleared ({})", e.kind()))?;
+        }
+    }
+    Ok(())
+}
+
+fn save(store: &dyn SetupStore, mode: Mode, p: &SetupProgress) -> Result<(), String> {
+    store.save_setup_progress(mode, p)
+}
+
+/// Runs or resumes the dev LEZ setup (`APP` section 4): every step in
+/// order, skipping those whose readback holds; exit 3 reruns; a failed
+/// `init` is cleared and run once more.
+pub fn run_dev_setup(cfg: &DevSetup, run: &AdminRun, host: &dyn SetupHost, store: &dyn SetupStore) -> SetupOutcome {
+    let mut out = SetupOutcome::new();
+    let set_id = match set_id_of(&cfg.observers_file()) {
+        Ok(s) => s,
+        Err(e) => return out.fail(None, None, e),
+    };
+    out.set_id = Some(set_id.clone());
+    let mut p = match store.setup_progress(Mode::Dev) {
+        Ok(p) => p,
+        Err(e) => return out.fail(None, None, e),
+    };
+    out.ledger = p.ledger.clone();
+    p.failed = None;
+    let instance = format!("{}-{}", std::process::id(), crate::util::now());
+    let build_parent = cfg.tmp.join(format!("xmr-pilot-build-{instance}"));
+    let build_root = build_parent.join("src");
+    for step in SetupStep::ALL {
+        if host.stopping() {
+            return stopped_by_stop(out, step);
+        }
+        let rb = host.readback(Mode::Dev, &set_id);
+        if holds(step, &rb, &set_id, &p, Mode::Dev) {
+            p.mark(step);
+            if let Err(e) = save(store, Mode::Dev, &p) {
+                return out.fail(Some(step), None, e);
+            }
+            continue;
+        }
+        host.running(step);
+        out.view = LezSetupView { phase: SetupPhase::Running, step: Some(step), code_name: None, detail: String::new() };
+        if step == SetupStep::Init && rb.init == InitState::Incomplete {
+            // A crash or failure left an incomplete init: clear it first.
+            if p.init_retried {
+                return out.fail(Some(step), Some("InitIncomplete".into()), "the dev LEZ init failed twice; reset dev to set it up again");
+            }
+            if let Err(e) = clear_failed_init(cfg, host) {
+                return out.fail(Some(step), Some("InitIncomplete".into()), e);
+            }
+            p.init_retried = true;
+            if let Err(e) = save(store, Mode::Dev, &p) {
+                return out.fail(Some(step), None, e);
+            }
+        }
+        let timeout = match step {
+            SetupStep::Init => INIT_TIMEOUT,
+            SetupStep::BuildPrograms => lez::BUILD_PROGRAMS_TIMEOUT,
+            _ => lez::tool_timeout(Mode::Dev),
+        };
+        let args = cfg.args(step, &set_id, &build_root);
+        let mut end = run_step(run, host, step, &args, timeout, &mut out.ran);
+        if step == SetupStep::BuildPrograms {
+            let _ = fs::remove_dir_all(&build_parent);
+        }
+        if matches!(end, StepEnd::Stopped) {
+            return stopped_by_stop(out, step);
+        }
+        if step == SetupStep::Init && matches!(end, StepEnd::Failed(_)) {
+            if p.init_retried {
+                let code = if let StepEnd::Failed(r) = &end { r.code_name.clone() } else { None };
+                p.failed = Some((step, code.clone()));
+                let _ = save(store, Mode::Dev, &p);
+                return out.fail(Some(step), code, "the dev LEZ init failed twice; reset dev to set it up again");
+            }
+            if let Err(e) = clear_failed_init(cfg, host) {
+                p.failed = Some((step, Some("InitIncomplete".into())));
+                let _ = save(store, Mode::Dev, &p);
+                return out.fail(Some(step), Some("InitIncomplete".into()), e);
+            }
+            p.init_retried = true;
+            if let Err(e) = save(store, Mode::Dev, &p) {
+                return out.fail(Some(step), None, e);
+            }
+            end = run_step(run, host, step, &args, timeout, &mut out.ran);
+        }
+        match end {
+            StepEnd::Stopped => return stopped_by_stop(out, step),
+            StepEnd::Ok(_, stdout) => {
+                if step == SetupStep::RegisterSet {
+                    p.ledger = ledger_of(&stdout);
+                    out.ledger = p.ledger.clone();
+                }
+                p.mark(step);
+                if let Err(e) = save(store, Mode::Dev, &p) {
+                    return out.fail(Some(step), None, e);
+                }
+            }
+            StepEnd::Failed(r) => {
+                p.failed = Some((step, r.code_name.clone()));
+                let _ = save(store, Mode::Dev, &p);
+                if step == SetupStep::Init {
+                    return out.fail(Some(step), r.code_name.clone(), "the dev LEZ init failed twice; reset dev to set it up again");
+                }
+                return step_failed(out, step, &r);
+            }
+            StepEnd::Stuck(why) => {
+                p.failed = Some((step, None));
+                let _ = save(store, Mode::Dev, &p);
+                return out.fail(Some(step), None, why);
+            }
+        }
+    }
+    out.view = LezSetupView { phase: SetupPhase::Done, step: None, code_name: None, detail: "the dev LEZ deployment is set up".into() };
+    out
+}
+
+// ----- stagenet setup ----------------------------------------------------------------------
+
+/// Whether the pilot may run `command` (with `args`) on stagenet: never the
+/// commands of [`NEVER_ON_STAGENET`], never `--emergency`.
+pub fn stagenet_may_run(command: &str, args: &[OsString]) -> bool {
+    !NEVER_ON_STAGENET.contains(&command) && !args.iter().any(|a| a == "--emergency")
+}
+
+/// The checks before stagenet's step 1: the observers file is
+/// `<data>/stagenet/setup.json`, its mode and network are stagenet, and its
+/// set epoch is 201. Returns S.
+pub fn check_stagenet_file(data: &Path, file: &Path) -> Result<String, String> {
+    let want = data.join("stagenet").join("setup.json");
+    let same = file == want || matches!((fs::canonicalize(file), fs::canonicalize(&want)), (Ok(a), Ok(b)) if a == b);
+    if !same {
+        return Err("the observers file is not this data folder's stagenet setup file".into());
+    }
+    let v: Value = fs::read_to_string(file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .ok_or("the stagenet setup file cannot be read")?;
+    if v["mode"].as_str() != Some("stagenet") {
+        return Err("the setup file is not a stagenet setup".into());
+    }
+    for n in [&v["network"], &v["deployment"]["network"]] {
+        if !n.is_null() && n.as_str() != Some("stagenet") {
+            return Err("the setup file's network is not stagenet".into());
+        }
+    }
+    let epoch = &v["deployment"]["set_epoch"];
+    let epoch = epoch.as_u64().or_else(|| epoch.as_str().and_then(|s| s.parse().ok()));
+    if epoch != Some(layout::set_epoch(Mode::Stagenet)) {
+        return Err(format!("the setup file's set epoch is not {}", layout::set_epoch(Mode::Stagenet)));
+    }
+    v["deployment"]["observer_set_id"].as_str().filter(|s| is_hex64(s)).map(str::to_owned).ok_or_else(|| "the setup file has no set id".into())
+}
+
+/// `consumer-config`'s arguments on stagenet: every set `CFG` allows now,
+/// in its order, then S unless it is there (never twice); `CFG`'s own
+/// threshold and maximum; `--expect-allowed-set` with the list read (`none`
+/// without `CFG`). Without `CFG` there is no threshold to keep: refused.
+pub fn stagenet_consumer_config_rest(cfg: Option<&CfgRead>, set_id: &str) -> Result<Vec<OsString>, String> {
+    let c = cfg.ok_or("the stagenet consumer is not configured on LEZ; the operator configures it first")?;
+    let mut v = vec![os("--app-id"), os(APP_ID)];
+    let mut sets: Vec<&str> = Vec::new();
+    for s in &c.allowed_sets {
+        if !sets.contains(&s.as_str()) {
+            sets.push(s);
+        }
+    }
+    if !sets.contains(&set_id) {
+        sets.push(set_id);
+    }
+    for s in &sets {
+        v.push(os("--allowed-set"));
+        v.push(os(s));
+    }
+    v.extend([os("--min-threshold"), os(&c.min_threshold.to_string()), os("--max-amount"), os(&c.max_amount.to_string())]);
+    v.push(os("--expect-allowed-set"));
+    if c.allowed_sets.is_empty() {
+        v.push(os("none"));
+    }
+    for s in &c.allowed_sets {
+        v.push(os(s));
+    }
+    Ok(v)
+}
+
+/// The stagenet deployment as the pilot names it: `--deployment stagenet`,
+/// no `--root` (the tool's root is `run/lez`).
+#[derive(Debug, Clone)]
+pub struct StagenetSetup {
+    /// The pilot's data folder (`<data>`).
+    pub data: PathBuf,
+    /// The observers file to register (must be `<data>/stagenet/setup.json`).
+    pub observers_file: PathBuf,
+}
+
+/// `lez_setup` on stagenet (`APP` section 4): file checks, then
+/// `register-set`, `allow-set` and `consumer-config`, each skipped when its
+/// readback holds. `AllowedSetChanged` re-reads `CFG` and retries once.
+pub fn run_stagenet_setup(cfg: &StagenetSetup, run: &AdminRun, host: &dyn SetupHost, store: &dyn SetupStore) -> SetupOutcome {
+    let mut out = SetupOutcome::new();
+    let set_id = match check_stagenet_file(&cfg.data, &cfg.observers_file) {
+        Ok(s) => s,
+        Err(e) => return out.fail(Some(SetupStep::RegisterSet), None, e),
+    };
+    out.set_id = Some(set_id.clone());
+    let mut p = match store.setup_progress(Mode::Stagenet) {
+        Ok(p) => p,
+        Err(e) => return out.fail(None, None, e),
+    };
+    out.ledger = p.ledger.clone();
+    p.failed = None;
+    let timeout = lez::tool_timeout(Mode::Stagenet);
+    for step in [SetupStep::RegisterSet, SetupStep::AllowSet, SetupStep::ConsumerConfig] {
+        if host.stopping() {
+            return stopped_by_stop(out, step);
+        }
+        let mut rb = host.readback(Mode::Stagenet, &set_id);
+        if holds(step, &rb, &set_id, &p, Mode::Stagenet) {
+            p.mark(step);
+            if let Err(e) = save(store, Mode::Stagenet, &p) {
+                return out.fail(Some(step), None, e);
+            }
+            continue;
+        }
+        host.running(step);
+        let mut retried_cas = false;
+        let end = loop {
+            let rest = match step {
+                SetupStep::RegisterSet => vec![os("--observers"), cfg.observers_file.clone().into_os_string()],
+                SetupStep::AllowSet => vec![os("--app-id"), os(APP_ID), os("--set-id"), os(&set_id)],
+                _ => {
+                    let Some(read) = rb.cfg.clone() else {
+                        return out.fail(Some(step), None, "the consumer's configuration could not be read from LEZ");
+                    };
+                    match stagenet_consumer_config_rest(read.as_ref(), &set_id) {
+                        Ok(r) => r,
+                        Err(e) => return out.fail(Some(step), Some("NotConfigured".into()), e),
+                    }
+                }
+            };
+            if !stagenet_may_run(step.name(), &rest) {
+                return out.fail(Some(step), None, "the pilot does not run this on stagenet");
+            }
+            let args = lez::admin_args(step.name(), "stagenet", None, &rest);
+            let end = run_step(run, host, step, &args, timeout, &mut out.ran);
+            match &end {
+                StepEnd::Failed(r) if step == SetupStep::ConsumerConfig && r.code_name.as_deref() == Some("AllowedSetChanged") && !retried_cas => {
+                    retried_cas = true;
+                    out.alerts.push(Alert::warning(
+                        "the consumer's allowed sets changed on LEZ while the app added this set; the app read them again and retried once",
+                    ));
+                    rb = host.readback(Mode::Stagenet, &set_id);
+                    if holds(step, &rb, &set_id, &p, Mode::Stagenet) {
+                        break None;
+                    }
+                }
+                _ => break Some(end),
+            }
+        };
+        match end {
+            None => {
+                p.mark(step);
+                if let Err(e) = save(store, Mode::Stagenet, &p) {
+                    return out.fail(Some(step), None, e);
+                }
+            }
+            Some(StepEnd::Ok(_, stdout)) => {
+                if step == SetupStep::RegisterSet {
+                    p.ledger = ledger_of(&stdout);
+                    out.ledger = p.ledger.clone();
+                }
+                p.mark(step);
+                if let Err(e) = save(store, Mode::Stagenet, &p) {
+                    return out.fail(Some(step), None, e);
+                }
+            }
+            Some(StepEnd::Failed(r)) => {
+                p.failed = Some((step, r.code_name.clone()));
+                let _ = save(store, Mode::Stagenet, &p);
+                if r.code_name.as_deref() == Some("AllowedSetChanged") {
+                    out.alerts.push(Alert::error("the consumer's allowed sets changed on LEZ again; the app stopped and changed nothing"));
+                }
+                if r.code_name.as_deref() == Some("SetRegisteredElsewhere") {
+                    return out.fail(
+                        Some(step),
+                        r.code_name.clone(),
+                        "this observer set is registered on another LEZ zone; only new stagenet observers (a new set epoch) get past it",
+                    );
+                }
+                return step_failed(out, step, &r);
+            }
+            Some(StepEnd::Stuck(why)) => {
+                p.failed = Some((step, None));
+                let _ = save(store, Mode::Stagenet, &p);
+                return out.fail(Some(step), None, why);
+            }
+            Some(StepEnd::Stopped) => return stopped_by_stop(out, step),
+        }
+    }
+    out.view =
+        LezSetupView { phase: SetupPhase::Done, step: None, code_name: None, detail: "this observer set is registered on the stagenet deployment".into() };
+    out
+}
+
+// ----- the reorg and equivocation pause ---------------------------------------------------
+
+/// Records "pause requested" for the agreement, before anything is sent.
+/// `Ok(true)`: newly recorded, send the pause. `Ok(false)`: a request was
+/// recorded before (applied or not, before a restart or not): never send
+/// it again. `Err`: the record could not be saved: send nothing.
+pub fn request_pause(store: &dyn SetupStore, agreement_id: &str, why: PauseWhy, observer: Option<&str>, node: Option<&str>) -> Result<bool, String> {
+    if !is_hex64(agreement_id) {
+        return Err("not an agreement id".into());
+    }
+    if store.pause_record(agreement_id)?.is_some() {
+        return Ok(false);
+    }
+    store.save_pause_record(&PauseRecord {
+        agreement_id: agreement_id.to_owned(),
+        why,
+        observer: observer.map(str::to_owned),
+        node: node.map(str::to_owned),
+        state: PauseMark::Requested,
+        sent: false,
+    })?;
+    Ok(true)
+}
+
+/// Records that the pause of `agreement_id` is about to be sent (M5).
+pub fn mark_pause_sent(store: &dyn SetupStore, agreement_id: &str) -> Result<(), String> {
+    match store.pause_record(agreement_id)? {
+        Some(mut r) if !r.sent => {
+            r.sent = true;
+            store.save_pause_record(&r)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The `consumer-pause` job for the lanes (`LaneHost::pause_job`): the
+/// request is recorded first; `None` when it was recorded before or could
+/// not be recorded.
+pub fn pause_job(
+    store: &dyn SetupStore,
+    run: &AdminRun,
+    mode: Mode,
+    root: Option<&Path>,
+    agreement_id: &str,
+    why: PauseWhy,
+    observer: Option<&str>,
+    node: Option<&str>,
+) -> Option<Job> {
+    match request_pause(store, agreement_id, why, observer, node) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(e) => {
+            crate::diag!("the pause request could not be recorded; nothing is sent: {e}");
+            return None;
+        }
+    }
+    Some(pause_command(run, mode, root, agreement_id, why))
+}
+
+/// The `consumer-pause` job itself, for a request already recorded.
+pub fn pause_command(run: &AdminRun, mode: Mode, root: Option<&Path>, agreement_id: &str, why: PauseWhy) -> Job {
+    let args = lez::admin_consumer_pause_args(mode.name(), root, why, agreement_id);
+    let command = run.command(args, lez::tool_timeout(mode));
+    Job { kind: JobKind::ConsumerPause { agreement_id: agreement_id.to_owned(), why }, command }
+}
+
+/// What to do after a `consumer-pause` reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseNext {
+    /// Read back: "pause applied" recorded.
+    Applied,
+    /// Exit 3: the same command again at the next block.
+    Rerun,
+    /// Exit 1 `unknown`: again once the sequencer is `ok`.
+    RetryWhenSequencerOk,
+    /// Exit 1 `error` (tries left), or a busy lock: again.
+    RetryError,
+    /// Exit 2 (`reverted` included), `lez_error`, or `error` after its
+    /// tries: stopped, "pause failed", red alert.
+    Stopped,
+}
+
+/// The pauses recorded as requested and never sent (M5): the pilot stopped
+/// between the record and the spawn. They are sent after the restart; no
+/// operator's unpause can have followed them.
+pub fn pauses_never_sent(store: &dyn SetupStore) -> Vec<PauseRecord> {
+    store.pause_records().unwrap_or_default().into_iter().filter(|r| r.state == PauseMark::Requested && !r.sent).collect()
+}
+
+/// The red alert of a pause: names the observer and its node.
+pub fn pause_alert(r: &PauseRecord, outcome: &str) -> Alert {
+    let short: String = r.agreement_id.chars().take(16).collect();
+    let who = match (&r.observer, &r.node) {
+        (Some(o), Some(n)) => format!("{o} (node {n}) reported"),
+        (Some(o), None) => format!("{o} reported"),
+        _ => "a publish found another statement:".to_string(),
+    };
+    Alert::error(format!("{who} {} for agreement {short}; {outcome}", why_name(r.why)))
+}
+
+/// Applies a `consumer-pause` reply to the record. `error_tries` counts
+/// this try. Retries only on exit 3, exit 1 `unknown` and exit 1 `error`
+/// (at most `lez::MAX_ERROR_TRIES`); anything else stops it with a red alert.
+pub fn apply_pause_reply(store: &dyn SetupStore, agreement_id: &str, reply: &ToolReply, error_tries: u32) -> (PauseNext, Option<Alert>) {
+    let Ok(Some(mut rec)) = store.pause_record(agreement_id) else {
+        return (PauseNext::Stopped, Some(Alert::error("a consumption pause ran without its recorded request")));
+    };
+    let next = if reply.lock_busy {
+        PauseNext::RetryError
+    } else {
+        match reply.stage {
+            LezStage::Applied | LezStage::AlreadyApplied => PauseNext::Applied,
+            LezStage::Submitted | LezStage::Included | LezStage::Dropped | LezStage::Transitional => PauseNext::Rerun,
+            LezStage::Unknown => PauseNext::RetryWhenSequencerOk,
+            LezStage::Error if error_tries < lez::MAX_ERROR_TRIES => PauseNext::RetryError,
+            _ => PauseNext::Stopped,
+        }
+    };
+    let alert = match next {
+        PauseNext::Applied => {
+            rec.state = PauseMark::Applied;
+            Some(pause_alert(&rec, "consumption is paused on LEZ; review it, then unpause or block the agreement in a terminal"))
+        }
+        PauseNext::Stopped => {
+            rec.state = PauseMark::Failed;
+            let what = match (reply.stage, reply.code_name.as_deref()) {
+                (_, Some(c)) => format!("the pause was refused ({c}); pause consumption by hand"),
+                (LezStage::Reverted, _) => "the pause was reverted on LEZ; pause consumption by hand".to_string(),
+                _ => "the pause could not be applied; pause consumption by hand".to_string(),
+            };
+            Some(pause_alert(&rec, &what))
+        }
+        _ => None,
+    };
+    if matches!(next, PauseNext::Applied | PauseNext::Stopped) {
+        if let Err(e) = store.save_pause_record(&rec) {
+            crate::diag!("the pause outcome could not be recorded: {e}");
+        }
+    }
+    (next, alert)
+}
+
+/// Runs a recorded pause to its end outside the lanes (tests, and a caller
+/// without lanes): `run` sends one try, `wait` waits before a retry.
+pub fn run_pause(
+    store: &dyn SetupStore,
+    agreement_id: &str,
+    mut run: impl FnMut() -> io::Result<ToolReply>,
+    mut wait: impl FnMut(PauseNext),
+    max_runs: u32,
+) -> (PauseNext, Vec<Alert>) {
+    let mut alerts = Vec::new();
+    let mut error_tries = 0;
+    for _ in 0..max_runs {
+        let reply = match run() {
+            Ok(r) => r,
+            Err(_) => lez::parse_reply(ReplyKind::Admin, None, false, ""),
+        };
+        if reply.stage == LezStage::Error && !reply.lock_busy {
+            error_tries += 1;
+        }
+        let (next, alert) = apply_pause_reply(store, agreement_id, &reply, error_tries);
+        alerts.extend(alert);
+        if matches!(next, PauseNext::Applied | PauseNext::Stopped) {
+            return (next, alerts);
+        }
+        wait(next);
+    }
+    (PauseNext::Rerun, alerts)
+}
+
+/// After a restart: the requests recorded but never read back. They are
+/// never sent again; each gets a warning so the operator checks `CFG`.
+pub fn pauses_after_restart(store: &dyn SetupStore) -> Vec<(PauseRecord, Alert)> {
+    store
+        .pause_records()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.state == PauseMark::Requested && r.sent)
+        .map(|r| {
+            let a = pause_alert(&r, "the pause was requested before the app restarted and is not sent again; check that consumption is paused on LEZ");
+            (r, a)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+    /// One fake-program test at a time: their many short processes would
+    /// otherwise load the machine under other modules' timing tests.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    thread_local!(static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    struct Held(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            HELD.with(|h| h.set(false));
+        }
+    }
+
+    const S: &str = "5555555555555555555555555555555555555555555555555555555555555555";
+    const T1: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const T2: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+    const AID: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    /// A scratch folder with a fake `xmr-lez-admin` that logs its argv and
+    /// PATH and replies from `replies/<cmd>.<n>` (first line the exit
+    /// status, the rest stdout), else exit 0 `applied` (`ok` for `show`).
+    struct Fake {
+        dir: PathBuf,
+        _one: Option<Held>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            // The first fake of a test takes the lock; later ones in the
+            // same test (same thread) share it. The first is dropped last.
+            let one = (!HELD.with(|h| h.get())).then(|| {
+                let g = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                HELD.with(|h| h.set(true));
+                Held(g)
+            });
+            let base = std::env::temp_dir().canonicalize().unwrap();
+            let dir = base.join(format!("xmr-p05-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join("bin")).unwrap();
+            fs::create_dir_all(dir.join("replies")).unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+D="{d}"
+cmd="$1"
+printf '%s\n' "$*" >> "$D/argv.log"
+printf '%s %s\n' "$cmd" "$PATH" >> "$D/path.log"
+n=0
+if [ -f "$D/n.$cmd" ]; then read n < "$D/n.$cmd"; fi
+n=$((n+1))
+echo $n > "$D/n.$cmd"
+f="$D/replies/$cmd.$n"
+if [ -f "$f" ]; then
+  {{ read code; while IFS= read -r line; do printf '%s\n' "$line"; done; }} < "$f"
+  exit $code
+fi
+if [ "$cmd" = show ]; then echo '{{"stage":"ok"}}'; exit 0; fi
+if [ "$cmd" = register-set ]; then echo '{{"stage":"applied","ledger":{{"appended":"/x","before_send":true}}}}'; exit 0; fi
+echo '{{"stage":"applied"}}'
+exit 0
+"#,
+                d = dir.display()
+            );
+            let p = dir.join("bin").join("xmr-lez-admin");
+            fs::write(&p, script).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            let dev = dir.join("data").join("dev");
+            fs::create_dir_all(&dev).unwrap();
+            fs::write(dev.join("setup.json"), json!({"mode": "dev", "deployment": {"observer_set_id": S, "set_epoch": 200}}).to_string()).unwrap();
+            Fake { dir, _one: one }
+        }
+
+        fn reply(&self, cmd: &str, n: u32, exit: i32, body: Value) {
+            fs::write(self.dir.join("replies").join(format!("{cmd}.{n}")), format!("{exit}\n{body}\n")).unwrap();
+        }
+
+        fn argv(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.join("argv.log")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+
+        fn cmds(&self) -> Vec<String> {
+            self.argv().iter().map(|l| l.split(' ').next().unwrap().to_owned()).collect()
+        }
+
+        /// The fake run in process (same log and replies as the script):
+        /// most tests use it, so they start no processes.
+        fn run(&self) -> AdminRun {
+            let dir = self.dir.clone();
+            let exec: AdminExec = std::sync::Arc::new(move |c: &ToolCommand| {
+                let args: Vec<String> = c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                let cmd = args[0].clone();
+                let append = |file: &str, line: String| {
+                    let mut t = fs::read_to_string(dir.join(file)).unwrap_or_default();
+                    t.push_str(&line);
+                    t.push('\n');
+                    fs::write(dir.join(file), t).unwrap();
+                };
+                append("argv.log", args.join(" "));
+                append("path.log", format!("{cmd} {}", c.env.vars().get("PATH").cloned().unwrap_or_default()));
+                let counter = dir.join(format!("n.{cmd}"));
+                let n: u32 = fs::read_to_string(&counter).ok().and_then(|t| t.trim().parse().ok()).unwrap_or(0) + 1;
+                fs::write(&counter, n.to_string()).unwrap();
+                if let Ok(t) = fs::read_to_string(dir.join("replies").join(format!("{cmd}.{n}"))) {
+                    let (code, body) = t.split_once('\n').unwrap();
+                    return (Some(code.trim().parse().unwrap()), body.to_owned());
+                }
+                let body = match cmd.as_str() {
+                    "show" => json!({"stage": "ok"}),
+                    "register-set" => json!({"stage": "applied", "ledger": {"appended": "/x", "before_send": true}}),
+                    _ => json!({"stage": "applied"}),
+                };
+                (Some(0), body.to_string())
+            });
+            AdminRun { exec: Some(exec), ..self.process_run() }
+        }
+
+        /// The fake as a real process (`/bin/sh` script).
+        fn process_run(&self) -> AdminRun {
+            AdminRun {
+                exec: None,
+                programs: self.dir.join("bin"),
+                alpha: self.dir.join("alpha"),
+                env: vec![("PATH".into(), "/usr/bin:/bin".into()), ("HOME".into(), self.dir.display().to_string()), ("SECRET".into(), "x".into())],
+                cargo: Some(PathBuf::from("/opt/cargo-home/bin/cargo")),
+                lez_bin: Some(self.dir.join("lezbin")),
+                stderr_log: None,
+                busy: BusyRetry { max_busy: 2, pause: Duration::from_millis(1) },
+            }
+        }
+
+        fn dev(&self) -> DevSetup {
+            DevSetup { dev: self.dir.join("data").join("dev"), base: 19000, lez_bin: self.dir.join("lezbin"), tmp: self.dir.join("tmp") }
+        }
+    }
+
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A host whose readback is set by the test, plus steps that ran and
+    /// exited 0 in the fake (so a rerun's readback holds).
+    #[derive(Default)]
+    struct Host {
+        rb: Mutex<Readback>,
+        events: Mutex<Vec<String>>,
+        vouched: Mutex<Option<u32>>,
+        taken: Mutex<Vec<u16>>,
+        cfg_reads: Mutex<Vec<Option<CfgRead>>>,
+    }
+
+    impl SetupHost for Host {
+        fn readback(&self, _mode: Mode, _set: &str) -> Readback {
+            let mut rb = self.rb.lock().unwrap().clone();
+            let mut reads = self.cfg_reads.lock().unwrap();
+            if !reads.is_empty() {
+                rb.cfg = Some(reads.remove(0));
+            }
+            rb
+        }
+        fn stop_sequencer(&self, home: &Path) -> Result<(), String> {
+            self.events.lock().unwrap().push(format!("stop {}", home.display()));
+            Ok(())
+        }
+        fn vouched(&self, _home: &Path) -> Option<u32> {
+            self.events.lock().unwrap().push("vouched".into());
+            *self.vouched.lock().unwrap()
+        }
+        fn listener(&self, port: u16) -> Option<Option<u32>> {
+            self.events.lock().unwrap().push(format!("listener {port}"));
+            self.taken.lock().unwrap().contains(&port).then_some(Some(4242))
+        }
+        fn wait_block(&self) {
+            self.events.lock().unwrap().push("wait".into());
+        }
+    }
+
+    /// fix-pilot, review-pilot H2: a host that records the admin commands'
+    /// process groups and begins the stop while the `stop_at`-th command runs.
+    struct StopHost {
+        inner: Host,
+        stop_at: usize,
+        events: Mutex<Vec<String>>,
+        stopping: std::sync::atomic::AtomicBool,
+    }
+
+    impl SetupHost for StopHost {
+        fn readback(&self, mode: Mode, set: &str) -> Readback {
+            self.inner.readback(mode, set)
+        }
+        fn stop_sequencer(&self, home: &Path) -> Result<(), String> {
+            self.inner.stop_sequencer(home)
+        }
+        fn vouched(&self, home: &Path) -> Option<u32> {
+            self.inner.vouched(home)
+        }
+        fn listener(&self, port: u16) -> Option<Option<u32>> {
+            self.inner.listener(port)
+        }
+        fn register_cli(&self, pgid: u32) -> bool {
+            let mut ev = self.events.lock().unwrap();
+            if self.stopping() {
+                ev.push(format!("refused {pgid}"));
+                return false;
+            }
+            assert!(crate::procs::alive(pgid), "registered while it runs");
+            ev.push(format!("register {pgid}"));
+            if ev.iter().filter(|e| e.starts_with("register")).count() == self.stop_at {
+                self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            true
+        }
+        fn unregister_cli(&self, pgid: u32) {
+            self.events.lock().unwrap().push(format!("unregister {pgid}"));
+        }
+        fn stopping(&self) -> bool {
+            self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[test]
+    fn setup_commands_are_registered_and_a_stop_ends_setup_without_a_failure() {
+        let f = Fake::new();
+        let host = StopHost { inner: Host::default(), stop_at: 2, events: Mutex::new(Vec::new()), stopping: Default::default() };
+        let store = MemoryStore::default();
+        let out = run_dev_setup(&f.dev(), &f.process_run(), &host, &store);
+        // The stop began during build-programs: nothing after it ran.
+        assert_eq!(f.cmds(), ["init", "build-programs"]);
+        assert_eq!((out.view.phase, out.view.step), (SetupPhase::NotStarted, Some(SetupStep::BuildPrograms)), "{out:?}");
+        assert!(out.view.detail.contains("resumes at the next start"));
+        // Each command's group was registered while it ran, then released.
+        let ev = host.events.lock().unwrap().clone();
+        assert_eq!(ev.len(), 4, "{ev:?}");
+        let (a, b) = (ev[0].strip_prefix("register ").unwrap(), ev[2].strip_prefix("register ").unwrap());
+        assert_eq!(ev, [format!("register {a}"), format!("unregister {a}"), format!("register {b}"), format!("unregister {b}")]);
+        // Not a failure: no retry used, the next start resumes build-programs.
+        let p = store.setup_progress(Mode::Dev).unwrap();
+        assert_eq!((p.done.clone(), p.failed, p.init_retried), (vec![SetupStep::Init], None, false));
+        // While stopping, no command starts at all.
+        let again = run_dev_setup(&f.dev(), &f.process_run(), &host, &store);
+        assert_eq!(again.view.phase, SetupPhase::NotStarted);
+        assert_eq!(f.cmds(), ["init", "build-programs"]);
+        // A registration refused by the stop kills the command's group.
+        let host = StopHost { inner: Host::default(), stop_at: usize::MAX, events: Mutex::new(Vec::new()), stopping: Default::default() };
+        let run = f.process_run();
+        host.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(run.run(vec![os("show")], Duration::from_secs(5), &host).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(f.cmds(), ["init", "build-programs"], "nothing started");
+    }
+
+    const DEV_CMDS: [&str; 8] =
+        ["init", "build-programs", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"];
+
+    fn holding_up_to(k: usize) -> Readback {
+        let steps = &SetupStep::ALL[..k];
+        Readback {
+            init: if steps.contains(&SetupStep::Init) { InitState::Complete } else { InitState::Absent },
+            built: steps.contains(&SetupStep::BuildPrograms),
+            deployed: steps.contains(&SetupStep::Deploy),
+            set_registered: Some(steps.contains(&SetupStep::RegisterSet)),
+            app_sets: Some(if steps.contains(&SetupStep::AllowSet) { vec![S.into()] } else { vec![] }),
+            cfg: Some(steps.contains(&SetupStep::ConsumerConfig).then(|| CfgRead {
+                allowed_sets: vec![S.into()],
+                min_threshold: 3,
+                max_amount: DEV_MAX_AMOUNT,
+                paused: true,
+            })),
+        }
+    }
+
+    #[test]
+    fn dev_runs_the_six_steps_in_order_with_build_root_and_cargo_first() {
+        let f = Fake::new();
+        let (host, store) = (Host::default(), MemoryStore::default());
+        let out = run_dev_setup(&f.dev(), &f.process_run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done, "{out:?}");
+        assert_eq!(f.cmds(), DEV_CMDS);
+        let argv = f.argv();
+        let root = f.dir.join("data/dev/lez").display().to_string();
+        for l in &argv {
+            assert!(l.contains(&format!("--deployment dev --root {root}")), "{l}");
+        }
+        assert!(argv[0].ends_with(&format!(
+            "--kind app-dev --port 19040 --block-interval 2s --policy development --bin-dir {}",
+            f.dir.join("lezbin").display()
+        )));
+        let br = f.dir.join("tmp").display().to_string();
+        assert!(argv[1].contains(&format!("--build-root {br}/xmr-pilot-build-")) && argv[1].ends_with("/src"), "{}", argv[1]);
+        assert!(argv[2].ends_with("--immutable"));
+        assert!(argv[3].ends_with(&format!("--observers {}", f.dir.join("data/dev/setup.json").display())));
+        assert!(argv[4].ends_with(&format!("--app-id {APP_ID} --set-id {S}")));
+        assert!(argv[5].ends_with(&format!("--app-id {APP_ID} --allowed-set {S} --min-threshold 3 --max-amount 10000000000000")));
+        assert!(argv[6].ends_with("--reason dev setup"));
+        // cargo's folder first on PATH (every command; build-programs needs it).
+        let paths = fs::read_to_string(f.dir.join("path.log")).unwrap();
+        assert!(paths.lines().all(|l| l.split(' ').nth(1) == Some("/opt/cargo-home/bin:/usr/bin:/bin")), "{paths}");
+        // The build root's parent is deleted afterwards.
+        assert!(fs::read_dir(f.dir.join("tmp")).map(|d| d.count() == 0).unwrap_or(true));
+        assert_eq!(out.ledger.as_deref(), Some("before_send"));
+        let p = store.setup_progress(Mode::Dev).unwrap();
+        assert_eq!(p.done, SetupStep::ALL.to_vec());
+        // The environment holds only the admin tool's names.
+        let env = f.run().tool_env();
+        assert!(env.vars().get("SECRET").is_none());
+        assert_eq!(env.vars().get("CARGO_HOME").unwrap(), &f.dir.join("alpha/.cargo-home").display().to_string());
+    }
+
+    #[test]
+    fn dev_resumes_from_each_step() {
+        for k in 0..SetupStep::ALL.len() {
+            let f = Fake::new();
+            let host = Host::default();
+            *host.rb.lock().unwrap() = holding_up_to(k);
+            let store = MemoryStore::default();
+            // The store recorded the steps before k (unpause and show hold by record).
+            let p = SetupProgress { done: SetupStep::ALL[..k].to_vec(), ..Default::default() };
+            store.save_setup_progress(Mode::Dev, &p).unwrap();
+            let out = run_dev_setup(&f.dev(), &f.run(), &host, &store);
+            assert_eq!(out.view.phase, SetupPhase::Done);
+            assert_eq!(f.cmds(), DEV_CMDS[k..].to_vec(), "resume from step {k}");
+        }
+    }
+
+    #[test]
+    fn a_step_whose_readback_holds_is_skipped_and_failures_resume_there() {
+        let f = Fake::new();
+        let host = Host::default();
+        // Init and deploy hold but the build does not: only what does not hold runs.
+        *host.rb.lock().unwrap() = Readback { init: InitState::Complete, deployed: true, ..holding_up_to(0) };
+        f.reply("allow-set", 1, 2, json!({"stage": "refused_locally", "code_name": "AllowListFull"}));
+        let store = MemoryStore::default();
+        let out = run_dev_setup(&f.dev(), &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Failed);
+        assert_eq!(out.view.step, Some(SetupStep::AllowSet));
+        assert_eq!(out.view.code_name.as_deref(), Some("AllowListFull"));
+        assert_eq!(f.cmds(), ["build-programs", "register-set", "allow-set"]);
+        let p = store.setup_progress(Mode::Dev).unwrap();
+        assert_eq!(p.failed, Some((SetupStep::AllowSet, Some("AllowListFull".into()))));
+        // lez_setup resumes at allow-set (register-set now holds).
+        let prev = host.rb.lock().unwrap().clone();
+        *host.rb.lock().unwrap() = Readback { built: true, set_registered: Some(true), ..prev };
+        let out = run_dev_setup(&f.dev(), &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done);
+        assert_eq!(f.cmds()[3..], ["allow-set", "consumer-config", "consumer-unpause", "show"]);
+        // A consumer-config whose readback holds is never sent again (S never twice), and
+        // consumer-unpause never runs again once recorded, even with CFG paused.
+        *host.rb.lock().unwrap() = holding_up_to(8);
+        let before = f.cmds().len();
+        assert_eq!(run_dev_setup(&f.dev(), &f.run(), &host, &store).view.phase, SetupPhase::Done);
+        assert_eq!(f.cmds().len(), before);
+        // Exit 3 reruns the step after a block.
+        let f = Fake::new();
+        f.reply("deploy", 1, 3, json!({"stage": "submitted", "tx": AID}));
+        let host = Host::default();
+        assert_eq!(run_dev_setup(&f.dev(), &f.run(), &host, &MemoryStore::default()).view.phase, SetupPhase::Done);
+        assert_eq!(f.cmds(), ["init", "build-programs", "deploy", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"]);
+        assert_eq!(host.events.lock().unwrap().as_slice(), ["wait"]);
+    }
+
+    fn make_partial_init(f: &Fake) -> DevSetup {
+        let d = f.dev();
+        fs::create_dir_all(d.dep_dir()).unwrap();
+        fs::create_dir_all(d.home()).unwrap();
+        fs::write(d.dep_dir().join("deployment.json"), json!({"init": {"complete": false}}).to_string()).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_failed_init_stops_checks_the_ports_deletes_and_retries_once() {
+        let f = Fake::new();
+        let d = make_partial_init(&f);
+        f.reply("init", 1, 1, json!({"stage": "error"}));
+        let (host, store) = (Host::default(), MemoryStore::default());
+        let out = run_dev_setup(&d, &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done, "{out:?}");
+        assert_eq!(f.cmds()[..2], ["init", "init"]);
+        let ev = host.events.lock().unwrap().clone();
+        assert_eq!(ev, [format!("stop {}", d.home().display()), "vouched".into(), "listener 19040".into(), "listener 19041".into()]);
+        assert!(!d.dep_dir().exists() && !d.secrets().exists());
+        assert!(store.setup_progress(Mode::Dev).unwrap().init_retried);
+
+        // A second failure needs reset_dev.
+        let f = Fake::new();
+        let d = f.dev();
+        f.reply("init", 1, 1, json!({"stage": "error"}));
+        f.reply("init", 2, 2, json!({"stage": "refused_locally", "code_name": "AlreadyInitialized"}));
+        let out = run_dev_setup(&d, &f.run(), &Host::default(), &MemoryStore::default());
+        assert_eq!(out.view.phase, SetupPhase::Failed);
+        assert!(out.view.detail.contains("reset dev"), "{}", out.view.detail);
+        assert_eq!(f.cmds(), ["init", "init"]);
+
+        // An incomplete init found on a resume is cleared the same way first.
+        let f = Fake::new();
+        let d = make_partial_init(&f);
+        let host = Host::default();
+        *host.rb.lock().unwrap() = Readback { init: InitState::Incomplete, ..Default::default() };
+        let store = MemoryStore::default();
+        let out = run_dev_setup(&d, &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done);
+        assert_eq!(f.cmds()[0], "init");
+        assert!(host.events.lock().unwrap()[0].starts_with("stop "));
+        assert!(!d.secrets().exists());
+    }
+
+    #[test]
+    fn ports_taken_and_not_vouched_delete_nothing() {
+        for (taken, vouched) in [(vec![19040], None), (vec![19041], None), (vec![], Some(777)), (vec![19040, 19041], Some(777))] {
+            let f = Fake::new();
+            let d = make_partial_init(&f);
+            f.reply("init", 1, 1, json!({"stage": "unknown", "sequencer": "down"}));
+            let host = Host::default();
+            *host.taken.lock().unwrap() = taken.clone();
+            *host.vouched.lock().unwrap() = vouched;
+            let out = run_dev_setup(&d, &f.run(), &host, &MemoryStore::default());
+            assert_eq!(out.view.phase, SetupPhase::Failed);
+            assert!(out.view.detail.contains("nothing was deleted"), "{}", out.view.detail);
+            if vouched.is_some() {
+                assert!(out.view.detail.contains("pid 777"));
+            } else {
+                assert!(out.view.detail.contains(&format!("port {}", taken[0])) && out.view.detail.contains("nothing vouches"));
+            }
+            assert!(d.dep_dir().join("deployment.json").exists() && d.home().exists(), "nothing deleted");
+            assert_eq!(f.cmds(), ["init"], "no second init");
+            assert!(host.events.lock().unwrap()[0].starts_with("stop "), "stop comes first");
+        }
+        // After register-set wrote its ledger line, a new init needs reset_dev.
+        let f = Fake::new();
+        let d = make_partial_init(&f);
+        fs::write(d.ledger(), "{\"set\":1}\n").unwrap();
+        f.reply("init", 1, 1, json!({"stage": "error"}));
+        let host = Host::default();
+        let out = run_dev_setup(&d, &f.run(), &host, &MemoryStore::default());
+        assert!(out.view.detail.contains("ledger") && out.view.detail.contains("nothing was deleted"));
+        assert!(d.home().exists());
+        assert!(host.events.lock().unwrap().is_empty(), "not even stopped");
+    }
+
+    // ----- stagenet -----
+
+    fn stagenet_file(f: &Fake, body: Value) -> StagenetSetup {
+        let dir = f.dir.join("data").join("stagenet");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("setup.json"), body.to_string()).unwrap();
+        StagenetSetup { data: f.dir.join("data"), observers_file: dir.join("setup.json") }
+    }
+
+    fn good_stagenet() -> Value {
+        json!({"mode": "stagenet", "deployment": {"observer_set_id": S, "set_epoch": 201, "threshold": 3}})
+    }
+
+    fn cfg(sets: &[&str]) -> CfgRead {
+        CfgRead { allowed_sets: sets.iter().map(|s| s.to_string()).collect(), min_threshold: 4, max_amount: 5_000_000, paused: true }
+    }
+
+    #[test]
+    fn stagenet_checks_its_setup_file_first() {
+        let f = Fake::new();
+        let st = stagenet_file(&f, good_stagenet());
+        assert_eq!(check_stagenet_file(&st.data, &st.observers_file).unwrap(), S);
+        let bad = |body: Value| {
+            let st = stagenet_file(&f, body);
+            check_stagenet_file(&st.data, &st.observers_file).unwrap_err()
+        };
+        assert!(bad(json!({"mode": "dev", "deployment": {"observer_set_id": S, "set_epoch": 201}})).contains("stagenet"));
+        assert!(bad(json!({"mode": "stagenet", "network": "regtest", "deployment": {"observer_set_id": S, "set_epoch": 201}})).contains("network"));
+        assert!(bad(json!({"mode": "stagenet", "deployment": {"observer_set_id": S, "set_epoch": 200}})).contains("201"));
+        assert!(bad(json!({"mode": "stagenet", "deployment": {"set_epoch": 201}})).contains("set id"));
+        // Another file (the dev one, a copy elsewhere) is refused before anything runs.
+        let st = stagenet_file(&f, good_stagenet());
+        let copy = f.dir.join("setup.json");
+        fs::copy(&st.observers_file, &copy).unwrap();
+        for file in [copy, f.dir.join("data/dev/setup.json")] {
+            let s = StagenetSetup { data: st.data.clone(), observers_file: file };
+            let out = run_stagenet_setup(&s, &f.run(), &Host::default(), &MemoryStore::default());
+            assert_eq!(out.view.phase, SetupPhase::Failed);
+            assert!(f.cmds().is_empty());
+        }
+    }
+
+    #[test]
+    fn stagenet_consumer_config_keeps_cfg_and_adds_s_once_with_expect() {
+        let f = Fake::new();
+        let st = stagenet_file(&f, good_stagenet());
+        let host = Host::default();
+        *host.rb.lock().unwrap() = Readback { set_registered: Some(false), app_sets: Some(vec![T1.into()]), cfg: Some(Some(cfg(&[T2, T1]))), ..Default::default() };
+        let store = MemoryStore::default();
+        let out = run_stagenet_setup(&st, &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done, "{out:?}");
+        assert_eq!(f.cmds(), ["register-set", "allow-set", "consumer-config"]);
+        let argv = f.argv();
+        for l in &argv {
+            assert!(l.contains("--deployment stagenet") && !l.contains("--root"), "{l}");
+        }
+        assert_eq!(
+            argv[2],
+            format!(
+                "consumer-config --deployment stagenet --app-id {APP_ID} --allowed-set {T2} --allowed-set {T1} --allowed-set {S} \
+                 --min-threshold 4 --max-amount 5000000 --expect-allowed-set {T2} {T1}"
+            )
+        );
+        // S already in CFG: never added twice (the builder), and the step is skipped.
+        let rest = stagenet_consumer_config_rest(Some(&cfg(&[S, T1])), S).unwrap();
+        assert_eq!(rest.iter().filter(|a| *a == S).count(), 2, "once in --allowed-set, once in --expect-allowed-set");
+        // Holds: nothing sent.
+        let f2 = Fake::new();
+        let st2 = stagenet_file(&f2, good_stagenet());
+        let host2 = Host::default();
+        *host2.rb.lock().unwrap() = Readback { set_registered: Some(true), app_sets: Some(vec![S.into()]), cfg: Some(Some(cfg(&[T1, S]))), ..Default::default() };
+        assert_eq!(run_stagenet_setup(&st2, &f2.run(), &host2, &MemoryStore::default()).view.phase, SetupPhase::Done);
+        assert!(f2.cmds().is_empty());
+        // Never on stagenet.
+        for c in NEVER_ON_STAGENET {
+            assert!(!stagenet_may_run(c, &[]));
+        }
+        assert!(!stagenet_may_run("consumer-config", &[os("--emergency")]));
+        assert!(stagenet_may_run("consumer-config", &rest));
+        // No CFG: refused, nothing sent.
+        assert!(stagenet_consumer_config_rest(None, S).is_err());
+    }
+
+    #[test]
+    fn allowed_set_changed_rereads_and_retries_once_with_an_alert() {
+        let f = Fake::new();
+        let st = stagenet_file(&f, good_stagenet());
+        f.reply("consumer-config", 1, 2, json!({"stage": "refused_locally", "code_name": "AllowedSetChanged"}));
+        let host = Host::default();
+        *host.rb.lock().unwrap() = Readback { set_registered: Some(true), app_sets: Some(vec![S.into()]), ..Default::default() };
+        // First read [T1]; the operator then dropped T1 for T2.
+        // (one read per step: register-set and allow-set read first.)
+        *host.cfg_reads.lock().unwrap() = vec![Some(cfg(&[T1])), Some(cfg(&[T1])), Some(cfg(&[T1])), Some(cfg(&[T2]))];
+        let store = MemoryStore::default();
+        let out = run_stagenet_setup(&st, &f.run(), &host, &store);
+        assert_eq!(out.view.phase, SetupPhase::Done, "{out:?}");
+        assert_eq!(f.cmds(), ["consumer-config", "consumer-config"]);
+        let argv = f.argv();
+        assert!(argv[0].ends_with(&format!("--allowed-set {T1} --allowed-set {S} --min-threshold 4 --max-amount 5000000 --expect-allowed-set {T1}")));
+        assert!(argv[1].ends_with(&format!("--allowed-set {T2} --allowed-set {S} --min-threshold 4 --max-amount 5000000 --expect-allowed-set {T2}")));
+        assert_eq!(out.alerts.len(), 1);
+        // Twice: stops, with a red alert, no third send.
+        let f = Fake::new();
+        let st = stagenet_file(&f, good_stagenet());
+        for n in 1..=3 {
+            f.reply("consumer-config", n, 2, json!({"stage": "refused_locally", "code_name": "AllowedSetChanged"}));
+        }
+        let host = Host::default();
+        *host.rb.lock().unwrap() = Readback { set_registered: Some(true), app_sets: Some(vec![S.into()]), cfg: Some(Some(cfg(&[T1]))), ..Default::default() };
+        let out = run_stagenet_setup(&st, &f.run(), &host, &MemoryStore::default());
+        assert_eq!(out.view.phase, SetupPhase::Failed);
+        assert_eq!(out.view.code_name.as_deref(), Some("AllowedSetChanged"));
+        assert_eq!(f.cmds().len(), 2);
+        assert_eq!(out.alerts.iter().filter(|a| a.level == crate::protocol::Level::Error).count(), 1);
+        // SetRegisteredElsewhere stops setup with its sentence.
+        let f = Fake::new();
+        let st = stagenet_file(&f, good_stagenet());
+        f.reply("register-set", 1, 2, json!({"stage": "refused_locally", "code_name": "SetRegisteredElsewhere"}));
+        let out = run_stagenet_setup(&st, &f.run(), &Host::default(), &MemoryStore::default());
+        assert_eq!(out.view.code_name.as_deref(), Some("SetRegisteredElsewhere"));
+        assert!(out.view.detail.contains("set epoch"));
+        assert_eq!(f.cmds(), ["register-set"]);
+    }
+
+    // ----- the pause rule -----
+
+    fn reply(exit: i32, body: Value) -> ToolReply {
+        lez::parse_reply(ReplyKind::Admin, Some(exit), false, &body.to_string())
+    }
+
+    #[test]
+    fn the_request_is_recorded_before_the_send_and_never_sent_twice() {
+        let f = Fake::new();
+        let store = MemoryStore::default();
+        // The record could not be saved: nothing to send.
+        *store.fail_saves.lock().unwrap() = true;
+        assert!(pause_job(&store, &f.run(), Mode::Dev, Some(Path::new("/r")), AID, PauseWhy::SuspectReorg, Some("observer-3"), None).is_none());
+        *store.fail_saves.lock().unwrap() = false;
+        let job = pause_job(&store, &f.run(), Mode::Dev, Some(Path::new("/r")), AID, PauseWhy::SuspectReorg, Some("observer-3"), Some("kernal")).unwrap();
+        assert_eq!(store.pause_record(AID).unwrap().unwrap().state, PauseMark::Requested, "recorded before the job exists");
+        let args: Vec<String> = job.command.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["consumer-pause", "--deployment", "dev", "--root", "/r", "--app-id", APP_ID, "--reason", "SUSPECT_REORG abcdef0123456789"]);
+        assert!(job.command.program.ends_with("xmr-lez-admin"));
+        // A second trigger, equivocation included, asks for nothing more.
+        assert!(pause_job(&store, &f.run(), Mode::Dev, None, AID, PauseWhy::Equivocation, Some("observer-1"), None).is_none());
+        // fix-pilot, review-pilot M5: a restart before the job was spawned:
+        // the request never left, so it is sent after the restart.
+        assert!(pauses_after_restart(&store).is_empty());
+        let never = pauses_never_sent(&store);
+        assert_eq!((never.len(), never[0].agreement_id.as_str(), never[0].why), (1, AID, PauseWhy::SuspectReorg));
+        // Recorded as sent just before the spawn: from then on it may have
+        // left, and is never sent again (an operator's unpause stands).
+        mark_pause_sent(&store, AID).unwrap();
+        assert!(store.pause_record(AID).unwrap().unwrap().sent);
+        assert!(pauses_never_sent(&store).is_empty());
+        // A record written before `sent` existed counts as sent.
+        let mut legacy = store.pause_record(AID).unwrap().unwrap().to_json();
+        legacy.as_object_mut().unwrap().remove("sent");
+        assert!(PauseRecord::from_json(&legacy).unwrap().sent);
+        // After a restart (a new process sees the same store): never re-sent, but warned.
+        let after = pauses_after_restart(&store);
+        assert_eq!(after.len(), 1);
+        assert!(after[0].1.text.contains("observer-3 (node kernal)") && after[0].1.text.contains("not sent again"));
+        assert!(!request_pause(&store, AID, PauseWhy::SuspectReorg, None, None).unwrap());
+        // Applied or failed records are never re-sent either.
+        for st in [PauseMark::Applied, PauseMark::Failed] {
+            let mut r = store.pause_record(AID).unwrap().unwrap();
+            r.state = st;
+            store.save_pause_record(&r).unwrap();
+            assert!(!request_pause(&store, AID, PauseWhy::SuspectReorg, None, None).unwrap());
+        }
+        // Equivocation triggers the same pause with its reason.
+        let other = "00".repeat(32);
+        let job = pause_job(&store, &f.run(), Mode::Stagenet, None, &other, PauseWhy::Equivocation, Some("observer-2"), Some("node-x")).unwrap();
+        let args: Vec<String> = job.command.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["consumer-pause", "--deployment", "stagenet", "--app-id", APP_ID, "--reason", "EQUIVOCATION 0000000000000000"]);
+        // Round trip of the record for pilot-state.json.
+        let r = store.pause_record(&other).unwrap().unwrap();
+        assert_eq!(PauseRecord::from_json(&r.to_json()), Some(r));
+        let p = SetupProgress { done: vec![SetupStep::Init], init_retried: true, failed: Some((SetupStep::Deploy, Some("NotBuilt".into()))), ledger: Some("before_send".into()) };
+        assert_eq!(SetupProgress::from_json(&p.to_json()), Some(p));
+    }
+
+    #[test]
+    fn retries_only_on_exit_3_unknown_and_error() {
+        let store = MemoryStore::default();
+        let id = |n: u8| format!("{:02x}", n).repeat(32);
+        // exit 3 (each open stage), unknown, error, then applied.
+        request_pause(&store, &id(1), PauseWhy::SuspectReorg, Some("observer-4"), Some("kernal")).unwrap();
+        let mut seq = vec![
+            reply(3, json!({"stage": "submitted"})),
+            reply(3, json!({"stage": "dropped"})),
+            reply(1, json!({"stage": "unknown", "sequencer": "unknown"})),
+            reply(1, json!({"stage": "error"})),
+            reply(0, json!({"stage": "applied"})),
+        ]
+        .into_iter();
+        let mut waits = Vec::new();
+        let (next, alerts) = run_pause(&store, &id(1), || Ok(seq.next().unwrap()), |n| waits.push(n), 20);
+        assert_eq!(next, PauseNext::Applied);
+        assert_eq!(waits, [PauseNext::Rerun, PauseNext::Rerun, PauseNext::RetryWhenSequencerOk, PauseNext::RetryError]);
+        assert_eq!(store.pause_record(&id(1)).unwrap().unwrap().state, PauseMark::Applied);
+        assert!(alerts[0].text.contains("observer-4 (node kernal)"));
+        // exit 2, reverted included, stops with a red alert and no retry.
+        for (n, r) in [
+            (2u8, reply(2, json!({"stage": "reverted"}))),
+            (3, reply(2, json!({"stage": "refused_locally", "code_name": "NotConfigured"}))),
+            (4, reply(2, json!({"stage": "refused_in_simulation", "code_name": "Paused"}))),
+            (5, reply(1, json!({"stage": "lez_error"}))),
+        ] {
+            request_pause(&store, &id(n), PauseWhy::Equivocation, Some("observer-1"), None).unwrap();
+            let mut calls = 0;
+            let (next, alerts) = run_pause(
+                &store,
+                &id(n),
+                || {
+                    calls += 1;
+                    Ok(r.clone())
+                },
+                |_| panic!("no retry"),
+                20,
+            );
+            assert_eq!((next, calls), (PauseNext::Stopped, 1));
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].level, crate::protocol::Level::Error);
+            assert!(alerts[0].text.contains("EQUIVOCATION") && alerts[0].text.contains("by hand"));
+            assert_eq!(store.pause_record(&id(n)).unwrap().unwrap().state, PauseMark::Failed);
+        }
+        // error is bounded: 3 tries, then stopped.
+        request_pause(&store, &id(6), PauseWhy::SuspectReorg, None, None).unwrap();
+        let mut calls = 0;
+        let (next, _) = run_pause(
+            &store,
+            &id(6),
+            || {
+                calls += 1;
+                Ok(reply(1, json!({"stage": "error"})))
+            },
+            |_| {},
+            20,
+        );
+        assert_eq!((next, calls), (PauseNext::Stopped, lez::MAX_ERROR_TRIES));
+    }
+
+    #[test]
+    fn a_pause_with_the_fake_admin_program() {
+        let f = Fake::new();
+        let store = MemoryStore::default();
+        f.reply("consumer-pause", 1, 3, json!({"stage": "included"}));
+        f.reply("consumer-pause", 2, 0, json!({"stage": "already_applied"}));
+        let job = pause_job(&store, &f.process_run(), Mode::Dev, Some(&f.dev().root()), AID, PauseWhy::SuspectReorg, Some("observer-5"), None).unwrap();
+        let (next, _) = run_pause(
+            &store,
+            AID,
+            || lez::run_with_lock_retry(&job.command, ReplyKind::Admin, BusyRetry::default()).map(|a| a.reply),
+            |_| {},
+            5,
+        );
+        assert_eq!(next, PauseNext::Applied);
+        assert_eq!(f.cmds(), ["consumer-pause", "consumer-pause"]);
+        assert!(f.argv()[0].ends_with("--reason SUSPECT_REORG abcdef0123456789"));
+    }
+}

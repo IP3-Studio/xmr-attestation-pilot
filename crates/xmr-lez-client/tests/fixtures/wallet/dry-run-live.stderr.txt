@@ -1,0 +1,4 @@
+
+thread 'main' (1) panicked at /src/lee/state_machine/core/src/program/mod.rs:772:57:
+message must decode from borsh: Custom { kind: InvalidData, error: "Unexpected variant tag: 255" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

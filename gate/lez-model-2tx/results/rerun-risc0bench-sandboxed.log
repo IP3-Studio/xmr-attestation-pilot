@@ -1,0 +1,12 @@
+vectors: <repo>/vectors/v1-alpha.json (format "xmr-attest-vectors/v1-alpha", generator "python-reference")
+native  0 approvals                                {"err":"BelowThreshold"} | []
+native  1 approval                                 {"err":"BelowThreshold"} | [{"observer_id":"observer-1","valid":true}]
+native  3 approvals                                {"ok":3} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":true}]
+native  4 approvals                                {"ok":4} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-3","valid":true},{"observer_id":"observer-4","valid":true},{"observer_id":"observer-5","valid":true}]
+native  5 approvals                                {"ok":5} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":true},{"observer_id":"observer-4","valid":true},{"observer_id":"observer-5","valid":true}]
+native  3 approvals, 3rd forged (s bit flipped)    {"err":"BadSignature"} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":false}]
+native  3 approvals, 3rd signs another hash        {"err":"BadSignature"} | [{"observer_id":"observer-1","valid":true},{"observer_id":"observer-2","valid":true},{"observer_id":"observer-3","valid":false}]
+
+== accelerated: $TMPDIR/risc0-bench-target/riscv-guest/guest-accel/riscv32im-risc0-zkvm-elf/release/xmr-gate-accel
+   ELF {"fits":true,"image_id":"7c94029d17bfd8f61ad8fc141bdb31762ed7466c6f5573272894ce7983cd1a72","limits":{"MAX_LOADABLE_MEMORY":4194304,"MAX_LOAD_SEGMENTS":8,"MAX_PROGRAM_SEGMENTS":20,"MAX_SEGMENT_DATA_LEN":98304},"loadable_memory_bytes":146924,"loader_segment_accounts_at_96KiB":3,"program_binary_bytes_with_v1compat_kernel":252664,"pt_load_segments":4,"user_elf_bytes":220240}
+Error: Operation not permitted (os error 1)
