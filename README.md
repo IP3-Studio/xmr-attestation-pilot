@@ -1,3 +1,5 @@
+<img src="basecamp/src/icons/icon.png" width="96" alt="XMR attestation pilot icon">
+
 # XMR attestation pilot (alpha)
 
 > **Disclaimer.** This is not an official Logos application or product. It is an experimental alpha for demonstration and research purposes only. It runs on Monero stagenet and a local, standalone LEZ sequencer and must not be used with real funds. It is provided "as is", without warranty of any kind, and gives no guarantee of security, correctness, availability or fitness for any purpose. It has not been audited. Use it at your own risk.
