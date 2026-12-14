@@ -18,9 +18,11 @@
 #   MANIFEST.json sha256s and lengths; image ids from the tool against
 #   MANIFEST.json and crates/xmr-lez-admin/src/expected_images.rs (the only
 #   trusted ids); the v2 marks; no /Users/<name> path; no /nix/store in load
-#   commands; the D18 size gates; on Linux the highest GLIBC_ <= 2.38, the
-#   floor of design Q7, with GLIBCXX_ recorded (RF M1); no rapidsnark symbols
-#   or libraries (R12). `--self-test` first tests the version comparison.
+#   commands; the D18 size gates; on Linux the highest GLIBC_ <= 2.39, the
+#   floor of design Q7 (R5-D1), with GLIBCXX_ recorded (RF M1); no
+#   rapidsnark symbols or libraries (R12). `--self-test` first tests the
+#   version comparison and the floor, and check 10's scan on recorded Linux
+#   ELF version info (7 fixtures, one made up).
 # $out also holds sha256s.txt (every shipped file after bundling, so the
 # "after" sha256 of the Monero programs, N04 F2), sizes.json, glibc.txt and
 # symbols.txt.

@@ -90,6 +90,34 @@ pub struct SetupProgress {
     pub failed: Option<(SetupStep, Option<String>)>,
     /// `register-set`'s ledger action (`before_send`, `already_listed`).
     pub ledger: Option<String>,
+    /// R5-D2: the first and the last cause of the failures of one step,
+    /// kept while that step keeps failing (across runs too) and dropped once
+    /// it reads back.
+    pub causes: Option<Causes>,
+}
+
+/// The causes of one step's failed attempts (R5-D2), each already scrubbed
+/// ([`admin_cause`]): the first, the last, and how many attempts failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Causes {
+    pub step: SetupStep,
+    pub first: String,
+    pub last: String,
+    pub attempts: u32,
+}
+
+impl Causes {
+    /// The clause a failure's detail ends with: one cause, or the first and
+    /// the last when they differ.
+    pub fn text(&self) -> String {
+        if self.attempts <= 1 {
+            format!("cause: {}", self.last)
+        } else if self.first == self.last {
+            format!("cause, the same in each of {} attempts: {}", self.attempts, self.last)
+        } else {
+            format!("first cause: {}; last cause, attempt {}: {}", self.first, self.attempts, self.last)
+        }
+    }
 }
 
 impl SetupProgress {
@@ -101,6 +129,31 @@ impl SetupProgress {
         if !self.has(step) {
             self.done.push(step);
         }
+        if self.causes.as_ref().is_some_and(|c| c.step == step) {
+            self.causes = None;
+        }
+    }
+
+    /// Records one failed attempt of `step` (R5-D2): diagged at once, the
+    /// first cause kept while the same step keeps failing, the last replaced.
+    fn note_failure(&mut self, mode: Mode, step: SetupStep, cause: &str) {
+        crate::diag!("LEZ setup: the {} {} attempt failed: {cause}", mode.name(), command_of(step));
+        match &mut self.causes {
+            Some(c) if c.step == step => {
+                c.last = cause.to_owned();
+                c.attempts = c.attempts.saturating_add(1);
+            }
+            _ => self.causes = Some(Causes { step, first: cause.to_owned(), last: cause.to_owned(), attempts: 1 }),
+        }
+    }
+
+    /// `detail`, followed by the causes of `step`'s failures, if any.
+    fn with_causes(&self, step: SetupStep, detail: impl Into<String>) -> String {
+        let detail = detail.into();
+        match &self.causes {
+            Some(c) if c.step == step => format!("{detail} ({})", c.text()),
+            _ => detail,
+        }
     }
 
     pub fn to_json(&self) -> Value {
@@ -109,6 +162,7 @@ impl SetupProgress {
             "init_retried": self.init_retried,
             "failed": self.failed.as_ref().map(|(s, c)| json!({"step": s.name(), "code_name": c})),
             "ledger": self.ledger,
+            "causes": self.causes.as_ref().map(|c| json!({"step": c.step.name(), "first": c.first, "last": c.last, "attempts": c.attempts})),
         })
     }
 
@@ -118,13 +172,161 @@ impl SetupProgress {
             Value::Null => None,
             f => Some((SetupStep::parse(f["step"].as_str()?)?, f["code_name"].as_str().map(str::to_owned))),
         };
+        // Older files have no causes; unreadable ones are dropped, never fatal.
+        let c = &v["causes"];
+        let causes = (|| {
+            Some(Causes {
+                step: SetupStep::parse(c["step"].as_str()?)?,
+                first: c["first"].as_str()?.to_owned(),
+                last: c["last"].as_str()?.to_owned(),
+                attempts: c["attempts"].as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(1),
+            })
+        })();
         Some(SetupProgress {
             done,
             init_retried: v["init_retried"].as_bool().unwrap_or(false),
             failed,
             ledger: v["ledger"].as_str().map(str::to_owned),
+            causes,
         })
     }
+}
+
+// ----- the cause of a failure (R5-D2) ------------------------------------------------------
+
+/// The most of a cause's parts kept: the tool's own text, and its stderr tail.
+const DETAIL_CHARS: usize = 170;
+const TAIL_CHARS: usize = 150;
+
+/// `s` cut to `n` characters, with "…" when cut.
+fn cut(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_owned()
+    } else {
+        s.chars().take(n.saturating_sub(1)).collect::<String>() + "…"
+    }
+}
+
+/// Words that never leave the pilot in a stderr line: a line that holds one
+/// (once its paths are scrubbed, so `/private/tmp` is no secret) is
+/// withheld whole.
+const SECRET_WORDS: [&str; 11] = [
+    "mnemonic",
+    "seed",
+    "secret",
+    "password",
+    "passphrase",
+    "private key",
+    "private_key",
+    "privkey",
+    "spend key",
+    "view key",
+    "recovery",
+];
+
+/// `s` without terminal escape sequences (`ESC [ … final byte`, and any
+/// other `ESC x` pair).
+fn strip_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        if it.next_if_eq(&'[').is_some() {
+            while let Some(x) = it.next() {
+                if ('@'..='~').contains(&x) {
+                    break;
+                }
+            }
+        } else {
+            it.next();
+        }
+    }
+    out
+}
+
+/// Every run of 64 or more hexadecimal digits becomes `<hex>`: a stderr
+/// line or a tool's text could hold a key.
+fn mask_long_hex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        out.push_str(if run.len() >= 64 { "<hex>" } else { run.as_str() });
+        run.clear();
+    };
+    for c in s.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// The last lines a tool wrote to stderr, safe to show (R5-D2: "a short
+/// stderr tail with no secret"): escape sequences removed; each line's long
+/// hex masked and the line scrubbed (no path, user name or address); a line
+/// that then holds a secret word withheld; the last three, cut. `None` when
+/// nothing is left.
+pub fn safe_stderr_tail(text: &str) -> Option<String> {
+    let lines: Vec<String> = strip_escapes(text)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            let line = crate::util::scrub(&mask_long_hex(l));
+            let lower = line.to_ascii_lowercase();
+            if SECRET_WORDS.iter().any(|w| lower.contains(w)) {
+                "(a line withheld)".to_owned()
+            } else {
+                line
+            }
+        })
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
+    (!tail.is_empty()).then(|| cut(&tail, TAIL_CHARS))
+}
+
+/// What one failed admin command says about itself (R5-D2), for the notice,
+/// state and diag: its exit status (or timeout or signal), its stage and
+/// code name when they say more than the exit, its own error text
+/// (`detail`, or `outcome.detail`), why its reply could not be read, and
+/// the tail of its stderr. Scrubbed, at most 240 characters.
+pub fn admin_cause(command: &str, reply: &ToolReply, stderr_tail: Option<&str>) -> String {
+    let mut s = format!("xmr-lez-admin {command} ");
+    match (reply.timed_out, reply.exit) {
+        (true, _) => s.push_str("timed out"),
+        (false, None) => s.push_str("was ended by a signal"),
+        (false, Some(c)) => s.push_str(&format!("exited {c}")),
+    }
+    let stage = reply.json["stage"].as_str().or(reply.json["outcome"]["stage"].as_str());
+    match (stage, &reply.code_name) {
+        (Some(st), Some(code)) => s.push_str(&format!(", {st} {code}")),
+        (Some(st), None) if st != "error" => s.push_str(&format!(", {st}")),
+        _ => {}
+    }
+    if reply.sequencer_bad {
+        if let Some(q) = reply.json["sequencer"].as_str() {
+            s.push_str(&format!(" (sequencer {q})"));
+        }
+    }
+    let detail = reply.json["detail"].as_str().or(reply.json["outcome"]["detail"].as_str()).map(str::trim).filter(|d| !d.is_empty());
+    match (detail, reply.malformed) {
+        (Some(d), _) => s.push_str(&format!(": {}", cut(&crate::util::scrub(&mask_long_hex(d)), DETAIL_CHARS))),
+        // A timeout or a signal is said above already.
+        (None, Some(why)) if !reply.timed_out && reply.exit.is_some() => s.push_str(&format!(" ({why})")),
+        _ => {}
+    }
+    if let Some(t) = stderr_tail.filter(|t| !t.is_empty()) {
+        s.push_str(&format!("; stderr: {t}"));
+    }
+    crate::util::scrub(&s)
 }
 
 /// The once-only pause of one agreement (`APP` section 4, reorg and
@@ -513,17 +715,31 @@ impl AdminRun {
     /// process's group is registered with `host` while it runs (review-pilot
     /// H2); none starts once the stack is stopping.
     pub fn run(&self, args: Vec<OsString>, timeout: Duration, host: &dyn SetupHost) -> io::Result<(ToolReply, Option<i32>, String)> {
+        self.run_with_stderr(args, timeout, host).map(|(reply, exit, stdout, _)| (reply, exit, stdout))
+    }
+
+    /// [`AdminRun::run`], plus what the counted try wrote to its stderr log,
+    /// made safe to show ([`safe_stderr_tail`]; R5-D2). `None` without a log,
+    /// in process, or when it wrote nothing.
+    pub fn run_with_stderr(
+        &self,
+        args: Vec<OsString>,
+        timeout: Duration,
+        host: &dyn SetupHost,
+    ) -> io::Result<(ToolReply, Option<i32>, String, Option<String>)> {
         let stopping = || io::Error::new(io::ErrorKind::Interrupted, "the stack is stopping");
         if host.stopping() {
             return Err(stopping());
         }
         if let Some(exec) = &self.exec {
             let (exit, stdout) = exec(&self.command(args, timeout));
-            return Ok((lez::parse_reply(ReplyKind::Admin, exit, false, &stdout), exit, stdout));
+            return Ok((lez::parse_reply(ReplyKind::Admin, exit, false, &stdout), exit, stdout, None));
         }
         let cmd = self.command(args, timeout);
         let mut busy = 0;
         loop {
+            // Where this try's stderr starts in the shared log.
+            let from = self.stderr_log.as_deref().and_then(|l| fs::metadata(l).ok()).map_or(0, |m| m.len());
             let mut running = lez::spawn(&cmd)?;
             let pgid = u32::try_from(running.pgid()).unwrap_or(0);
             if !host.register_cli(pgid) {
@@ -544,9 +760,24 @@ impl AdminRun {
                 // the step, and not a used retry.
                 return Err(stopping());
             }
-            return Ok((reply, output.exit, output.stdout().to_owned()));
+            let tail = self.stderr_log.as_deref().and_then(|l| stderr_since(l, from)).and_then(|t| safe_stderr_tail(&t));
+            return Ok((reply, output.exit, output.stdout().to_owned(), tail));
         }
     }
+}
+
+/// What `log` gained from byte `from` on (at most its last 4 KiB), as text.
+fn stderr_since(log: &Path, from: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = fs::File::open(log).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len <= from {
+        return None;
+    }
+    f.seek(SeekFrom::Start(from.max(len.saturating_sub(4096)))).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn os(s: &str) -> OsString {
@@ -580,8 +811,9 @@ impl SetupOutcome {
 /// How one step's command ended.
 enum StepEnd {
     Ok(ToolReply, String),
-    Failed(ToolReply),
-    /// Still open after the reruns, or the tool did not start.
+    /// The reply, and its cause ([`admin_cause`]; R5-D2).
+    Failed(ToolReply, String),
+    /// Still open after the reruns, or the tool did not start: the cause.
     Stuck(String),
     /// The stack is stopping (review-pilot H2): nothing is recorded as
     /// failed, and the next start resumes the step.
@@ -614,10 +846,16 @@ fn run_step(run: &AdminRun, host: &dyn SetupHost, step: SetupStep, args: &[OsStr
             return StepEnd::Stopped;
         }
         ran.push(command_of(step).to_owned());
-        let (reply, exit, stdout) = match run.run(args.to_vec(), timeout, host) {
+        let (reply, exit, stdout, tail) = match run.run_with_stderr(args.to_vec(), timeout, host) {
             Ok(r) => r,
             Err(_) if host.stopping() => return StepEnd::Stopped,
-            Err(e) => return StepEnd::Stuck(format!("xmr-lez-admin did not start ({})", e.kind())),
+            Err(e) => {
+                return StepEnd::Stuck(crate::util::scrub(&format!("xmr-lez-admin did not start ({}: {e})", e.kind())));
+            }
+        };
+        let failed = |reply: ToolReply| {
+            let cause = admin_cause(command_of(step), &reply, tail.as_deref());
+            StepEnd::Failed(reply, cause)
         };
         if step == SetupStep::Show {
             if show_ok(exit, &stdout) {
@@ -626,12 +864,12 @@ fn run_step(run: &AdminRun, host: &dyn SetupHost, step: SetupStep, args: &[OsStr
             if exit == Some(3) {
                 continue;
             }
-            return StepEnd::Failed(reply);
+            return failed(reply);
         }
         match lez::exit_class(reply.stage) {
             Some(0) if matches!(reply.stage, LezStage::Applied | LezStage::AlreadyApplied) => return StepEnd::Ok(reply, stdout),
             Some(3) => continue,
-            _ => return StepEnd::Failed(reply),
+            _ => return failed(reply),
         }
     }
     StepEnd::Stuck(format!("{} is still open on LEZ; lez_setup resumes it", command_of(step)))
@@ -649,7 +887,9 @@ fn ledger_of(stdout: &str) -> Option<String> {
     }
 }
 
-fn step_failed(out: SetupOutcome, step: SetupStep, r: &ToolReply) -> SetupOutcome {
+/// A failed step's outcome: the pilot's own sentence, then the causes the
+/// progress holds for that step (R5-D2).
+fn step_failed(out: SetupOutcome, step: SetupStep, r: &ToolReply, p: &SetupProgress) -> SetupOutcome {
     let name = command_of(step);
     let detail = match (r.stage, r.code_name.as_deref()) {
         (_, Some(_)) => format!("{name} was refused: {}", crate::wording::lez_refusal_words(r.code_name.as_deref(), None)),
@@ -657,7 +897,7 @@ fn step_failed(out: SetupOutcome, step: SetupStep, r: &ToolReply) -> SetupOutcom
         (LezStage::Reverted, _) => format!("{name} was reverted on LEZ"),
         _ => format!("{name} failed ({})", r.stage.name()),
     };
-    out.fail(Some(step), r.code_name.clone(), detail)
+    out.fail(Some(step), r.code_name.clone(), p.with_causes(step, detail))
 }
 
 // ----- the install's own chains (dev and stagenet) ---------------------------------------
@@ -847,7 +1087,7 @@ pub fn clear_failed_init(chain: &Chain, host: &dyn SetupHost) -> Result<(), Stri
     }
     let home = chain.home();
     if let Err(e) = host.stop_sequencer(&home) {
-        crate::diag!("before the init retry: {e}");
+        stop_diag(&home, &format!("before the {m} LEZ init retry"), &e);
     }
     if let Some(pid) = host.vouched(&home) {
         return refuse(format!("its sequencer (pid {pid}) is still running"));
@@ -866,6 +1106,18 @@ pub fn clear_failed_init(chain: &Chain, host: &dyn SetupHost) -> Result<(), Stri
     Ok(())
 }
 
+/// The diag of a sequencer stop that failed around a failed `init`. CI2
+/// (F2): a home that was never set up has no sequencer, and "the stop
+/// failed … no lez_standalone.json" there sent readers after the wrong
+/// error, so it says so instead.
+fn stop_diag(home: &Path, when: &str, e: &str) {
+    if home.join(xmr_lez_standalone::STATE_FILE).is_file() {
+        crate::diag!("{when}: {e}");
+    } else {
+        crate::diag!("{when}: no sequencer to stop (its home was never set up)");
+    }
+}
+
 /// How a chain is set up again from scratch: dev has `reset_dev`; stagenet
 /// has no reset in 0.2.0 (design Q5), because its wallets can hold coins.
 fn again_words(mode: Mode) -> &'static str {
@@ -877,6 +1129,14 @@ fn again_words(mode: Mode) -> &'static str {
 
 fn save(store: &dyn SetupStore, mode: Mode, p: &SetupProgress) -> Result<(), String> {
     store.save_setup_progress(mode, p)
+}
+
+/// Records a failed or stuck attempt's cause (diagged, and kept as the
+/// first or last; R5-D2). Other ends record nothing.
+fn note_end(p: &mut SetupProgress, mode: Mode, step: SetupStep, end: &StepEnd) {
+    if let StepEnd::Failed(_, cause) | StepEnd::Stuck(cause) = end {
+        p.note_failure(mode, step, cause);
+    }
 }
 
 /// Runs or resumes a chain's setup (`APP` section 4, design 1.2): every
@@ -899,7 +1159,7 @@ pub fn run_chain_setup(chain: &Chain, set_id: &str, run: &AdminRun, host: &dyn S
     // process its start recorded as spawned.
     let stop_after_failed_init = || {
         if let Err(e) = host.stop_sequencer(&chain.home()) {
-            crate::diag!("after the failed {} LEZ init: {e}", mode.name());
+            stop_diag(&chain.home(), &format!("after the failed {} LEZ init", mode.name()), &e);
         }
     };
     for step in SetupStep::ALL {
@@ -920,10 +1180,10 @@ pub fn run_chain_setup(chain: &Chain, set_id: &str, run: &AdminRun, host: &dyn S
             // A crash or failure left an incomplete init: clear it first.
             if p.init_retried {
                 stop_after_failed_init();
-                return out.fail(Some(step), Some("InitIncomplete".into()), twice());
+                return out.fail(Some(step), Some("InitIncomplete".into()), p.with_causes(step, twice()));
             }
             if let Err(e) = clear_failed_init(chain, host) {
-                return out.fail(Some(step), Some("InitIncomplete".into()), e);
+                return out.fail(Some(step), Some("InitIncomplete".into()), p.with_causes(step, e));
             }
             p.init_retried = true;
             if let Err(e) = save(store, mode, &p) {
@@ -947,27 +1207,29 @@ pub fn run_chain_setup(chain: &Chain, set_id: &str, run: &AdminRun, host: &dyn S
             // Each try reads the chain's interval afresh: `init` records it.
             let timeout = chain.step_timeout(step);
             let mut end = run_step(run, host, step, &args, timeout, &mut out.ran);
-            if step == SetupStep::Init && matches!(end, StepEnd::Failed(_)) {
+            note_end(&mut p, mode, step, &end);
+            if step == SetupStep::Init && matches!(end, StepEnd::Failed(..)) {
                 if p.init_retried {
-                    let code = if let StepEnd::Failed(r) = &end { r.code_name.clone() } else { None };
+                    let code = if let StepEnd::Failed(r, _) = &end { r.code_name.clone() } else { None };
                     p.failed = Some((step, code.clone()));
                     let _ = save(store, mode, &p);
                     stop_after_failed_init();
-                    return out.fail(Some(step), code, twice());
+                    return out.fail(Some(step), code, p.with_causes(step, twice()));
                 }
                 if let Err(e) = clear_failed_init(chain, host) {
                     p.failed = Some((step, Some("InitIncomplete".into())));
                     let _ = save(store, mode, &p);
-                    return out.fail(Some(step), Some("InitIncomplete".into()), e);
+                    return out.fail(Some(step), Some("InitIncomplete".into()), p.with_causes(step, e));
                 }
                 p.init_retried = true;
                 if let Err(e) = save(store, mode, &p) {
                     return out.fail(Some(step), None, e);
                 }
                 end = run_step(run, host, step, &args, chain.step_timeout(step), &mut out.ran);
+                note_end(&mut p, mode, step, &end);
             }
             match &end {
-                StepEnd::Failed(r) if step == SetupStep::ConsumerConfig && r.code_name.as_deref() == Some("AllowedSetChanged") && !retried_cas => {
+                StepEnd::Failed(r, _) if step == SetupStep::ConsumerConfig && r.code_name.as_deref() == Some("AllowedSetChanged") && !retried_cas => {
                     retried_cas = true;
                     out.alerts.push(Alert::warning(
                         "the consumer's allowed sets changed on LEZ while the app added this set; the app read them again and retried once",
@@ -998,12 +1260,12 @@ pub fn run_chain_setup(chain: &Chain, set_id: &str, run: &AdminRun, host: &dyn S
                     return out.fail(Some(step), None, e);
                 }
             }
-            Some(StepEnd::Failed(r)) => {
+            Some(StepEnd::Failed(r, _)) => {
                 p.failed = Some((step, r.code_name.clone()));
                 let _ = save(store, mode, &p);
                 if step == SetupStep::Init {
                     stop_after_failed_init();
-                    return out.fail(Some(step), r.code_name.clone(), twice());
+                    return out.fail(Some(step), r.code_name.clone(), p.with_causes(step, twice()));
                 }
                 if r.code_name.as_deref() == Some("AllowedSetChanged") {
                     out.alerts.push(Alert::error("the consumer's allowed sets changed on LEZ again; the app stopped and changed nothing"));
@@ -1012,15 +1274,21 @@ pub fn run_chain_setup(chain: &Chain, set_id: &str, run: &AdminRun, host: &dyn S
                     return out.fail(
                         Some(step),
                         r.code_name.clone(),
-                        "this observer set is registered on another LEZ zone; only new observers (a new set epoch) get past it",
+                        p.with_causes(step, "this observer set is registered on another LEZ zone; only new observers (a new set epoch) get past it"),
                     );
                 }
-                return step_failed(out, step, &r);
+                return step_failed(out, step, &r, &p);
             }
             Some(StepEnd::Stuck(why)) => {
                 p.failed = Some((step, None));
                 let _ = save(store, mode, &p);
-                return out.fail(Some(step), None, why);
+                // One attempt: its cause is the detail; more: the first and
+                // the last (R5-D2).
+                let detail = match &p.causes {
+                    Some(c) if c.step == step && c.attempts > 1 => p.with_causes(step, format!("{} did not finish", command_of(step))),
+                    _ => why,
+                };
+                return out.fail(Some(step), None, detail);
             }
         }
     }
@@ -1863,6 +2131,147 @@ exit 0
         assert!(!d.secrets().exists());
     }
 
+    // ----- R5-D2: a failure shows its cause -----
+
+    /// CI2's F2 reply, as the admin prints it on Linux, gives a cause with
+    /// the exit status and the tool's own text, scrubbed; a reply that could
+    /// not be read says why, and a signal or timeout says so.
+    #[test]
+    fn admin_cause_carries_the_exit_and_the_tools_own_text() {
+        let ci2 = json!({"command": "init", "deployment": "dev", "stage": "error",
+            "detail": "--root /tmp/xmr-e2e-data.Ab12/dev/lez: resolves to /tmp/xmr-e2e-data.Ab12/dev/lez, not under $TMPDIR"});
+        let r = lez::parse_reply(ReplyKind::Admin, Some(1), false, &ci2.to_string());
+        let c = admin_cause("init", &r, None);
+        assert!(c.starts_with("xmr-lez-admin init exited 1: --root "), "{c}");
+        assert!(c.ends_with("not under $TMPDIR"), "{c}");
+        assert!(!c.contains("/tmp/"), "paths are scrubbed: {c}");
+        // A refusal names its stage and code; an unknown sequencer says so.
+        let r = lez::parse_reply(ReplyKind::Admin, Some(2), false, &json!({"stage": "refused_locally", "code_name": "AlreadyInitialized", "detail": "d exists"}).to_string());
+        assert_eq!(admin_cause("init", &r, None), "xmr-lez-admin init exited 2, refused_locally AlreadyInitialized: d exists");
+        let r = lez::parse_reply(ReplyKind::Admin, Some(1), false, &json!({"stage": "unknown", "sequencer": "down", "detail": "no pid"}).to_string());
+        assert_eq!(admin_cause("deploy", &r, None), "xmr-lez-admin deploy exited 1, unknown (sequencer down): no pid");
+        // A panic: no JSON, the exit status and the stderr tail.
+        let r = lez::parse_reply(ReplyKind::Admin, Some(101), false, "");
+        let c = admin_cause("init", &r, Some("thread 'main' panicked at src/setup.rs:9:5"));
+        assert_eq!(c, "xmr-lez-admin init exited 101 (no JSON object on stdout); stderr: thread 'main' panicked at src/setup.rs:9:5");
+        assert_eq!(admin_cause("init", &lez::parse_reply(ReplyKind::Admin, None, false, ""), None), "xmr-lez-admin init was ended by a signal");
+        assert_eq!(admin_cause("init", &lez::parse_reply(ReplyKind::Admin, None, true, ""), None), "xmr-lez-admin init timed out");
+        // An outcome's detail (the admin's sending commands) is read too; a
+        // long text is cut, and the whole stays within scrub's 240.
+        let long = "l".repeat(400);
+        let r = lez::parse_reply(ReplyKind::Admin, Some(1), false, &json!({"stage": "error", "outcome": {"detail": long}}).to_string());
+        let c = admin_cause("register-set", &r, Some(&"O".repeat(400)));
+        assert!(c.starts_with("xmr-lez-admin register-set exited 1: lll") && c.contains("…; stderr: OOO") && c.chars().count() <= 240, "{c}");
+        // A key-length hex run in the tool's text is masked.
+        let r = lez::parse_reply(ReplyKind::Admin, Some(1), false, &json!({"stage": "error", "detail": format!("bad key {}", "ab".repeat(32))}).to_string());
+        assert_eq!(admin_cause("init", &r, None), "xmr-lez-admin init exited 1: bad key <hex>");
+    }
+
+    /// "A short stderr tail with no secret": escapes go, a line with a secret
+    /// word is withheld, long hex is masked, paths are scrubbed, three lines.
+    #[test]
+    fn the_stderr_tail_is_short_and_holds_no_secret() {
+        let text = "first line\n\n second line \n\u{1b}[31mthread 'main' panicked at /srv/l1-build/x.rs:1\u{1b}[0m\nyour mnemonic: abandon abandon\nkey 00".to_owned()
+            + &"ab".repeat(33)
+            + " done\n";
+        let t = safe_stderr_tail(&text).unwrap();
+        assert_eq!(t, "thread 'main' panicked at <path> | (a line withheld) | key <hex> done");
+        assert!(!t.contains("abandon") && !t.contains('\u{1b}') && !t.contains("/srv/"));
+        assert_eq!(safe_stderr_tail(" \n\n"), None);
+        assert!(safe_stderr_tail(&"z".repeat(1000)).unwrap().chars().count() <= TAIL_CHARS);
+        for w in ["Seed", "PASSWORD", "private key", "spend key"] {
+            assert_eq!(safe_stderr_tail(&format!("the {w} is x")).unwrap(), "(a line withheld)", "{w}");
+        }
+        // A path is no secret: macOS's /private/tmp is scrubbed, not withheld.
+        assert_eq!(safe_stderr_tail("cannot open /private/tmp/x/y: denied").unwrap(), "cannot open <path>: denied");
+    }
+
+    /// A fake admin as a real process that writes stderr and fails `init`
+    /// with a different text each time (`attempt N`).
+    fn failing_admin(f: &Fake) -> AdminRun {
+        let d = f.dir.display();
+        let script = format!(
+            r#"#!/bin/sh
+n=0
+if [ -f "{d}/n.fail" ]; then read n < "{d}/n.fail"; fi
+n=$((n+1)); echo $n > "{d}/n.fail"
+printf '%s\n' "$1" >> "{d}/argv.log"
+echo "an early line" >&2
+echo "the wallet seed is abandon abandon" >&2
+printf '\033[31mthread main panicked at {d}/src/x.rs:1: attempt %s\033[0m\n' "$n" >&2
+printf '{{"command":"%s","stage":"error","detail":"--root {d}/data/dev/lez: resolves to {d}/data/dev/lez, not under $TMPDIR (attempt %s)"}}\n' "$1" "$n"
+exit 1
+"#
+        );
+        let p = f.dir.join("bin").join("xmr-lez-admin");
+        fs::write(&p, script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        AdminRun { stderr_log: Some(f.dir.join("logs").join("xmr-lez-admin.log")), ..f.process_run() }
+    }
+
+    /// R5-D2 (CI2 F2): a failed init's notice and state detail carry the
+    /// admin's own text and a stderr tail, for the first and the last
+    /// attempt; the causes persist, so a later run that fails again keeps
+    /// the first and shows the newest; a done setup drops them.
+    #[test]
+    fn a_failed_init_shows_its_first_and_last_cause() {
+        let f = Fake::new();
+        let d = f.dev();
+        let run = failing_admin(&f);
+        let store = MemoryStore::default();
+        let out = run_dev_setup(&d, &run, &Host::default(), &store);
+        assert_eq!((out.view.phase, out.view.step), (SetupPhase::Failed, Some(SetupStep::Init)), "{out:?}");
+        let detail = &out.view.detail;
+        assert!(detail.starts_with("the dev LEZ init failed twice; reset dev to set it up again (first cause: xmr-lez-admin init exited 1: --root "), "{detail}");
+        assert!(detail.contains("not under $TMPDIR (attempt 1); stderr: an early line | (a line withheld) | thread main panicked at"), "{detail}");
+        assert!(detail.contains("; last cause, attempt 2: xmr-lez-admin init exited 1: ") && detail.contains("(attempt 2); stderr: "), "{detail}");
+        assert!(!detail.contains("abandon") && !detail.contains(&f.dir.display().to_string()) && !detail.contains('\u{1b}'), "{detail}");
+        // Each try's tail is its own: the second does not repeat the first's lines.
+        let last = detail.split("; last cause").nth(1).unwrap();
+        assert!(last.contains("attempt 2") && !last.contains("attempt 1"), "{last}");
+        let p = store.setup_progress(Mode::Dev).unwrap();
+        let c = p.causes.clone().unwrap();
+        assert_eq!((c.step, c.attempts), (SetupStep::Init, 2));
+        assert!(c.first.contains("(attempt 1)") && c.last.contains("(attempt 2)"));
+        // The engine's notice is "LEZ setup stopped: <detail>.", scrubbed: the
+        // first cause fits in it.
+        let notice = crate::protocol::notice(crate::protocol::Level::Error, &format!("LEZ setup stopped: {detail}."));
+        assert!(notice["text"].as_str().unwrap().contains("first cause: xmr-lez-admin init exited 1"), "{notice}");
+
+        // The next start: init is tried once more (nothing was left), fails
+        // again; the first cause stays, the last is the newest.
+        let out = run_dev_setup(&d, &run, &Host::default(), &store);
+        assert_eq!(out.view.phase, SetupPhase::Failed);
+        assert!(out.view.detail.contains("(attempt 1)") && out.view.detail.contains("last cause, attempt 3:") && out.view.detail.contains("(attempt 3)"), "{}", out.view.detail);
+
+        // A setup that then gets through drops the causes.
+        let f2 = Fake::new();
+        let mut p = store.setup_progress(Mode::Dev).unwrap();
+        p.init_retried = false;
+        let store2 = MemoryStore::default();
+        store2.save_setup_progress(Mode::Dev, &p).unwrap();
+        let out = run_dev_setup(&f2.dev(), &f2.run(), &Host::default(), &store2);
+        assert_eq!(out.view.phase, SetupPhase::Done, "{out:?}");
+        assert_eq!(store2.setup_progress(Mode::Dev).unwrap().causes, None);
+    }
+
+    /// A later step's failure carries its cause too, and a tool that does not
+    /// start says why.
+    #[test]
+    fn a_failed_step_and_a_missing_tool_show_their_cause() {
+        let f = Fake::new();
+        f.reply("deploy", 1, 2, json!({"stage": "refused_locally", "code_name": "NotBuilt", "detail": "install-programs first"}));
+        let out = run_dev_setup(&f.dev(), &f.run(), &Host::default(), &MemoryStore::default());
+        assert_eq!((out.view.phase, out.view.step), (SetupPhase::Failed, Some(SetupStep::Deploy)));
+        assert!(out.view.detail.ends_with("(cause: xmr-lez-admin deploy exited 2, refused_locally NotBuilt: install-programs first)"), "{}", out.view.detail);
+
+        let f = Fake::new();
+        let run = AdminRun { programs: f.dir.join("no-such-bin"), ..f.process_run() };
+        let out = run_dev_setup(&f.dev(), &run, &Host::default(), &MemoryStore::default());
+        assert_eq!((out.view.phase, out.view.step), (SetupPhase::Failed, Some(SetupStep::Init)));
+        assert!(out.view.detail.starts_with("xmr-lez-admin did not start (") && out.view.detail.contains("No such file"), "{}", out.view.detail);
+    }
+
     #[test]
     fn ports_taken_and_not_vouched_delete_nothing() {
         for (taken, vouched) in [(vec![19040], None), (vec![19041], None), (vec![], Some(777)), (vec![19040, 19041], Some(777))] {
@@ -2166,8 +2575,20 @@ exit 0
         // Round trip of the record for pilot-state.json.
         let r = store.pause_record(&other).unwrap().unwrap();
         assert_eq!(PauseRecord::from_json(&r.to_json()), Some(r));
-        let p = SetupProgress { done: vec![SetupStep::Init], init_retried: true, failed: Some((SetupStep::Deploy, Some("NotBuilt".into()))), ledger: Some("before_send".into()) };
-        assert_eq!(SetupProgress::from_json(&p.to_json()), Some(p));
+        let mut p = SetupProgress {
+            done: vec![SetupStep::Init],
+            init_retried: true,
+            failed: Some((SetupStep::Deploy, Some("NotBuilt".into()))),
+            ledger: Some("before_send".into()),
+            causes: None,
+        };
+        assert_eq!(SetupProgress::from_json(&p.to_json()), Some(p.clone()));
+        // R5-D2: the causes persist too; a file from before them reads as none.
+        p.causes = Some(Causes { step: SetupStep::Deploy, first: "a".into(), last: "b".into(), attempts: 3 });
+        assert_eq!(SetupProgress::from_json(&p.to_json()), Some(p.clone()));
+        let mut old = p.to_json();
+        old.as_object_mut().unwrap().remove("causes");
+        assert_eq!(SetupProgress::from_json(&old).unwrap().causes, None);
     }
 
     #[test]

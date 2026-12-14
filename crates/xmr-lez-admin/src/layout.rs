@@ -198,12 +198,16 @@ pub fn check_name(name: &str) -> Result<(), Fail> {
 
 /// The temporary folders a throwaway root may lie in. `$TMPDIR` differs
 /// inside and outside Claude Code's sandbox (`/private/tmp/…` and
-/// `/private/var/folders/…`), so both are accepted.
+/// `/private/var/folders/…`), so both are accepted. On Linux `/tmp` is no
+/// link into `/private`: it is listed itself, or a root under it is refused
+/// whenever `TMPDIR` is another folder (CI2 F2: e2e's data under `/tmp`,
+/// its `TMPDIR` its own). The pilot takes the same folders (APP 3).
 pub fn temp_roots() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(t) = std::env::temp_dir().canonicalize() {
         v.push(t);
     }
+    v.push(PathBuf::from("/tmp"));
     v.push(PathBuf::from("/private/tmp"));
     v.push(PathBuf::from("/private/var/folders"));
     v
@@ -539,6 +543,15 @@ mod tests {
                 None => format!("{} cannot be resolved, so it cannot stand for a root outside the temporary folders", p.display()),
             })
         })
+    }
+
+    /// CI2 F2: a root under `/tmp` is temporary whatever `TMPDIR` says (on
+    /// Linux `/tmp` is canonical; on macOS no canonical path starts with it).
+    #[test]
+    fn a_root_under_tmp_is_temporary_whatever_tmpdir_says() {
+        assert!(is_under_temp(Path::new("/tmp/xmr-e2e-data.Ab12Cd/dev/lez")));
+        assert!(!is_under_temp(Path::new("/tmp")), "strictly inside");
+        assert!(!is_under_temp(Path::new("/tmpx/dev/lez")), "a whole component");
     }
 
     /// VC-1, VR1-2: the skip above fires for a root in a temporary folder,

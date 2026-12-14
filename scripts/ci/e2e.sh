@@ -34,8 +34,11 @@
 # shutdown, then nothing listening, no process left, and every wallet RPC on
 # <data>/dev/secrets/ringdb.
 #
-# Needs only /bin, /usr/bin and /usr/bin/python3 (standard library). Progress
-# on stderr; the last stdout line is "E2E RESULT PASS|FAIL ...".
+# Needs only /bin, /usr/bin and /usr/bin/python3 (standard library); on
+# Linux no ps either (the driver reads /proc; ubuntu:24.04 has no procps).
+# Progress on stderr, the pilot's diagnostics included (a failed LEZ setup
+# step says its cause there, in its notice and in the result's reason); the
+# last stdout line is "E2E RESULT PASS|FAIL ...".
 # Exit 0 when every step and check passed, 1 when one failed, 2 on bad usage.
 set -euo pipefail
 export LC_ALL=C

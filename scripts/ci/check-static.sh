@@ -42,9 +42,11 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# The Linux floor (design Q7): glibc 2.38, so Ubuntu 24.04+, Debian 13+,
-# Fedora 39+. Check 10 fails on any GLIBC_ symbol version above it.
-GLIBC_FLOOR=2.38
+# The Linux floor (design Q7, R5-D1): glibc 2.39, so Ubuntu 24.04+, Debian
+# 13+, Fedora 40+. The Rust programs and LEZ's sequencer_service need
+# GLIBC_2.39 (nixpkgs' glibc 2.40; CI2's check 10). Check 10 fails on any
+# GLIBC_ symbol version above it.
+GLIBC_FLOOR=2.39
 # ver_gt A B: true when version A (dotted numbers) is above version B.
 ver_gt() {
   [ "$1" != "$2" ] &&
@@ -87,7 +89,7 @@ Version needs section '.gnu.version_r' contains 2 entries:
 EOF
   # crt1.o: no version sections, so llvm-readelf prints nothing.
   : > "$1/crt1.o"
-  # libstdc++.so.6.0.33: both; GLIBC_ up to 2.38, the floor itself.
+  # libstdc++.so.6.0.33: both; GLIBC_ up to 2.38, under the floor.
   cat > "$1/libstdc++.so.6" <<'EOF'
   0x0494: Rev: 1  Flags: none  Index: 34  Cnt: 2  Name: GLIBCXX_3.4.32
   0x04b0: Parent 1: GLIBCXX_3.4.31
@@ -100,7 +102,7 @@ Version needs section '.gnu.version_r' contains 4 entries:
   0x0150:   Name: GLIBC_2.36  Flags: none  Version: 57
   0x0180:   Name: GLIBC_2.2.5  Flags: none  Version: 54
 EOF
-  # libc.so.6: defines GLIBC_2.39, above the floor.
+  # libc.so.6: defines GLIBC_2.39, the floor itself.
   cat > "$1/libc.so.6" <<'EOF'
 Version definition section '.gnu.version_d' contains 41 entries:
   0x0524: Rev: 1  Flags: none  Index: 38  Cnt: 2  Name: GLIBC_2.38
@@ -109,6 +111,35 @@ Version definition section '.gnu.version_d' contains 41 entries:
   0x0564: Parent 1: GLIBC_2.38
   0x056c: Rev: 1  Flags: none  Index: 40  Cnt: 2  Name: GLIBC_ABI_DT_RELR
   0x0590: Rev: 1  Flags: none  Index: 41  Cnt: 1  Name: GLIBC_PRIVATE
+EOF
+  # libmvec.so.1: needs GLIBC_2.39, as CI2's Rust programs and
+  # sequencer_service do. The floor itself: it passes (R5-D1).
+  cat > "$1/libmvec.so.1" <<'EOF'
+Version needs section '.gnu.version_r' contains 3 entries:
+  0x0000: Version: 1  File: ld-linux-x86-64.so.2  Cnt: 1
+  0x0010:   Name: GLIBC_PRIVATE  Flags: none  Version: 11
+  0x0020: Version: 1  File: libc.so.6  Cnt: 3
+  0x0030:   Name: GLIBC_2.36  Flags: none  Version: 13
+  0x0040:   Name: GLIBC_ABI_DT_RELR  Flags: none  Version: 12
+  0x0050:   Name: GLIBC_2.2.5  Flags: none  Version: 10
+  0x0060: Version: 1  File: libm.so.6  Cnt: 6
+  0x0070:   Name: GLIBC_2.32  Flags: none  Version: 9
+  0x0080:   Name: GLIBC_2.35  Flags: none  Version: 8
+  0x0090:   Name: GLIBC_2.39  Flags: none  Version: 7
+  0x00a0:   Name: GLIBC_2.29  Flags: none  Version: 6
+EOF
+  # libm.so.6: defines GLIBC_2.40, above the floor.
+  cat > "$1/libm.so.6" <<'EOF'
+Version definition section '.gnu.version_d' contains 18 entries:
+  0x020c: Rev: 1  Flags: none  Index: 16  Cnt: 2  Name: GLIBC_2.38
+  0x0228: Parent 1: GLIBC_2.35
+  0x0230: Rev: 1  Flags: none  Index: 17  Cnt: 2  Name: GLIBC_2.39
+  0x024c: Parent 1: GLIBC_2.38
+  0x0254: Rev: 1  Flags: none  Index: 18  Cnt: 2  Name: GLIBC_2.40
+  0x0270: Parent 1: GLIBC_2.39
+Version needs section '.gnu.version_r' contains 2 entries:
+  0x0020: Version: 1  File: libc.so.6  Cnt: 5
+  0x0030:   Name: GLIBC_2.36  Flags: none  Version: 24
 EOF
   # Made up: GLIBCXX_ and no GLIBC_.
   cat > "$1/cxx-only.so" <<'EOF'
@@ -133,12 +164,18 @@ self_test() {
 2.17 2.38 n
 2.2.5 2.38 n
 2.38.1 2.38 y
+2.40 2.39 y
+2.39 2.39 n
+2.39.1 2.39 y
 CASES
-  ver_gt "2.39" "$GLIBC_FLOOR" || { echo "FAIL self-test: floor $GLIBC_FLOOR lets GLIBC_2.39 through"; bad=1; }
-  ver_gt "2.38" "$GLIBC_FLOOR" && { echo "FAIL self-test: floor $GLIBC_FLOOR refuses GLIBC_2.38"; bad=1; }
+  # The floor is 2.39 (R5-D1): GLIBC_2.39 passes (CI2's programs need it,
+  # and the 2.38 floor failed them), GLIBC_2.40 fails.
+  ver_gt "2.40" "$GLIBC_FLOOR" || { echo "FAIL self-test: floor $GLIBC_FLOOR lets GLIBC_2.40 through"; bad=1; }
+  ver_gt "2.39" "$GLIBC_FLOOR" && { echo "FAIL self-test: floor $GLIBC_FLOOR refuses GLIBC_2.39"; bad=1; }
   # Check 10 on the fixtures: FILE, then G and X as glibc.txt records them,
   # then "y" when G is above the floor. Before the CI1 fix, the first two
-  # cases ended the script here with exit 1 and no message.
+  # cases ended the script here with exit 1 and no message. On the 2.38
+  # floor, libc.so.6 and libmvec.so.1 give "y" (CI2's failure).
   self_dir=$(mktemp -d "${TMPDIR:-/tmp}/check-static-self-test.XXXXXX")
   fixtures "$self_dir"
   while read -r f a b want; do
@@ -149,11 +186,13 @@ CASES
 libgcc_s.so.1 2.35 none n
 crt1.o none none n
 libstdc++.so.6 2.38 3.4.33 n
-libc.so.6 2.39 none y
+libc.so.6 2.39 none n
+libmvec.so.1 2.39 none n
+libm.so.6 2.40 none y
 cxx-only.so none 3.4 n
 CASES
   if [ "$bad" != 0 ]; then finished=1; exit 1; fi
-  echo "check-static: self-test passed (GLIBC floor $GLIBC_FLOOR; check 10 on 5 recorded ELFs)"
+  echo "check-static: self-test passed (GLIBC floor $GLIBC_FLOOR; check 10 on 7 fixtures, 6 recorded from real ELFs)"
 }
 if [ "${1:-}" = --self-test ]; then self_test; exit 0; fi
 

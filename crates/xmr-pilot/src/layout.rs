@@ -1589,10 +1589,25 @@ mod tests {
         assert!(p.all_present());
         assert_eq!(p.missing(&res, Mode::Dev, None), Vec::<String>::new());
         // Ownership: root's files pass (a Nix store), another user's fail.
-        assert_eq!(mode_problem(Path::new("/bin/sh"), false), None);
-        assert_eq!(mode_problem(Path::new("/bin"), true), None);
+        // A root-owned file and folder, by their real paths: on Linux /bin
+        // is a link to usr/bin and /bin/sh one to dash, and a link is never
+        // a regular file or a folder here (CI2, F3). Resolved, /bin/sh and
+        // /bin are a real file and folder of root's on macOS and Linux.
+        use std::os::unix::fs::MetadataExt;
+        let sh = std::fs::canonicalize("/bin/sh").unwrap();
+        let bin = std::fs::canonicalize("/bin").unwrap();
+        for p in [&sh, &bin] {
+            assert_eq!(std::fs::symlink_metadata(p).unwrap().uid(), 0, "{} must be root's for this case", p.display());
+        }
+        assert_eq!(mode_problem(&sh, false), None, "{}", sh.display());
+        assert_eq!(mode_problem(&bin, true), None, "{}", bin.display());
         assert_eq!(mode_problem(Path::new("/nonexistent-x05"), false), None, "missing is missing, not unsafe");
-        assert_eq!(mode_problem(Path::new("/bin"), false), Some("not a regular file"));
+        assert_eq!(mode_problem(&bin, false), Some("not a regular file"));
+        assert_eq!(mode_problem(&sh, true), Some("not a folder"));
+        // Where /bin is a link (Linux), it is refused as a folder.
+        if std::fs::symlink_metadata("/bin").unwrap().file_type().is_symlink() {
+            assert_eq!(mode_problem(Path::new("/bin"), true), Some("not a folder"));
+        }
         // Alpha mode: the developer's folders are not checked.
         let a = Programs::in_alpha(&res);
         assert!(a.unsafe_files().is_empty());

@@ -17,7 +17,8 @@
 # size gates (D18). It writes sizes.json and build-info.json as an artifact.
 # Job `unit-tests` (Linux x86_64): the unit suites with the flake's pinned
 # toolchains (devShell `tests`): `cargo test --locked --workspace`, the
-# lez/programs tests, the node tests and the fake pilot test.
+# lez/programs tests, the node tests, the fake pilot test and the e2e
+# driver's self-test (scripts/ci/e2e/test_driver.py).
 #
 # release.yml calls this workflow (workflow_call) for its build, so a release
 # is built and tested exactly as here, then attested and uploaded there.
@@ -513,14 +514,16 @@ jobs:
 
   unit-tests:
     # The unit suites on Linux (R4-D1): the view's node tests, the fake
-    # pilot, the root workspace and the LEZ programs. The toolchains come
-    # pinned through the flake (`nix develop .#tests`: Rust 1.94.1 from the
-    # pinned rust-overlay, node and python3 from the pinned nixpkgs), never
-    # the runner's own. Cargo runs with its default home ($HOME/.cargo;
-    # CARGO_HOME is unset), so the crates come from crates.io as the lock
-    # files pin them. No cache and no secrets. Every suite runs even after
-    # another fails, and the logs are uploaded when one fails. It also runs
-    # when release.yml calls this workflow.
+    # pilot, the e2e driver's /proc readers (VR6-4), the root workspace and
+    # the LEZ programs. The toolchains come pinned through the flake (`nix
+    # develop .#tests`: Rust 1.94.1 from the pinned rust-overlay, node and
+    # python3 from the pinned nixpkgs), never the runner's own. Cargo runs
+    # with its default home ($HOME/.cargo; CARGO_HOME is unset), so the
+    # crates come from crates.io as the lock files pin them. No cache and no
+    # secrets. Every suite runs even after another fails. The logs are
+    # uploaded when a step fails, and when the job is cancelled or reaches
+    # timeout-minutes (GitHub then cancels it, so failure() is false:
+    # VR5-1). It also runs when release.yml calls this workflow.
     name: Unit tests (linux-x86_64)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -584,6 +587,19 @@ jobs:
           nix develop --no-update-lock-file .#tests --command \
             python3 -I -B basecamp/fake-pilot/test_fake_pilot.py 2>&1 | tee "$LOGS/fake-pilot.log"
 
+      - name: The e2e driver's /proc readers (scripts/ci/e2e/test_driver.py)
+        if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
+        run: |
+          set -eu
+          # The umask the suites have always run under (macOS's default),
+          # whatever the runner's is.
+          umask 022
+          # proc_cmdline, proc_ppid, processes and ancestors on a made-up
+          # /proc tree. Without this step they run only inside the build
+          # job's Linux e2e (VR6-4).
+          nix develop --no-update-lock-file .#tests --command \
+            python3 -I -B scripts/ci/e2e/test_driver.py 2>&1 | tee "$LOGS/test-driver.log"
+
       - name: Root workspace (cargo test --locked --workspace)
         if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
         run: |
@@ -622,7 +638,8 @@ jobs:
           { echo "### unit tests"; echo '```'; cat "$t"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the logs (workflow artifact)
-        if: failure()
+        # On failure, cancellation and timeout (a timeout is a cancellation).
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-unit-tests

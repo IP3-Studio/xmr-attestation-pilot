@@ -80,8 +80,51 @@ def open_ports(base):
     return found
 
 
-def processes():
-    """(pid, command line) of every process, from /bin/ps."""
+# Linux reads /proc: the ubuntu:24.04 image linux-checks.sh runs this in has
+# no procps, so no /bin/ps (CI2, R5-D3). macOS has no /proc and runs /bin/ps.
+LINUX = sys.platform.startswith("linux")
+
+
+def proc_cmdline(pid, root="/proc"):
+    """The argument vector of /proc/<pid>/cmdline joined with single spaces
+    (as ps -o args= shows it); "" when it is gone, a zombie or a kernel
+    thread."""
+    try:
+        with open("%s/%d/cmdline" % (root, pid), "rb") as f:
+            raw = f.read()
+    except OSError:
+        return ""
+    return b" ".join(raw.rstrip(b"\0").split(b"\0")).decode("utf-8", "replace").strip()
+
+
+def proc_ppid(pid, root="/proc"):
+    """The parent of pid from /proc/<pid>/stat (the field after the state,
+    read after the last ")", since the command name may hold one)."""
+    try:
+        with open("%s/%d/stat" % (root, pid), "rb") as f:
+            stat = f.read().decode("utf-8", "replace")
+        return int(stat[stat.rfind(")") + 1:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_pids(root="/proc"):
+    try:
+        return sorted(int(n) for n in os.listdir(root) if n.isdigit())
+    except OSError:
+        return []
+
+
+def processes(root="/proc"):
+    """(pid, command line) of every process: /proc on Linux, /bin/ps
+    elsewhere."""
+    if LINUX:
+        rows = []
+        for pid in proc_pids(root):
+            cmd = proc_cmdline(pid, root)
+            if cmd:
+                rows.append((pid, cmd))
+        return rows
     out = subprocess.run(["/bin/ps", "-A", "-ww", "-o", "pid=", "-o", "args="],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
     rows = []
@@ -95,21 +138,42 @@ def processes():
     return rows
 
 
-def ancestors():
+def ancestors(root="/proc"):
     """This driver and its ancestors: their command lines may name --data
-    (e.g. the shell that started e2e.sh), and they are not the run's."""
-    out = subprocess.run(["/bin/ps", "-A", "-o", "pid=", "-o", "ppid="],
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
+    (e.g. the shell that started e2e.sh), and they are not the run's.
+
+    PID 1 is always one of them: every chain of parents ends there, and no
+    process of the run is ever PID 1. In linux-checks' container (docker run
+    without --init) PID 1 is e2e.sh itself, whose command line names --data
+    (VR6-2); with --init it would be tini, whose command line names it too.
+    An orphan of the run, reparented to PID 1, is still the run's."""
     parent = {}
-    for line in out.decode().splitlines():
-        f = line.split()
-        if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
-            parent[int(f[0])] = int(f[1])
+    if LINUX:
+        for pid in proc_pids(root):
+            pp = proc_ppid(pid, root)
+            if pp is not None:
+                parent[pid] = pp
+    else:
+        out = subprocess.run(["/bin/ps", "-A", "-o", "pid=", "-o", "ppid="],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False).stdout
+        for line in out.decode().splitlines():
+            f = line.split()
+            if len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+                parent[int(f[0])] = int(f[1])
     mine, pid = set(), os.getpid()
     while pid > 1 and pid not in mine:
         mine.add(pid)
         pid = parent.get(pid, 1)
+    mine.add(1)
     return mine
+
+
+def leftovers(data, root="/proc"):
+    """(pid, command line) of every process whose command line names data
+    and that is neither this driver nor one of its ancestors: the run's
+    processes still alive. Step 7 fails on any; cleanup() kills them."""
+    me = ancestors(root)
+    return [(pid, c) for pid, c in processes(root) if data in c and pid not in me]
 
 
 def group_alive(g):
@@ -301,14 +365,17 @@ class Pilot:
         # A process the pilot no longer reported (e.g. a sequencer it would
         # not vouch for) is still the run's when its command line names
         # --data: kill it too, and report it.
-        me = ancestors()
-        for pid, c in processes():
-            if self.data in c and pid not in me:
-                log("cleanup: killing left-over pid %d: %s" % (pid, c.split(" ")[0][-60:]))
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
+        try:
+            left = leftovers(self.data)
+        except Exception as e:  # never hide the failure that led here
+            log("cleanup: the process list could not be read: %r" % (e,))
+            left = []
+        for pid, c in left:
+            log("cleanup: killing left-over pid %d: %s" % (pid, c.split(" ")[0][-60:]))
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def agreement(s, aid):
@@ -328,8 +395,8 @@ def ls_all(d):
 
 
 class WalletWatch:
-    """Every monero-wallet-rpc of the run, sampled from /bin/ps twice a
-    second while the run lasts: pid -> command line. The coordinator's
+    """Every monero-wallet-rpc of the run, sampled from the process list
+    ([processes]) twice a second while the run lasts: pid -> command line. The coordinator's
     wallet RPC runs only while it works, so one look is not enough."""
 
     def __init__(self, data):
@@ -499,15 +566,21 @@ def run(a, steps, findings):
         step("shutdown: reply {} and exit 0 in %.2f s" % took)
     except BaseException:
         watch.done.set()
-        p.cleanup()
+        # R5-D2: the pilot's error notices (a LEZ setup failure carries its
+        # cause) are repeated with the result, and a failing cleanup never
+        # replaces the failure that led to it.
+        findings.extend(text for level, text in p.notices if level == "error")
+        try:
+            p.cleanup()
+        except Exception as e:
+            log("cleanup failed: %r" % (e,))
         raise
 
     # 7. nothing left
     time.sleep(0.5)
     busy = open_ports(base)
     check(not busy, "something listens on %d-%d after shutdown: %s" % (base, base + 99, busy))
-    me = ancestors()
-    left = [(pid, c[:120]) for pid, c in processes() if data in c and pid not in me]
+    left = [(pid, c[:120]) for pid, c in leftovers(data)]
     check(not left, "processes of the run are left: %s" % left)
     alive = [g for g in [p.proc.pid] + sorted(p.all_pgids) if group_alive(g)]
     check(not alive, "reported process groups still have processes: %s" % alive)
@@ -543,6 +616,10 @@ def main():
     sys.stderr.write("\n[e2e] steps (took, at), in seconds:\n")
     for name, took, at in steps:
         sys.stderr.write("  %7.1f %7.1f  %s\n" % (took, at, name))
+    if findings:
+        sys.stderr.write("[e2e] the pilot's error notices:\n")
+        for text in findings[-5:]:
+            sys.stderr.write("  %s\n" % text)
     print("E2E RESULT %s steps_passed=%d total=%.1fs%s" % ("PASS" if ok else "FAIL", len(steps), time.monotonic() - T0,
                                                        "" if ok else " reason=" + json.dumps(why)))
     return 0 if ok else 1

@@ -11,7 +11,8 @@
 #              88fd48e, Basecamp 0.4.0's pin) into a scratch folder; every
 #              file keeps its .lgx mode (owner-write added, catalogue F18)
 #   versions   each of the nine programs runs --version in ubuntu:24.04,
-#              debian:13 and fedora:latest (glibc 2.38 floor, RF M1)
+#              debian:13 and fedora:latest (the glibc 2.39 floor, RF M1,
+#              R5-D1: ubuntu:24.04's glibc is the floor itself)
 #   e2e        a dev start: scripts/ci/e2e.sh against the INSTALLED folder,
 #              inside a plain ubuntu:24.04 container (no /nix, no network)
 #   squatter   DEP-4 with a second uid (RS M3), on the e2e run's dev chain
@@ -25,7 +26,13 @@
 # use that folder; with --only and no e2e, the one the last e2e run recorded
 # in <work>/e2e-data.txt. It holds throwaway dev keys and is kept after the
 # run, as the logs are; the next e2e run deletes it. Logs: <work>/logs.
-set -euo pipefail
+#
+# It never stops silently (VR5-2). A failed docker pull, or a failed docker
+# run or commit while preparing the e2e image, is a FAIL of that check, and
+# the other checks still run. Any other command that ends the script under
+# set -e prints "FAIL linux-checks stopped early" with the line and command,
+# then the summary.
+set -eEuo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -63,6 +70,28 @@ fail() { echo "FAIL $*"; fails+=("$1"); }
 want() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 section() { echo; echo "===== $* ====="; }
 
+squat_dir="" squat_pid=""
+cleanup() {
+  if [ -n "$squat_pid" ]; then sudo kill "$squat_pid" 2>/dev/null || true; fi
+  if [ -n "$squat_dir" ]; then sudo rm -rf "$squat_dir"; fi
+  docker ps -q --filter label=xmr-linux-checks | xargs -r docker kill >/dev/null 2>&1 || true
+}
+# Never stop silently (VR5-2): a stop before the summary prints a FAIL line
+# with the exit status, and the line and command that failed when bash knows
+# them, then the summary. The exit status stays as it was.
+stopped_at="" finished=""
+trap 'stopped_at="line $LINENO: $BASH_COMMAND"' ERR
+on_exit() {
+  local rc=$? at
+  if [ "$rc" != 0 ] && [ -z "$finished" ]; then
+    at=${stopped_at//$'\n'/ }
+    fail "linux-checks stopped early, exit $rc${at:+, at ${at:0:300}}"
+    echo "linux-checks: ${#fails[@]} failed:"; printf '  %s\n' "${fails[@]}"
+  fi
+  cleanup
+}
+trap on_exit EXIT
+
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 logs="$work/logs"
@@ -82,14 +111,6 @@ recorded_e2e_dir() {
   return 0
 }
 uid=$(id -u) gid=$(id -g)
-squat_dir="" squat_pid=""
-
-cleanup() {
-  if [ -n "$squat_pid" ]; then sudo kill "$squat_pid" 2>/dev/null || true; fi
-  if [ -n "$squat_dir" ]; then sudo rm -rf "$squat_dir"; fi
-  docker ps -q --filter label=xmr-linux-checks | xargs -r docker kill >/dev/null 2>&1 || true
-}
-trap cleanup EXIT
 
 # Nothing may listen on the block before or after a check.
 listeners() { ss -Htln 2>/dev/null | awk -v lo="$base" -v hi="$((base + 99))" \
@@ -137,7 +158,14 @@ fi
 if want versions; then
   section "versions: --version in $images"
   for img in $images; do
-    docker pull -q "$img" >/dev/null
+    # A failed pull (a registry limit, the network) fails this image only.
+    rc=0
+    docker pull -q "$img" > "$logs/pull-${img//[:\/]/_}.log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then
+      tail -5 "$logs/pull-${img//[:\/]/_}.log"
+      fail "versions: docker pull $img: exit $rc (its 9 programs not run)"
+      continue
+    fi
     glibc=$(docker run --rm --network none "$img" ldd --version 2>&1 | head -1 || true)
     echo "== $img: $glibc"
     bad=""
@@ -157,8 +185,11 @@ fi
 # ---------------------------------------------------------------------- e2e
 if want e2e; then
   section "e2e: scripts/ci/e2e.sh from $app in ubuntu:24.04"
+  # Why the e2e run cannot start, if it cannot: then e2e FAILs with it, and
+  # squatter and orphans FAIL for lack of an e2e data folder (VR5-2).
+  prep=""
   if [ ! -x "$repo/scripts/ci/e2e.sh" ]; then
-    fail "e2e: scripts/ci/e2e.sh is missing (W02)"
+    prep="scripts/ci/e2e.sh is missing (W02)"
   else
     img=ubuntu:24.04
     if [ "$e2e_apt" = auto ]; then
@@ -172,14 +203,28 @@ if want e2e; then
     if [ -n "${e2e_apt// /}" ]; then
       echo "e2e: adding to $img for e2e.sh:$e2e_apt"
       docker rm -f xmr-linux-checks-prep >/dev/null 2>&1 || true
+      rc=0
       # shellcheck disable=SC2086 # a word list on purpose
       docker run --name xmr-linux-checks-prep "$img" sh -c \
         "apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $e2e_apt" \
-        > "$logs/e2e-apt.log" 2>&1
-      docker commit xmr-linux-checks-prep xmr-linux-checks-e2e >/dev/null
-      docker rm xmr-linux-checks-prep >/dev/null
+        > "$logs/e2e-apt.log" 2>&1 || rc=$?
+      if [ "$rc" != 0 ]; then
+        tail -20 "$logs/e2e-apt.log"
+        prep="preparing the image: docker run of apt-get install ${e2e_apt# } in $img: exit $rc, see e2e-apt.log"
+      else
+        docker commit xmr-linux-checks-prep xmr-linux-checks-e2e > "$logs/e2e-commit.log" 2>&1 || rc=$?
+        if [ "$rc" != 0 ]; then
+          tail -5 "$logs/e2e-commit.log"
+          prep="preparing the image: docker commit: exit $rc, see e2e-commit.log"
+        fi
+      fi
+      docker rm -f xmr-linux-checks-prep >/dev/null 2>&1 || echo "NOTE docker rm of the container xmr-linux-checks-prep failed"
       img=xmr-linux-checks-e2e
     fi
+  fi
+  if [ -n "$prep" ]; then
+    fail "e2e: $prep"
+  else
     prev=$(recorded_e2e_dir)
     if [ -n "$prev" ]; then rm -rf "$prev"; fi
     e2e_dir=$(mktemp -d /tmp/xmr-linux-checks-e2e.XXXXXX)
@@ -275,6 +320,7 @@ fi
 section "end"
 left=$(listeners)
 if [ -z "$left" ]; then pass "end: nothing listens on $base-$((base + 99))"; else fail "end: still listening: $left"; fi
+finished=1
 if [ ${#fails[@]} -eq 0 ]; then
   echo "linux-checks: all passed ($only)"
 else

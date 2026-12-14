@@ -11,7 +11,7 @@ Version 0.2.0 is the first one you can install from inside Basecamp. You need no
 **What you need**
 
 - Logos Basecamp **0.4.0** or newer.
-- macOS on an Apple chip, or 64-bit Linux (x86_64 or ARM64) with **glibc 2.38 or later**: Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 39 or newer. Not Windows, not Intel Macs, not older Linux releases.
+- macOS on an Apple chip, or 64-bit Linux (x86_64 or ARM64) with **glibc 2.39 or later**: Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 40 or newer. Not Windows, not Intel Macs, not older Linux releases.
 - **A download of about 375 MB.** Basecamp downloads the package for all three platforms in one file and gives up after 10 minutes, so you need a connection of about **6 Mbit/s** or faster. Installed, the app takes about 225 MB, and Basecamp needs about 0.7 GB of memory while it installs.
 - Free disk space for the local chains the app runs. Each mode's first start adds about 190 MB to `<data>` (see **Disk** below), so about 0.5-0.6 GB once both modes have run, and the chains then grow while the app runs.
 
@@ -78,7 +78,7 @@ What the alpha does not claim (the app says so on screen):
 - Stagenet's 10 confirmations are not reorg-safe: the whole network's hash rate is small enough for a few desktop CPUs to rewrite that depth.
 - The standalone LEZ is one sequencer on one machine. It executes the programs for real, but nobody else re-executes or proves them, and LEZ execution is public.
 - Keys are files readable by your user only, not encrypted. Any program running as your user can read them.
-- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.38 or later), and CI also runs the unit tests on Linux x86_64.
+- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.39 or later), and CI also runs the unit tests on Linux x86_64.
 
 ## Directory map
 
@@ -176,7 +176,7 @@ python3 -I -B fake-pilot/test_fake_pilot.py
 nix run .#ui-tests -- --user-dir "$TMPDIR/xmr-ui-tests"   # every tests/*.mjs inside Basecamp 0.4.0
 ```
 
-**In CI.** The job `unit-tests` of `.github/workflows/ci.yml` runs the unit suites on Linux (ubuntu-24.04, x86_64) through `nix develop .#tests`, with cargo's default home and the crates from crates.io: `cargo test --locked --workspace`, the `lez/programs` tests after `scripts/fetch-third-party.sh`, the node tests and the fake pilot test. It does not run the ignored tests, the Python reference, the LEZ integration tests or the UI tests. One `build.sh` test skips itself there, with its reason printed, because `lez/programs/build.sh` gets past its first checks only on macOS. Two node tests skip only their zsh runs there, with the reason printed, because the runner has no zsh. The same works locally, online and without `.cargo-home`:
+**In CI.** The job `unit-tests` of `.github/workflows/ci.yml` runs the unit suites on Linux (ubuntu-24.04, x86_64) through `nix develop .#tests`, with cargo's default home and the crates from crates.io: `cargo test --locked --workspace`, the `lez/programs` tests after `scripts/fetch-third-party.sh`, the node tests, the fake pilot test and the e2e driver's `/proc` self-test (`scripts/ci/e2e/test_driver.py`). It does not run the ignored tests, the Python reference, the LEZ integration tests or the UI tests. One `build.sh` test skips itself there, with its reason printed, because `lez/programs/build.sh` gets past its first checks only on macOS. Two node tests skip only their zsh runs there, with the reason printed, because the runner has no zsh. When a step fails, or the job is cancelled or reaches its 90-minute limit, the job uploads its logs as the artifact `logs-unit-tests`. The same works locally, online and without `.cargo-home`:
 
 ```sh
 nix develop .#tests --command env -u CARGO_HOME cargo test --locked --workspace
