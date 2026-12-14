@@ -15,8 +15,9 @@
 #   rebuilt anyway.
 # - XMR_PACKAGE_VERSION (the pilot's hello) comes from basecamp/metadata.json.
 # - Tests are not run here: they need fixtures outside crates/ and the Monero
-#   tools. No CI job runs `cargo test` in 0.2.0; it is run locally, as the
-#   README's "Build and test" shows.
+#   tools. CI runs `cargo test --locked --workspace` in ci.yml's job
+#   `unit-tests` (Linux x86_64, with this Rust through the devShell `tests`),
+#   and the README's "Build and test" runs it locally.
 { lib, pkgs, craneLib, src, ... }:
 
 let

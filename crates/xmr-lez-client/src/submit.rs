@@ -188,9 +188,9 @@ impl Stage {
             Stage::Included => "in a block, checking",
             Stage::Reverted => "LEZ refused it; fee paid",
             Stage::Dropped => "not picked up; will retry",
-            Stage::Published | Stage::Consumed | Stage::Applied => "accepted by LEZ (one sequencer on this Mac)",
+            Stage::Published | Stage::Consumed | Stage::Applied => "accepted by LEZ (one sequencer on this computer)",
             Stage::AlreadyPublished | Stage::AlreadyConsumed | Stage::AlreadyApplied => {
-                "already accepted by LEZ (one sequencer on this Mac)"
+                "already accepted by LEZ (one sequencer on this computer)"
             }
             Stage::Transitional => "blocks are landing; reading again",
             Stage::LezError => "LEZ answered something impossible",

@@ -15,6 +15,9 @@
 # Job `merge-check`: an unsigned `lgx merge` of the three files with the pinned
 # lgx (logos-package 4099308, catalogue P6), the variant names and the merged
 # size gates (D18). It writes sizes.json and build-info.json as an artifact.
+# Job `unit-tests` (Linux x86_64): the unit suites with the flake's pinned
+# toolchains (devShell `tests`): `cargo test --locked --workspace`, the
+# lez/programs tests, the node tests and the fake pilot test.
 #
 # release.yml calls this workflow (workflow_call) for its build, so a release
 # is built and tested exactly as here, then attested and uploaded there.
@@ -279,8 +282,23 @@ jobs:
         run: |
           set -eu
           [ -x scripts/ci/e2e.sh ] || { echo "::error::scripts/ci/e2e.sh is missing (W02)"; exit 1; }
-          data="$RUNNER_TEMP/e2e-data"
-          rm -rf "$data"; mkdir -p "$data"
+          # The pilot takes a test base (19000-19999) only with its data in
+          # a temporary folder: under /tmp, /var/folders or their /private
+          # forms (APP 3; xmr-pilot layout.rs is_temporary). $RUNNER_TEMP is
+          # none of them (CI1). macOS: under $TMPDIR (/var/folders/...) if it
+          # is one of them, else /tmp. Linux: /tmp, whatever TMPDIR says
+          # (nonix gives e2e.sh an empty environment).
+          in_tmp() {
+            case "$(cd "$1" 2>/dev/null && pwd -P)/" in
+              /tmp/?*|/private/tmp/?*|/var/folders/?*|/private/var/folders/?*) return 0 ;;
+            esac
+            return 1
+          }
+          tmp=/tmp
+          if [ "$RUNNER_OS" = macOS ] && [ -n "${TMPDIR:-}" ] && in_tmp "$TMPDIR"; then tmp=${TMPDIR%/}; fi
+          data=$(mktemp -d "$tmp/xmr-e2e-data.XXXXXX")
+          in_tmp "$data" || { echo "::error::the e2e data folder $data is not in a temporary folder the pilot accepts"; exit 1; }
+          echo "e2e data folder: $data"
           start=$(date +%s)
           rc=0
           if [ "$RUNNER_OS" = macOS ]; then
@@ -294,7 +312,9 @@ jobs:
               2>&1 | tee "$LOGS/e2e.log" || rc=$?
           fi
           echo "e2e: $(( $(date +%s) - start )) s, exit $rc" | tee -a "$LOGS/times.txt"
-          # The data folder holds throwaway dev keys: it is never uploaded.
+          # The data folder holds throwaway dev keys: it lies outside every
+          # uploaded path, and it is deleted here.
+          rm -rf "$data" || echo "::warning::could not delete the e2e data folder $data"
           exit "$rc"
 
       - name: Linux checks (T7, scripts/ci/linux-checks.sh)
@@ -303,8 +323,10 @@ jobs:
           set -eu
           [ -x scripts/ci/linux-checks.sh ] || { echo "::error::scripts/ci/linux-checks.sh is missing (W03)"; exit 1; }
           # Its own logs go to $RUNNER_TEMP/linux-checks/logs (uploaded with
-          # the logs); its e2e data folder, $RUNNER_TEMP/linux-checks/e2e,
-          # holds throwaway dev keys and is never uploaded.
+          # the logs). Its e2e data folder holds throwaway dev keys: the
+          # script makes it with mktemp under /tmp, as the pilot takes the
+          # test base only with data in a temporary folder (CI1), so it lies
+          # outside every uploaded path.
           scripts/ci/linux-checks.sh --lgx "$OUT/$APP_NAME-$PLATFORM.lgx" --variant "$VARIANT" \
             --work "$RUNNER_TEMP/linux-checks" \
             2>&1 | tee "$LOGS/linux-checks.log"
@@ -341,7 +363,9 @@ jobs:
         with:
           name: logs-${{ matrix.platform }}
           # The runner's logs and linux-checks.sh's own logs (W03 open 3).
-          # Never an e2e data folder: they hold throwaway dev keys.
+          # Never an e2e data folder: they hold throwaway dev keys. They are
+          # made under /tmp or $TMPDIR, outside these paths; the two
+          # exclusions stay as a guard (the folders of CI1).
           path: |
             ${{ runner.temp }}/logs/
             ${{ runner.temp }}/linux-checks/logs/
@@ -395,9 +419,12 @@ jobs:
           [ "$rev" = 4099308fde589d300c5d378019d01cfbcdedf169 ] \
             || { echo "::error::flake.lock has logos-package $rev, want 4099308 (catalogue P6)"; exit 1; }
           # The same derivation the static check uses (nix/checks.nix), from
-          # this flake's own lock.
+          # this flake's own lock. actions/checkout makes a shallow clone
+          # (fetch-depth 1), and Nix refuses a shallow git+file flake unless
+          # the URL says shallow=1 (CI1). `.#attr` needs nothing: Nix adds it
+          # itself for a local path in a shallow repository.
           nix build --no-update-lock-file --impure -o "$RUNNER_TEMP/lgx" --expr \
-            "(builtins.getFlake \"git+file://$PWD\").inputs.logos-module-builder.inputs.nix-bundle-lgx.inputs.logos-package.packages.x86_64-linux.lgx"
+            "(builtins.getFlake \"git+file://$PWD?shallow=1\").inputs.logos-module-builder.inputs.nix-bundle-lgx.inputs.logos-package.packages.x86_64-linux.lgx"
           echo "LGX=$RUNNER_TEMP/lgx/bin/lgx" >> "$GITHUB_ENV"
 
       - name: Merge, verify, gate
@@ -482,4 +509,123 @@ jobs:
           name: release-meta
           path: ${{ runner.temp }}/meta/
           if-no-files-found: error
+          retention-days: 14
+
+  unit-tests:
+    # The unit suites on Linux (R4-D1): the view's node tests, the fake
+    # pilot, the root workspace and the LEZ programs. The toolchains come
+    # pinned through the flake (`nix develop .#tests`: Rust 1.94.1 from the
+    # pinned rust-overlay, node and python3 from the pinned nixpkgs), never
+    # the runner's own. Cargo runs with its default home ($HOME/.cargo;
+    # CARGO_HOME is unset), so the crates come from crates.io as the lock
+    # files pin them. No cache and no secrets. Every suite runs even after
+    # another fails, and the logs are uploaded when one fails. It also runs
+    # when release.yml calls this workflow.
+    name: Unit tests (linux-x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: true
+
+      - name: The tests' toolchains (devShell tests)
+        id: shell
+        run: |
+          set -eu
+          LOGS=$RUNNER_TEMP/unit-logs
+          mkdir -p "$LOGS"
+          echo "LOGS=$LOGS" >> "$GITHUB_ENV"
+          start=$(date +%s)
+          # The single-quoted script expands in the devShell's bash.
+          # shellcheck disable=SC2016
+          nix develop --no-update-lock-file .#tests --command env -u CARGO_HOME bash -c '
+            set -eu
+            command -v cargo rustc node python3
+            cargo --version; rustc --version; node --version; python3 --version
+            echo "cargo home: $HOME/.cargo (default)"
+          ' 2>&1 | tee "$LOGS/toolchains.txt"
+          echo "devShell tests: $(( $(date +%s) - start )) s" | tee "$LOGS/times.txt"
+          { uname -a; nproc; df -h /; echo "runner umask $(umask)"; } | tee -a "$LOGS/toolchains.txt"
+
+      - name: Node tests (basecamp/node-tests)
+        if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
+        run: |
+          set -eu
+          # The umask the suites have always run under (macOS's default),
+          # whatever the runner's is.
+          umask 022
+          # The single-quoted script expands in the devShell's bash.
+          # shellcheck disable=SC2016
+          nix develop --no-update-lock-file .#tests --command bash -c '
+            rc=0
+            for t in basecamp/node-tests/*-tests.mjs; do
+              echo "== node $t"
+              node "$t" || { echo "::error::$t failed"; rc=1; }
+            done
+            exit "$rc"
+          ' 2>&1 | tee "$LOGS/node-tests.log"
+
+      - name: Fake pilot test
+        if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
+        run: |
+          set -eu
+          # The umask the suites have always run under (macOS's default),
+          # whatever the runner's is.
+          umask 022
+          nix develop --no-update-lock-file .#tests --command \
+            python3 -I -B basecamp/fake-pilot/test_fake_pilot.py 2>&1 | tee "$LOGS/fake-pilot.log"
+
+      - name: Root workspace (cargo test --locked --workspace)
+        if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
+        run: |
+          set -eu
+          # The umask the suites have always run under (macOS's default),
+          # whatever the runner's is.
+          umask 022
+          start=$(date +%s)
+          # --show-output: a test that skips on Linux prints why (R4-D2).
+          nix develop --no-update-lock-file .#tests --command env -u CARGO_HOME \
+            cargo test --locked --workspace --no-fail-fast -- --show-output 2>&1 | tee "$LOGS/root.log"
+          echo "root workspace: $(( $(date +%s) - start )) s" | tee -a "$LOGS/times.txt"
+
+      - name: LEZ programs (lez/programs, after fetch-third-party.sh)
+        if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
+        run: |
+          set -eu
+          # The umask the suites have always run under (macOS's default),
+          # whatever the runner's is.
+          umask 022
+          start=$(date +%s)
+          # LEZ v0.4.1 and the crypto forks, each checked against its pinned
+          # SHA-256 (the programs depend on them by path).
+          scripts/fetch-third-party.sh 2>&1 | tee "$LOGS/fetch-third-party.log"
+          nix develop --no-update-lock-file .#tests --command env -u CARGO_HOME bash -c '
+            cd lez/programs && cargo test --locked --no-fail-fast -- --show-output
+          ' 2>&1 | tee "$LOGS/lez-programs.log"
+          echo "lez/programs: $(( $(date +%s) - start )) s" | tee -a "$LOGS/times.txt"
+
+      - name: Times and disk
+        if: always()
+        run: |
+          set +e -u
+          t=${LOGS:-$RUNNER_TEMP}/times.txt
+          { df -h /; du -sh target lez/programs/target "$HOME/.cargo/registry" 2>/dev/null; } | tee -a "$t"
+          { echo "### unit tests"; echo '```'; cat "$t"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the logs (workflow artifact)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-unit-tests
+          path: ${{ runner.temp }}/unit-logs/
+          if-no-files-found: warn
           retention-days: 14

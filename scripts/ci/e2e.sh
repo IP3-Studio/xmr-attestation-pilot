@@ -24,7 +24,9 @@
 #   - afterwards, the run fails if any file appeared outside --data: HOME and
 #     TMPDIR must still be empty, and the package folder must hold no new
 #     file; on Linux, where no sandbox stops the write itself, /tmp, /var/tmp
-#     and /dev/shm must hold no new file of this user either.
+#     and /dev/shm must hold no new file of this user either. --data may lie
+#     in one of them (CI: mktemp under /tmp); its own files and HOME and
+#     TMPDIR are left out, and the folder that holds them is scanned too.
 #
 # The run (scripts/ci/e2e/driver.py, as E1's dev_e2e): hello, status,
 # set_mode dev, start (the dev LEZ setup from the bundled guests), create,
@@ -121,11 +123,23 @@ for d in home tmp; do
 done
 scan=("$pilot")
 [ "$os" = Darwin ] || scan+=(/tmp /var/tmp /dev/shm)
+# When --data lies inside a scanned folder, the folder that holds --data,
+# HOME and TMPDIR is scanned on its own as well: find -xdev does not enter it
+# when it is another mount (linux-checks.sh bind-mounts it under /tmp).
+parent=$(dirname "$data")
 for d in "${scan[@]}"; do
-  [ -d "$d" ] || continue
-  new=$(find "$d" -xdev -newer "$marker" -user "$(id -u)" \
-          -not -path "$data" -not -path "$data/*" -not -path "$env_dir" -not -path "$env_dir/*" \
-          \( -type f -o -type l -o -type s \) -print 2>/dev/null | head -20 || true)
+  d=$(cd "$d" 2>/dev/null && pwd -P) || continue
+  case "$parent/" in "$d"/*) [ "$parent" = "$d" ] || scan+=("$parent"); break ;; esac
+done
+# -path takes a pattern: escape the paths' pattern characters.
+pat() { printf '%s\n' "$1" | sed 's/[][*?\\]/\\&/g'; }
+data_pat=$(pat "$data") env_pat=$(pat "$env_dir")
+for d in "${scan[@]}"; do
+  # The real path, like --data's, so that the pruned paths match.
+  d=$(cd "$d" 2>/dev/null && pwd -P) || continue
+  # --data and the run's HOME and TMPDIR are pruned, not entered.
+  new=$(find "$d" -xdev \( -path "$data_pat" -o -path "$env_pat" \) -prune \
+          -o -newer "$marker" -user "$(id -u)" \( -type f -o -type l -o -type s \) -print 2>/dev/null | head -20 || true)
   if [ -n "$new" ]; then
     echo "e2e: FAIL: new files outside --data, in $d:" >&2
     echo "$new" >&2

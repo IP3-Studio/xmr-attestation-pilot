@@ -303,7 +303,7 @@ mod tests {
         let p = &r.json["publish"];
         assert_eq!((p["stage"].as_str(), p["block"].as_str(), p["depth"].as_str()), (Some("published"), Some("30"), Some("11")));
         assert_eq!(p["tx"], ids::to_hex(&tx));
-        assert_eq!(p["shown_as"], "accepted by LEZ (one sequencer on this Mac), block 30");
+        assert_eq!(p["shown_as"], "accepted by LEZ (one sequencer on this computer), block 30");
         let c = &r.json["consume"];
         assert_eq!((c["stage"].as_str(), c["block"].as_str(), c["depth"].as_str()), (Some("consumed"), Some("38"), Some("3")));
         assert_eq!(r.json["out_key"]["read"], true);

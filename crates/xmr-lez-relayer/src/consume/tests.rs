@@ -124,7 +124,7 @@ fn consumed_with_agrs_action_reference() {
     assert_eq!(r.json["action_reference"], ids::to_hex(&ACTION));
     assert_eq!(r.json["records"]["used"]["statement_hash"], ids::to_hex(&w.pkg.statement_hash));
     assert_eq!(r.json["records"]["act"]["beneficiary"], ids::to_base58(&BENEFICIARY));
-    assert_eq!(r.json["shown_as"], "accepted by LEZ (one sequencer on this Mac), block 41");
+    assert_eq!(r.json["shown_as"], "accepted by LEZ (one sequencer on this computer), block 41");
     let runs = w.wallet.runs();
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0][1..], runs[1][..]);

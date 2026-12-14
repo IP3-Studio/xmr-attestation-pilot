@@ -399,11 +399,17 @@ def sc_default_flow(f):
         raise Failure("child group %d alive after stop" % pgid)
     except ProcessLookupError:
         pass
-    # state events at most four a second
+    # state events at most four a second. The fake sends them at least 0.25 s
+    # apart; these times are when this test read them, and one late read
+    # shortens one gap (round 4, T2: 0.117 s once in a loaded Nix build, with
+    # every scenario running at once). So count them per second instead: any
+    # 1 s holds at most 6 (4, and late reads of up to 0.5 s at the edges).
+    # Without the throttle (MIN_STATE_GAP 0) this flow sends far more.
     with f.lock:
         times = [t for t, _ in f.states]
+    most = max(sum(1 for u in times if t <= u < t + 1.0) for t in times)
     gaps = [b - a for a, b in zip(times, times[1:])]
-    expect(min(gaps) >= 0.2, "state events closer than 0.25 s: %.3f" % min(gaps))
+    expect(most <= 6, "%d state events within 1 s (shortest gap %.3f s)" % (most, min(gaps)))
     # start again, then shutdown with the stack running: child gone, exit 0
     since = f.count()
     f.ok("start")
@@ -749,12 +755,11 @@ def sc_build_programs_alias(f):
     f.start()
     s = f.wait(lambda s: True, "first state after the restart")
     expect(s["lez"]["setup"]["step"] == "install-programs", "saved build-programs read as %s" % s["lez"]["setup"])
+    # R4-D4: the start itself resumes the failed setup (no lez_setup needed).
     since = f.count()
     f.ok("start")
-    f.wait(lambda s: s["stack"]["phase"] == "running", "running", since=since)
-    since = f.count()
-    f.ok("lez_setup")
-    s = f.wait(lambda s: s["lez"]["ready"], "set up from install-programs", since=since)
+    f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "set up from install-programs",
+           since=since)
     seen = setup_steps_seen(f)
     expect("build-programs" not in seen and "install-programs" in seen, "steps: %s" % seen)
     return "build-programs from saved data resumes as install-programs: %s" % seen[-4:]
@@ -818,6 +823,27 @@ def sc_knob_lez_runtime(f):
 
 def make_env_knob_scenario(value):
     def sc(f):
+        if value in ("setup_failed", "not_registered"):
+            # The knob from the environment fails the setup before the first
+            # start; R4-D4: the start resumes it from that step, as the real
+            # pilot's start does, and LEZ gets ready.
+            s = f.wait(lambda s: True, "first state")
+            setup = s["lez"]["setup"]
+            want = {"setup_failed": "deploy", "not_registered": "register-set"}[value]
+            expect(setup["phase"] == "failed" and setup["step"] == want and not s["lez"]["ready"],
+                   "env %s before the start: %s" % (value, setup))
+            since = f.count()
+            f.ok("start")
+            s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"],
+                       "the start resumes the setup failed by env %s" % value, since=since)
+            with f.lock:
+                after = [st["lez"]["setup"]["step"] for _, st in f.states[since:] if st["lez"]["setup"]["step"]]
+            earlier = STEPS[:STEPS.index(want)]
+            expect(after and not any(x in after for x in earlier), "steps after the start: %s" % after)
+            t = f.set_control({"XMR_FAKE_LEZ": "down"})
+            f.wait(lambda s: s["lez"]["sequencer"] == "down", "control change after env %s" % value, timeout=1.0)
+            return "env %s: failed at %s; the start resumed it there (steps %s); control changed it in %.2f s" % (
+                value, want, after, time.monotonic() - t)
         s = start_dev(f) if value in ("ok",) else None
         if s is None:
             f.ok("start")
@@ -921,6 +947,159 @@ def sc_knob_before_command(f):
         cmds = [json.loads(l)["cmd"] for l in fh]
     expect(cmds.count("lez_setup") == 12, "command log: %s" % cmds)
     return "6 of 6: knob then lez_setup at once, set up; command log %d lines" % len(cmds)
+
+
+def notices_after(f, n, part):
+    with f.lock:
+        return [x["level"] + ": " + x["text"] for x in f.notices[n:] if part in x.get("text", "")]
+
+
+def stop_stack(f):
+    since = f.count()
+    f.ok("stop")
+    return f.wait(lambda s: s["stack"]["phase"] == "stopped", "stopped", since=since)
+
+
+SET_UP = "LEZ is set up"
+NOT_STARTED = "LEZ setup did not start"
+
+
+def sc_start_resumes_failed_setup_dev(f):
+    """R4-D4 (VB3-1): in dev a start resumes a failed setup from its failed
+    step, as engine.rs start_lez_sequencer does; the old fake kept it failed."""
+    start_dev(f)
+    since = f.count()
+    f.set_control({"XMR_FAKE_LEZ": "setup_failed"})
+    f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed", "setup failed by control", timeout=1.0, since=since)
+    s = stop_stack(f)
+    expect(s["lez"]["setup"]["phase"] == "failed" and s["lez"]["setup"]["step"] == "deploy",
+           "after the stop: %s" % s["lez"]["setup"])
+    n, since = len(f.notices), f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "the start resumes the failed setup",
+           since=since)
+    with f.lock:
+        after = [st["lez"]["setup"]["step"] for _, st in f.states[since:] if st["lez"]["setup"]["step"]]
+    expect(after and "init" not in after and "install-programs" not in after, "resumed from deploy? %s" % after)
+    expect(len(notices_after(f, n, SET_UP)) == 1 and not notices_after(f, n, NOT_STARTED),
+           "notices: %s" % notices_after(f, n, ""))
+    return "failed at deploy, Stop, Start: resumed there (steps %s), one \"%s\" notice" % (after, SET_UP)
+
+
+def sc_start_resumes_failed_setup_stagenet(f):
+    """R4-D4 (VB3-1, fake-1's stagenet case): a setup refused at register-set
+    (SetRegisteredElsewhere) is resumed by the next start: refused again while
+    the set is registered elsewhere, set up once it is not."""
+    f.wait(lambda s: True, "first state")
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "stagenet set up at the first start")
+    since = f.count()
+    f.set_control({"XMR_FAKE_LEZ": "not_registered", "XMR_FAKE_LEZ_LEDGER": "elsewhere"})
+    f.ok("lez_setup")
+    s = f.wait(lambda s: s["lez"]["setup"]["code_name"] == "SetRegisteredElsewhere", "Try again refused", since=since)
+    stop_stack(f)
+    # Still registered elsewhere: the start resumes the setup, which is refused again.
+    n, since = len(f.notices), f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running", "running", since=since)
+    end = time.monotonic() + WAIT
+    while not notices_after(f, n, "SetRegisteredElsewhere") and time.monotonic() < end:
+        time.sleep(0.1)
+    refused = notices_after(f, n, "SetRegisteredElsewhere")
+    expect(len(refused) == 1, "the resumed setup was not refused again: %s" % notices_after(f, n, ""))
+    s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed", "failed again", since=since)
+    expect(not s["lez"]["ready"], "ready while registered elsewhere")
+    # VB3's probe: the ledger knob to none, Stop, Start: set up, no lez_setup.
+    f.set_control({"XMR_FAKE_LEZ": "not_registered", "XMR_FAKE_LEZ_LEDGER": "none"})
+    stop_stack(f)
+    n, since = len(f.notices), f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"],
+               "the start resumes the refused setup", since=since)
+    expect(s["lez"]["set"]["registered"] and s["lez"]["set"]["ledger"] == "before_send", "set %s" % s["lez"]["set"])
+    with f.lock:
+        after = [st["lez"]["setup"]["step"] for _, st in f.states[since:] if st["lez"]["setup"]["step"]]
+    expect(not any(x in after for x in STEPS[:3]), "resumed from register-set? %s" % after)
+    expect(len(notices_after(f, n, SET_UP)) == 1 and not notices_after(f, n, NOT_STARTED),
+           "notices: %s" % notices_after(f, n, ""))
+    return "refused at register-set; Start resumed it (refused again: %d notice); ledger none, Start: set up (steps %s)" % (
+        len(refused), after)
+
+
+CUT = "LEZ setup stopped with the stack; it resumes at the next start"
+
+
+def setup_cut_and_still(f, s, n, what):
+    """The setup in state s was cut by a stop (lez_setup.rs stopped_by_stop):
+    not_started at a step past install-programs, the real detail; then
+    nothing moves for longer than a whole walk (9 ticks): no step, no
+    "LEZ is set up" (the round-4 fake walked on while stopped)."""
+    cut = s["lez"]["setup"]
+    expect(cut["phase"] == "not_started" and cut["step"] in STEPS[2:] and cut["detail"] == CUT
+           and cut["code_name"] is None, "%s: the setup after the stop: %s" % (what, cut))
+    since = f.count()
+    time.sleep(9 * float(f.env["XMR_FAKE_TICK"]))
+    with f.lock:
+        later = [(st["stack"]["phase"], st["lez"]["setup"]) for _, st in f.states[since:]]
+    expect(all(x == ("stopped", cut) for x in later), "%s: moved while stopped: %s" % (what, later[-1:]))
+    expect(not notices_after(f, n, SET_UP), "%s: set up while stopped: %s" % (what, notices_after(f, n, SET_UP)))
+    return cut
+
+
+def resumed_from(f, cut, n, since):
+    """The start resumed the cut setup from its step: no earlier step, no
+    warning, one "LEZ is set up"."""
+    f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "the start resumes the cut setup",
+           since=since)
+    with f.lock:
+        after = [st["lez"]["setup"]["step"] for _, st in f.states[since:] if st["lez"]["setup"]["step"]]
+    after = [x for i, x in enumerate(after) if i == 0 or after[i - 1] != x]
+    expect(after and after[0] == cut["step"] and not any(x in after for x in STEPS[:STEPS.index(cut["step"])]),
+           "resumed from %s? %s" % (cut["step"], after))
+    expect(not notices_after(f, n, NOT_STARTED), "warnings: %s" % notices_after(f, n, NOT_STARTED))
+    expect(len(notices_after(f, n, SET_UP)) == 1, "set-up notices: %s" % notices_after(f, n, SET_UP))
+    return after
+
+
+def sc_stop_cuts_setup(f):
+    """VR4-2: a Stop during the setup cuts it, as the real stop does (it waits
+    for the setup's thread, engine.rs lez_setup; lez_setup.rs
+    stopped_by_stop): not_started at its step with the real detail, nothing
+    set up while stopped. The next Start resumes it from that step with no
+    warning (the real start never meets a running setup after a stop)."""
+    f.wait(lambda s: True, "first state")
+    n, since = len(f.notices), f.count()
+    f.ok("start")
+    f.wait(lambda s: s["lez"]["setup"]["phase"] == "running" and s["lez"]["setup"]["step"] in STEPS[2:],
+           "setup running past install-programs", since=since)
+    cut = setup_cut_and_still(f, stop_stack(f), n, "stop")
+    since = f.count()
+    f.ok("start")
+    after = resumed_from(f, cut, n, since)
+    return "Start, Stop at %s: not_started there, still for 9 ticks; Start: resumed (steps %s), no warning, one \"%s\"" % (
+        cut["step"], after, SET_UP)
+
+
+def sc_mode_switch_cuts_setup(f):
+    """VR4-2: the control file's mode switch stops the stack, so it cuts the
+    setup as the stop does; back in that mode, Start resumes it."""
+    f.wait(lambda s: True, "first state")
+    n, since = len(f.notices), f.count()
+    f.ok("start")
+    f.wait(lambda s: s["lez"]["setup"]["phase"] == "running" and s["lez"]["setup"]["step"] in STEPS[2:],
+           "dev setup running past install-programs", since=since)
+    f.set_control({"XMR_FAKE_MODE": "stagenet"})
+    f.wait(lambda s: s["mode"] == "stagenet" and s["stack"]["phase"] == "stopped", "stagenet by control", since=since)
+    saved = json.load(open(os.path.join(f.data, "dev", "pilot-state.json")))["lez"]["setup"]
+    expect(saved["phase"] == "not_started" and saved["detail"] == CUT, "dev's saved setup: %s" % saved)
+    since = f.count()
+    f.set_control({"XMR_FAKE_MODE": "dev"})
+    s = f.wait(lambda s: s["mode"] == "dev", "dev again by control", since=since)
+    cut = setup_cut_and_still(f, s, n, "mode switch")
+    since = f.count()
+    f.ok("start")
+    after = resumed_from(f, cut, n, since)
+    return "dev setup cut at %s by the switch to stagenet; back in dev, Start resumed it (steps %s)" % (cut["step"], after)
 
 
 def sc_node_pin_after_accept(f):
@@ -1082,6 +1261,16 @@ SCENARIOS = [
     ("XMR_FAKE_NODE_PIN=<node>:2 after an accept: expected is the accepted pin", sc_node_pin_after_accept,
      {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "kernal"}),
     ("image ids and shipped certificates agree with the repository", sc_repo_agreement, {}),
+    # Round 4 (T2: R4-D4, VB3-1): the start resumes a setup that is not done.
+    ("dev: Stop, Start resumes a failed setup from its step", sc_start_resumes_failed_setup_dev, {}),
+    ("stagenet: Stop, Start resumes a setup refused at register-set", sc_start_resumes_failed_setup_stagenet,
+     {"XMR_FAKE_MODE": "stagenet"}),
+    # Repair R5-T2 (VR4-2): the stop cuts the setup. A 0.4 s tick: the walk
+    # lasts about 3.6 s, so the stop surely comes while it runs.
+    ("Stop during the setup cuts it; Start resumes it from its step, no warning", sc_stop_cuts_setup,
+     {"XMR_FAKE_TICK": "0.4"}),
+    ("the control file's mode switch cuts the setup too; Start resumes it", sc_mode_switch_cuts_setup,
+     {"XMR_FAKE_TICK": "0.4", "XMR_FAKE_MODE": "dev"}),
 ] + [("XMR_FAKE_LEZ=%s from the environment" % v, make_env_knob_scenario(v), {"XMR_FAKE_LEZ": v})
      for v in ("ok", "down", "unknown", "setting_up", "setup_failed", "not_registered")]
 

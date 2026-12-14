@@ -28,8 +28,9 @@
 // - LOGOS_TEST_TIMEOUT: logos-basecamp-dev gives each test file 120 s by
 //   default (`timeout`, which kills only node and would orphan Basecamp and the
 //   stack). This file needs about 4 minutes: dev LEZ setup alone takes ~75 s.
-// - XMR_PILOT_PORT_BASE must be a block base from 19000 to 20900 (section 3;
-//   20300 is U01's block in phase G); the block B to B+99 must be free, but for
+// - XMR_PILOT_PORT_BASE must be a block base from 19000 to 21900, in steps of
+//   100: the range of the supervision suite's XMR_PILOT_TEST_BASE
+//   (crates/xmr-pilot/tests/supervision.rs); the block B to B+99 must be free, but for
 //   the inspector's port when QML_INSPECTOR_PORT lies in it. The harness gives the file a fresh profile, so dev starts
 //   from nothing (LEZ setup runs in full).
 // - The file skips itself (every test logs a skip and passes) when state says
@@ -238,7 +239,8 @@ function listeners() {
 // ======================================================================= tests
 
 realTest("real pilot: hello protocol 2 without fake, the programs found, override badge, dev mode", async (app) => {
-  expect(PORT_BASE >= 19000 && PORT_BASE <= 20900 && PORT_BASE % 100 === 0, `XMR_PILOT_PORT_BASE is not a test block's base: ${process.env.XMR_PILOT_PORT_BASE}`);
+  // R4-D5: the supervision suite's range (XMR_PILOT_TEST_BASE, supervision.rs).
+  expect(PORT_BASE >= 19000 && PORT_BASE <= 21900 && PORT_BASE % 100 === 0, `XMR_PILOT_PORT_BASE is not a test block's base (19000 to 21900, in steps of 100): ${process.env.XMR_PILOT_PORT_BASE}`);
   const st = await state(app);
   expect(st.fake !== true, "state says fake");
   expect(!(await shown(app, "xmrAlpha.fakeBadge")), "the fake badge is shown against the real pilot");

@@ -40,17 +40,8 @@ pub const DEFAULT_APP_ID: &str = "xmr-attestation-pilot-alpha";
 /// `deployment.json`'s LEZ version (design 2.3): 0.4.1 at [`LEZ_COMMIT`].
 pub const LEZ_VERSION: &str = "0.4.1-3478211";
 
-/// The stored kinds by name (`app-dev` is parsed by [`Kind::parse`]).
-#[cfg_attr(not(test), allow(dead_code))]
-fn parse_kind(s: &str) -> Result<DeploymentKind, Fail> {
-    match s {
-        "stagenet" => Ok(DeploymentKind::Stagenet),
-        "dev" => Ok(DeploymentKind::Dev),
-        "throwaway" => Ok(DeploymentKind::Throwaway),
-        other => Err(Fail::usage(format!("--kind {other:?}: stagenet, dev or throwaway"))),
-    }
-}
-
+/// The stored kind's name. `--kind` is parsed only by [`Kind::parse`], whose
+/// refusal lists every kind it accepts.
 pub fn kind_name(k: DeploymentKind) -> &'static str {
     match k {
         DeploymentKind::Stagenet => "stagenet",
@@ -995,10 +986,39 @@ mod tests {
             assert!(check_interval(bad).is_err(), "{bad:?}");
         }
         for (k, n) in [("stagenet", DeploymentKind::Stagenet), ("dev", DeploymentKind::Dev), ("throwaway", DeploymentKind::Throwaway)] {
-            assert_eq!(parse_kind(k).ok(), Some(n));
+            assert_eq!(Kind::parse(k).ok().map(Kind::stored), Some(n));
             assert_eq!(kind_name(n), k);
         }
-        assert!(parse_kind("mainnet").is_err());
+        assert!(Kind::parse("mainnet").is_err());
+    }
+
+    /// R4-D7: both `--kind` texts, `Kind::parse`'s refusal and `init`'s line
+    /// in USAGE, list exactly the kinds the parser accepts.
+    #[test]
+    fn the_kind_texts_list_exactly_the_accepted_kinds() {
+        let all = [Kind::Stagenet, Kind::Dev, Kind::AppDev, Kind::AppStagenet, Kind::Throwaway];
+        // A new kind stops this match from compiling until `all` has it.
+        for k in all {
+            match k {
+                Kind::Stagenet | Kind::Dev | Kind::AppDev | Kind::AppStagenet | Kind::Throwaway => {}
+            }
+            assert_eq!(Kind::parse(k.name()).ok(), Some(k));
+        }
+        let sorted = |mut v: Vec<String>| {
+            v.sort_unstable();
+            v
+        };
+        let want = sorted(all.iter().map(|k| k.name().to_owned()).collect());
+        let refusal = match Kind::parse("mainnet") {
+            Err(Fail::Usage(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let listed = refusal.split_once(": ").expect(&refusal).1.replace(" or ", ", ");
+        assert_eq!(sorted(listed.split(", ").map(str::to_owned).collect()), want, "{refusal}");
+        let lines: Vec<&str> = crate::USAGE.lines().filter(|l| l.contains("--kind ")).collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let flag = lines[0].split("--kind ").nth(1).unwrap().split(|c: char| c == ']' || c.is_whitespace()).next().unwrap();
+        assert_eq!(sorted(flag.split('|').map(str::to_owned).collect()), want, "{}", lines[0]);
     }
 
     /// The v2 mark: `XMR-LEZ-PARAMS/2` and the policy byte (guest/build.rs),
@@ -1462,6 +1482,9 @@ mod build_sh_tests {
     //! anything is copied or built). build.sh v2 (P04) takes only the policy
     //! and the two rzup archives (stand-in files here: they are only checked
     //! to exist before the toolchain check) and refuses v1's variables.
+    //! `CARGO_HOME` is an empty scratch folder (R4-D3): build.sh only resolves
+    //! it before the toolchain check, so the tests need neither
+    //! `<repo>/.cargo-home` nor any crate, and pass with cargo's default home.
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1480,6 +1503,7 @@ mod build_sh_tests {
 
     fn build_sh_env(dir: &Path, root: &str, path: &str, v1: bool) -> (i32, String) {
         std::fs::create_dir_all(dir.join("home")).unwrap();
+        std::fs::create_dir_all(dir.join("cargo-home")).unwrap();
         let (rust, cpp) = (dir.join("rust-archive.tar.gz"), dir.join("cpp-archive.tar.xz"));
         std::fs::write(&rust, b"stand-in").unwrap();
         std::fs::write(&cpp, b"stand-in").unwrap();
@@ -1489,7 +1513,7 @@ mod build_sh_tests {
             .env("PATH", path)
             .env("HOME", dir.join("home"))
             .env("TMPDIR", dir)
-            .env("CARGO_HOME", alpha().join(".cargo-home"))
+            .env("CARGO_HOME", dir.join("cargo-home"))
             .env("XMR_LEZ_POLICY", "development")
             .env("XMR_LEZ_RZUP_RUST_ARCHIVE", &rust)
             .env("XMR_LEZ_RZUP_CPP_ARCHIVE", &cpp)
@@ -1521,6 +1545,14 @@ mod build_sh_tests {
     /// launcher) no longer refuses a good build root.
     #[test]
     fn a_gnu_stat_first_on_path_passes_the_owner_check() {
+        // build.sh runs on macOS only: past the root checks it calls BSD
+        // /usr/bin/stat -f and /usr/bin/lockf by their full paths (GNU stat
+        // and no lockf on Linux) and wants the aarch64-apple-darwin rzup
+        // toolchain. The refusals before that are tested on every system.
+        if !cfg!(target_os = "macos") {
+            eprintln!("skipped: lez/programs/build.sh gets past its root checks only on macOS (BSD stat, lockf)");
+            return;
+        }
         let dir = scratch("gnu");
         let gnubin = dir.join("gnubin");
         std::fs::create_dir_all(&gnubin).unwrap();

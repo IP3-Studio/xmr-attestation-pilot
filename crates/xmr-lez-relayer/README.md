@@ -66,7 +66,7 @@ Example, from the fake chain in the tests (`cargo test -p xmr-lez-relayer exampl
 
 ```json
 {"command":"publish","deployment":"relayer-test","sequencer":"ok","op":"Publish","stage":"published",
- "shown_as":"accepted by LEZ (one sequencer on this Mac), block 41","block":"41",
+ "shown_as":"accepted by LEZ (one sequencer on this computer), block 41","block":"41",
  "tx":"7a7a…7a7a","app_id":"xmr-attestation-pilot-alpha","agreement_id":"4242…4242","statement_hash":"f7b5…62cd",
  "approvals":{"threshold":3,"submitted":["observer-1","observer-2","observer-3"],"unused":["observer-4","observer-5"],"invalid":[]},
  "expiry":{"last_block":"40","earliest_block":"41","margin":"3","not_after_lez_height":"100000000"},
@@ -77,7 +77,7 @@ Example, from the fake chain in the tests (`cargo test -p xmr-lez-relayer exampl
            "published_at_lez_height":"41","not_after_lez_height":"100000000"}}
 ```
 
-Exit 0. Running it again gives `"stage":"already_published"`, `"shown_as":"already accepted by LEZ (one sequencer on this Mac)"`, exit 0, with nothing sent.
+Exit 0. Running it again gives `"stage":"already_published"`, `"shown_as":"already accepted by LEZ (one sequencer on this computer)"`, exit 0, with nothing sent.
 
 On a live standalone sequencer (11 December, ports 18854-18855, no programs deployed), with the real stagenet package:
 
@@ -114,7 +114,7 @@ Example, from the fake chain:
 
 ```json
 {"command":"consume","deployment":"relayer-test","sequencer":"ok","op":"Consume","stage":"consumed",
- "shown_as":"accepted by LEZ (one sequencer on this Mac), block 44","block":"44","tx":"6b6b…6b6b",
+ "shown_as":"accepted by LEZ (one sequencer on this computer), block 44","block":"44","tx":"6b6b…6b6b",
  "action_reference":"0d4c3f22…566e60","expiry":{…},"dry_run":{…},"fee":{…},
  "records":{"used":{"statement_hash":"f7b5…62cd","action_reference":"0d4c…6e60","consumed_at_lez_height":"44"},
             "act":{"app_id":"xmr-attestation-pilot-alpha","agreement_id":"4242…4242","action_reference":"0d4c…6e60",

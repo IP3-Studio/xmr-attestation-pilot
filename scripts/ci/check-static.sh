@@ -11,7 +11,8 @@
 #   check-static.sh --lgx FILE --variant NAME --version V \
 #                   --expected-images crates/xmr-lez-admin/src/expected_images.rs \
 #                   --out DIR [--work DIR]
-#   check-static.sh --self-test    (the version comparison of check 10 only)
+#   check-static.sh --self-test    (check 10: the version comparison, and the
+#                                   scan of recorded Linux ELF version info)
 #
 # Tools are taken from PATH: lgx, xmr-lez-image-id, jq, python3, llvm-nm,
 # llvm-readelf, llvm-objdump, sha256sum (or shasum).
@@ -20,10 +21,26 @@
 # the script exits 1 if any check failed. DIR receives report.txt, sha256s.txt
 # (every shipped file after bundling, so Monero's "after" hashes too: N04 F2),
 # sizes.json, glibc.txt and symbols.txt.
-set -euo pipefail
+set -eEuo pipefail
 export LC_ALL=C
 
 die() { echo "check-static: $*" >&2; exit 2; }
+
+# Never end silently. In CI1 a command that failed under set -e ended the
+# script with exit 1 and no FAIL line. Now any stop before the summary line
+# prints a FAIL line with the exit status, and the line and command that
+# failed when bash knows them. The exit status stays as it was.
+stopped_at="" finished="" self_dir=""
+trap 'stopped_at="line $LINENO: $BASH_COMMAND"' ERR
+on_exit() {
+  local rc=$? at
+  [ -z "$self_dir" ] || rm -rf "$self_dir"
+  if [ "$rc" != 0 ] && [ -z "$finished" ]; then
+    at=${stopped_at//$'\n'/ }
+    echo "FAIL check-static stopped early, exit $rc${at:+, at ${at:0:300}}" | tee -a "${report:-/dev/null}"
+  fi
+}
+trap on_exit EXIT
 
 # The Linux floor (design Q7): glibc 2.38, so Ubuntu 24.04+, Debian 13+,
 # Fedora 39+. Check 10 fails on any GLIBC_ symbol version above it.
@@ -33,12 +50,79 @@ ver_gt() {
   [ "$1" != "$2" ] &&
     [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$1" ]
 }
+# highest PREFIX FILE: the highest version after PREFIX (GLIBC_ or GLIBCXX_)
+# in FILE, or nothing. grep exits 1 when nothing matches, which is not an
+# error here; any other grep failure still is.
+highest() {
+  { grep -o "$1[0-9][0-9.]*" "$2" || [ $? = 1 ]; } | sed "s/^$1//" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1
+}
+# glibc_scan FILE: sets g and x to the highest GLIBC_ and GLIBCXX_ versions
+# named in FILE (`llvm-readelf --version-info` output), each "none" when
+# there is none. Both cases are normal (CI1): a Rust program needs no
+# GLIBCXX_, and a static or relocatable ELF has no version info at all.
+# Check 10 and the self-test call it the same way, under set -e.
+glibc_scan() {
+  g=$(highest GLIBC_ "$1")
+  x=$(highest GLIBCXX_ "$1")
+  g=${g:-none} x=${x:-none}
+}
+# over_floor G: G, a version or "none", is above the floor.
+over_floor() { [ "$1" != none ] && ver_gt "$1" "$GLIBC_FLOOR"; }
+# Recorded `llvm-readelf --version-info` output of real Linux ELFs, for the
+# self-test of check 10. Excerpts from nixpkgs' x86_64-linux glibc 2.40-66
+# and gcc 14.3.0 (lib), except the case marked as made up.
+fixtures() {
+  # libgcc_s.so.1: GLIBC_ and no GLIBCXX_, the case that ended CI1's check.
+  cat > "$1/libgcc_s.so.1" <<'EOF'
+Version needs section '.gnu.version_r' contains 2 entries:
+ Addr: 00000000000035e0  Offset: 0x0035e0  Link: 4 (.dynstr)
+  0x0000: Version: 1  File: ld-linux-x86-64.so.2  Cnt: 1
+  0x0010:   Name: GLIBC_2.3  Flags: none  Version: 20
+  0x0020: Version: 1  File: libc.so.6  Cnt: 5
+  0x0030:   Name: GLIBC_2.35  Flags: none  Version: 22
+  0x0040:   Name: GLIBC_2.14  Flags: none  Version: 21
+  0x0050:   Name: GLIBC_2.34  Flags: none  Version: 19
+  0x0060:   Name: GLIBC_2.3.2  Flags: none  Version: 18
+  0x0070:   Name: GLIBC_2.2.5  Flags: none  Version: 17
+EOF
+  # crt1.o: no version sections, so llvm-readelf prints nothing.
+  : > "$1/crt1.o"
+  # libstdc++.so.6.0.33: both; GLIBC_ up to 2.38, the floor itself.
+  cat > "$1/libstdc++.so.6" <<'EOF'
+  0x0494: Rev: 1  Flags: none  Index: 34  Cnt: 2  Name: GLIBCXX_3.4.32
+  0x04b0: Parent 1: GLIBCXX_3.4.31
+  0x04b8: Rev: 1  Flags: none  Index: 35  Cnt: 2  Name: GLIBCXX_3.4.33
+  0x04d4: Parent 1: GLIBCXX_3.4.32
+Version needs section '.gnu.version_r' contains 4 entries:
+  0x0090: Version: 1  File: libc.so.6  Cnt: 15
+  0x00a0:   Name: GLIBC_2.14  Flags: none  Version: 74
+  0x00b0:   Name: GLIBC_2.38  Flags: none  Version: 73
+  0x0150:   Name: GLIBC_2.36  Flags: none  Version: 57
+  0x0180:   Name: GLIBC_2.2.5  Flags: none  Version: 54
+EOF
+  # libc.so.6: defines GLIBC_2.39, above the floor.
+  cat > "$1/libc.so.6" <<'EOF'
+Version definition section '.gnu.version_d' contains 41 entries:
+  0x0524: Rev: 1  Flags: none  Index: 38  Cnt: 2  Name: GLIBC_2.38
+  0x0540: Parent 1: GLIBC_2.36
+  0x0548: Rev: 1  Flags: none  Index: 39  Cnt: 2  Name: GLIBC_2.39
+  0x0564: Parent 1: GLIBC_2.38
+  0x056c: Rev: 1  Flags: none  Index: 40  Cnt: 2  Name: GLIBC_ABI_DT_RELR
+  0x0590: Rev: 1  Flags: none  Index: 41  Cnt: 1  Name: GLIBC_PRIVATE
+EOF
+  # Made up: GLIBCXX_ and no GLIBC_.
+  cat > "$1/cxx-only.so" <<'EOF'
+Version needs section '.gnu.version_r' contains 1 entries:
+  0x0000: Version: 1  File: libstdc++.so.6  Cnt: 1
+  0x0010:   Name: GLIBCXX_3.4  Flags: none  Version: 2
+EOF
+}
 self_test() {
-  local bad=0 a b want got
+  local bad=0 a b want got f g x
   # A B want: "y" when A is above B. 2.39 above 2.38 is the case VD-5 found.
   while read -r a b want; do
     if ver_gt "$a" "$b"; then got=y; else got=n; fi
-    [ "$got" = "$want" ] || { echo "self-test: ver_gt $a $b gave $got, want $want" >&2; bad=1; }
+    [ "$got" = "$want" ] || { echo "FAIL self-test: ver_gt $a $b gave $got, want $want"; bad=1; }
   done <<'CASES'
 2.39 2.38 y
 2.40 2.38 y
@@ -50,10 +134,26 @@ self_test() {
 2.2.5 2.38 n
 2.38.1 2.38 y
 CASES
-  ver_gt "2.39" "$GLIBC_FLOOR" || { echo "self-test: floor $GLIBC_FLOOR lets GLIBC_2.39 through" >&2; bad=1; }
-  ver_gt "2.38" "$GLIBC_FLOOR" && { echo "self-test: floor $GLIBC_FLOOR refuses GLIBC_2.38" >&2; bad=1; }
-  [ "$bad" = 0 ] || exit 1
-  echo "check-static: self-test passed (GLIBC floor $GLIBC_FLOOR)"
+  ver_gt "2.39" "$GLIBC_FLOOR" || { echo "FAIL self-test: floor $GLIBC_FLOOR lets GLIBC_2.39 through"; bad=1; }
+  ver_gt "2.38" "$GLIBC_FLOOR" && { echo "FAIL self-test: floor $GLIBC_FLOOR refuses GLIBC_2.38"; bad=1; }
+  # Check 10 on the fixtures: FILE, then G and X as glibc.txt records them,
+  # then "y" when G is above the floor. Before the CI1 fix, the first two
+  # cases ended the script here with exit 1 and no message.
+  self_dir=$(mktemp -d "${TMPDIR:-/tmp}/check-static-self-test.XXXXXX")
+  fixtures "$self_dir"
+  while read -r f a b want; do
+    glibc_scan "$self_dir/$f"
+    if over_floor "$g"; then got=y; else got=n; fi
+    [ "$g $x $got" = "$a $b $want" ] || { echo "FAIL self-test: check 10 on $f gave GLIBC_$g GLIBCXX_$x ($got), want GLIBC_$a GLIBCXX_$b ($want)"; bad=1; }
+  done <<'CASES'
+libgcc_s.so.1 2.35 none n
+crt1.o none none n
+libstdc++.so.6 2.38 3.4.33 n
+libc.so.6 2.39 none y
+cxx-only.so none 3.4 n
+CASES
+  if [ "$bad" != 0 ]; then finished=1; exit 1; fi
+  echo "check-static: self-test passed (GLIBC floor $GLIBC_FLOOR; check 10 on 5 recorded ELFs)"
 }
 if [ "${1:-}" = --self-test ]; then self_test; exit 0; fi
 
@@ -328,19 +428,30 @@ gate "platform .lgx" "$lgx_bytes" 135000000 150000000
 gate "variant uncompressed" "$var_bytes" 250000000 300000000
 
 # ---- 10. Linux: the GLIBC_ and GLIBCXX_ floors (RF M1) ----------------------
+# Per ELF, the highest GLIBC_ and GLIBCXX_ versions (glibc_scan; "none" is
+# normal). An ELF whose version info llvm-readelf cannot read fails, and so
+# does an ELF variant without ELF files: the floor would not be shown.
 : > "$out/glibc.txt"
 if [ "$objfmt" = elf ]; then
-  hi_all=""
+  hi_all="" unread=""
   for o in $objs; do
-    llvm-readelf --version-info "$V/$o" 2>/dev/null > "$work/ver.txt" || true
-    g=$(grep -o 'GLIBC_[0-9][0-9.]*' "$work/ver.txt" | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-    x=$(grep -o 'GLIBCXX_[0-9][0-9.]*' "$work/ver.txt" | sed 's/GLIBCXX_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-    echo "$o GLIBC_${g:-none} GLIBCXX_${x:-none}" >> "$out/glibc.txt"
-    if [ -n "$g" ] && ver_gt "$g" "$GLIBC_FLOOR"; then hi_all="$hi_all $o:$g"; fi
+    if llvm-readelf --version-info "$V/$o" > "$work/ver.txt" 2> "$work/ver.err"; then
+      glibc_scan "$work/ver.txt"
+      echo "$o GLIBC_$g GLIBCXX_$x" >> "$out/glibc.txt"
+      if over_floor "$g"; then hi_all="$hi_all $o:$g"; fi
+    else
+      echo "$o unreadable: $(head -1 "$work/ver.err")" >> "$out/glibc.txt"
+      unread="$unread $o"
+    fi
   done
   sed 's/^/     /' "$out/glibc.txt" | tee -a "$report"
-  if [ -z "$hi_all" ]; then pass "GLIBC_: highest at most $GLIBC_FLOOR (the Linux floor) in every ELF; GLIBCXX_ recorded in glibc.txt"
-  else fail "GLIBC_ above the $GLIBC_FLOOR floor:$hi_all"; fi
+  nelf=$(wc -l < "$out/glibc.txt" | tr -d ' ')
+  [ "$nelf" != 0 ] || fail "GLIBC_: no ELF file found in $variant"
+  [ -z "$hi_all" ] || fail "GLIBC_ above the $GLIBC_FLOOR floor:$hi_all"
+  [ -z "$unread" ] || fail "GLIBC_: llvm-readelf --version-info could not read:$unread"
+  if [ "$nelf" != 0 ] && [ -z "$hi_all" ] && [ -z "$unread" ]; then
+    pass "GLIBC_: highest at most $GLIBC_FLOOR (the Linux floor) in every ELF ($nelf); GLIBCXX_ recorded in glibc.txt"
+  fi
 else
   echo "n/a: $variant has no ELF files" > "$out/glibc.txt"
   pass "GLIBC_/GLIBCXX_: not applicable on $variant"
@@ -379,4 +490,5 @@ jq -n --arg v "$variant" --arg ver "$version" --arg sha "$lgx_sha" --argjson lb 
     gates: {lgx: {warn: 135000000, fail: 150000000}, variant_uncompressed: {warn: 250000000, fail: 300000000}}}' > "$out/sizes.json"
 
 echo "check-static: $fails failed, $warns warnings" | tee -a "$report"
+finished=1
 [ "$fails" = 0 ]

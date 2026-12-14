@@ -69,8 +69,19 @@
           guests = import ./nix/guests.nix (common // { inherit module; });
 
           checks = import ./nix/checks.nix (common // programs // { inherit module; }); # N05
+
+          # The unit tests' toolchains (ci.yml job `unit-tests`): Rust 1.94.1
+          # from the pinned rust-overlay (the toolchain of
+          # nix/alpha-programs.nix), and node and python3 from the pinned
+          # nixpkgs. A devShell only: no package, check or app uses it.
+          # macOS: mkShellNoCC, as the darwin stdenv's DEVELOPER_DIR and
+          # SDKROOT make /usr/bin/python3 (the xcrun stub the tests call) run
+          # a python3 from PATH as its child, which a test's kill misses.
+          testsShell = (if pkgs.stdenv.hostPlatform.isDarwin then pkgs.mkShellNoCC else pkgs.mkShell) {
+            packages = [ pkgs.rust-bin.stable."1.94.1".minimal pkgs.nodejs pkgs.python3 ];
+          };
         in
-        { inherit alphaPrograms lezPrograms monero guests module checks; };
+        { inherit alphaPrograms lezPrograms monero guests module checks testsShell; };
 
       out = forAllSystems perSystem;
     in
@@ -87,5 +98,8 @@
       apps = forAllSystems (system: out.${system}.module.apps);
 
       checks = forAllSystems (system: out.${system}.checks);
+
+      # `nix develop .#tests`: cargo, node and python3 for the unit tests.
+      devShells = forAllSystems (system: { tests = out.${system}.testsShell; });
     };
 }

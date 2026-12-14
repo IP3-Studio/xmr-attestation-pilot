@@ -54,7 +54,7 @@ fn published_with_observers_one_two_three() {
     assert_eq!((r.exit, stage(&r)), (0, "published"), "{}", r.json);
     assert_eq!(r.json["block"], "41");
     assert_eq!(r.json["tx"], ids::to_hex(&TX));
-    assert_eq!(r.json["shown_as"], "accepted by LEZ (one sequencer on this Mac), block 41");
+    assert_eq!(r.json["shown_as"], "accepted by LEZ (one sequencer on this computer), block 41");
     assert_eq!(r.json["record"]["statement_hash"], ids::to_hex(&w.pkg.statement_hash));
     assert_eq!(r.json["record"]["published_at_lez_height"], "41");
     assert_eq!(r.json["approvals"]["submitted"], json!(["observer-1", "observer-2", "observer-3"]));

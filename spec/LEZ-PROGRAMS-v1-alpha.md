@@ -6,6 +6,8 @@
 
 **Revision 4, round 3 (13 December 2026, task D03).** Brought in line with the round-3 fixes and tests, each checked against its build report or the code: the texts "this computer" (7.5, 8.4, 10.1), `show`'s `CFG` with `attest_program` and the usage text (7.6), the cap on RocksDB's info log (8.1), the equivocation commands on an install's own chain (8.3), and 9.2's v2 preamble with the cases DEP-6, B1-1 and B1-2. The changelog's "Revision 4, D03" lists each change.
 
+**Revision 4, round 4 (14 December 2026, task D04).** Brought in line with round 4, each statement checked against the code: the relayer's and `xmr-lez-client`'s own `shown_as` say "this computer" too (7.5), and CI runs the host tests of 9.1 on Linux. The changelog's "Revision 4, D04" lists each change.
+
 **S0 (12 December 2026, throwaway chain, PASS):** the wallet accepts `--actor <H>@<H>:sign` with `--payer <admin>`; header-signed admin instructions applied on P and C (9 of 9); the old admin, an admin compiled into the guests and the relayer exit `NotAdmin` (14 of 14); DEP-1 passes with guests built before the chain in another root; two instances of the same image on one chain cannot administer each other; and a transfer to a header account before `CreateHeader` does not block the deploy (`CreateHeader` checks only the loader's own actor state, `lee/program_loader/src/lib.rs:254-264`).
 
 Revision 3 status: revision 3, 11 December 2026, design for phase D, corrected from what the phase D build (10 and 11 December), its tests and reviews (11 December) and the final run of 9.2 on a throwaway standalone chain (54 of 54 cases passed, `evidence/phase-d-standalone-2026-12-11.json`) found; changes in the changelog. Revision 2 applied a security review and a feasibility review of revision 1. Nothing has run on the stagenet deployment yet. It builds on `ADDENDUM-v1-alpha.md` (revision 2), `OBSERVER-v1-alpha.md` (revision 3), `APP-v1-alpha.md` (draft 1), `docs/02` sections 8 to 13, `docs/05` items LEZ-301 to LEZ-308, `docs/06`, `schemas/verified-payment.schema.json`, the phase B gate (`../gate/README.md`, whose "Rules for the phase D programs" are binding here) and the two phase D grounding reports: `grounding/lez-v0.4.1-programs.md` (below: the grounding note) and `../lez/standalone/README.md` (below: the standalone README). Where this document and `docs/02` differ, this document governs the alpha's LEZ side. It adds to the addendum and changes none of its bytes.
@@ -660,15 +662,15 @@ The real stagenet package has five approvals (`evidence/phase-c-stagenet-attesta
 | `included` (block) | in a block; outcome not read yet | "in block N, checking" |
 | `reverted` (block, fee, probable code) | receipt `success: false` | "LEZ refused it in block N; fee paid" |
 | `dropped` | not in a block after the wait | "not picked up; will retry" |
-| `published` / `consumed` | the record read back from the sequencer's state with the expected statement hash (`VP`; `USED` and `ACT`) | "accepted by LEZ (one sequencer on this Mac), block N" |
-| `already_published` / `already_consumed` | the record was already there with this statement's hash (R7, K3, R13) | "already accepted by LEZ (one sequencer on this Mac)" |
+| `published` / `consumed` | the record read back from the sequencer's state with the expected statement hash (`VP`; `USED` and `ACT`) | "accepted by LEZ (one sequencer on this computer), block N" |
+| `already_published` / `already_consumed` | the record was already there with this statement's hash (R7, K3, R13) | "already accepted by LEZ (one sequencer on this computer)" |
 | `applied` / `already_applied` | an admin instruction's record read back with the requested value, written now or already there | as `published` and `already_published` |
 | `transitional` | the records read are not consistent yet (2.4 item 4) | "blocks are landing; reading again" |
 | `lez_error` | an unexpected revert reason or a record that cannot be (7.2, 2.4 item 4) | "LEZ answered something impossible" |
 | `unknown` | the sequencer failed the identity check of 8.1 | "sequencer: unknown" |
 | `error` | the wallet could not run, an RPC call failed or no hash was printed | "error" |
 
-**0.2.0 (the app ships for Linux too).** The view's own copy of the two "accepted" texts says "this computer": "accepted by LEZ (one sequencer on this computer), block N" and "already accepted by LEZ (one sequencer on this computer)" (`basecamp/src/qml/alpha.js`). So does the pilot's own copy (`crates/xmr-pilot/src/wording.rs`, `ACCEPTED` and `ALREADY_ACCEPTED`), which fills in `shown_as` in its state, so the agreement, publish and consume lines read "this computer" in 0.2.0. Only the tools' own command-line `shown_as` still says "this Mac" (the relayer, `crates/xmr-lez-relayer/src/common.rs`, and `xmr-lez-client`, `crates/xmr-lez-client/src/submit.rs`); the pilot never copies a tool's `shown_as` (`crates/xmr-pilot/src/lez.rs`), so the app does not show it.
+**0.2.0 (the app ships for Linux too).** Every copy of the two "accepted" texts says "this computer", as the table above: the view's own (`basecamp/src/qml/alpha.js`); the pilot's (`crates/xmr-pilot/src/wording.rs`, `ACCEPTED` and `ALREADY_ACCEPTED`), which fills in `shown_as` in its state, so the agreement, publish and consume lines read "this computer"; and, since round 4, the tools' own command-line `shown_as` (the relayer, `crates/xmr-lez-relayer/src/common.rs`, and `xmr-lez-client`, `crates/xmr-lez-client/src/submit.rs`). The pilot still never copies a tool's `shown_as` (`crates/xmr-pilot/src/lez.rs`). "this Mac" is left only in the v1 tools of the tag `v1-alpha` and in their outputs recorded on 11 December (`evidence/phase-d-*.json`, and the pilot's test fixtures from those runs in `crates/xmr-pilot/tests/fixtures/lez/live/`).
 
 Only `published` and `consumed` (and their `already_` forms), which come from reading the record back, are success. A transport acceptance, a hash, an inclusion or a receipt alone is not (`docs/06` CON-012; `docs/02` 12). Readback counts only from a sequencer that passed the identity check of 8.1, at the start of the run and again, with the same pid, before each send, before `dropped` is logged and after each readback, before any final stage; otherwise every stage shows as unknown, nothing counts as success, nothing final is logged and the transaction stays resumable. There are no events to subscribe to on the sequencer (`rpc/src/lib.rs`; grounding note 10), so the app polls `status`. **Assumption A6:** a standalone block is not reverted once produced (`finality_depth` 35 in `local.json:17` was not traced; `lez/sequencer/core/src/lib.rs:1297` mentions block reverts); `status` reports how many blocks deep each record's transaction is.
 
@@ -796,6 +798,8 @@ A dev deployment for the app's regtest mode, if wanted, is the same with `--kind
 ## 9. Tests
 
 ### 9.1 Host tests (`cargo test`, inside the sandbox)
+
+**CI (0.2.0, round 4).** The job `unit-tests` of `.github/workflows/ci.yml` runs these tests on Linux (ubuntu-24.04, x86_64): the root workspace's `cargo test --locked --workspace` (the wire crate, `xmr-lez-client`, the relayer and the admin tool among them), and, after `scripts/fetch-third-party.sh`, `cargo test --locked` in `lez/programs`, which builds only the logic crate (the per-handler tests, the cross-check and the flow simulator).
 
 - **`xmr-lez-wire`:** every seed and PDA against fixed vectors; every record and message round-trips and rejects a short input, a trailing byte, an unknown tag or variant and a `bool` of 2; the exit-code table is total and injective over the protocol's error enums.
 - **Cross-check, in the program workspace:** the wire crate's `account(program, seed)` equals `AccountId::for_public_pda` on 1,000 seeded random inputs; its clock ids equal `clock_actor()`; its Borsh encodings of `StateReply` and `Reply::BlockId` decode with lee_core's and clock_core's types.
@@ -945,6 +949,13 @@ The admin key, the relayer's payer key and the sequencer's channel key are unenc
 | A12 | a genesis whose only action is one `supply_account` to a fresh key sets up, self-stakes and produces blocks (8.2) | DEP-1 (every throwaway run uses it) |
 
 ## Changelog
+
+Revision 4, D04 (14 December 2026, phase G round 4, task D04): in line with the round-4 changes T1 and T4, each statement checked against the code.
+
+- **Header:** the D04 note.
+- **7.5:** the relayer's and `xmr-lez-client`'s command-line `shown_as` say "this computer" (R4-D6), so the table shows "this computer" and the 0.2.0 note says where "this Mac" is left (the v1 tools and their recorded outputs). D03's entry below keeps its history.
+- **9.1:** CI runs the host tests on Linux x86_64 (ci.yml `unit-tests`, R4-D1).
+- **Checked and unchanged:** 7.6's two `--kind` lists (v1 `stagenet|dev|throwaway`, v2 `app-dev|app-stagenet`); the admin tool's USAGE lists all five kinds, and a new test (`setup.rs`, R4-D7) keeps it and the parser's refusal to exactly the accepted kinds.
 
 Revision 4, D03 (13 December 2026, phase G round 3, task D03): in line with the round-3 reports (F02, U02, N07, SF1) and the tests V01 and K02. Measured test numbers are left for the hand-off.
 

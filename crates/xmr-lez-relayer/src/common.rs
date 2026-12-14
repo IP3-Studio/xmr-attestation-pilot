@@ -185,7 +185,7 @@ pub fn shown_as(o: &Outcome) -> String {
         Stage::RefusedInSimulation => format!("LEZ would refuse: {name}"),
         Stage::Included => format!("in block {block}, checking"),
         Stage::Reverted => format!("LEZ refused it in block {block}; fee paid"),
-        Stage::Published | Stage::Consumed => format!("accepted by LEZ (one sequencer on this Mac), block {block}"),
+        Stage::Published | Stage::Consumed => format!("accepted by LEZ (one sequencer on this computer), block {block}"),
         other => other.shown_as().to_owned(),
     }
 }
@@ -236,7 +236,7 @@ mod tests {
         assert_eq!(shown_as(&o), "refused before sending: Expired");
         let mut o = local(Op::Consume, Stage::Consumed, None, "");
         o.block = Some(41);
-        assert_eq!(shown_as(&o), "accepted by LEZ (one sequencer on this Mac), block 41");
+        assert_eq!(shown_as(&o), "accepted by LEZ (one sequencer on this computer), block 41");
         assert_eq!(bad_package(Op::Publish, "x").code_name.as_deref(), Some("BadPackage"));
     }
 }

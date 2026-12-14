@@ -27,6 +27,7 @@
 // --user-dir (the fake's dev setup must not have run yet) and a control file
 // that is absent or {} at the start; it leaves the fake stopped, in dev mode.
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   run, control, hasControl, prop, ev, shown, text, enabled, click, until, expect,
   state, stackPhase, setText, fakeTest, pathsOnPage, BASE58_ADDRESS, exists,
@@ -38,6 +39,20 @@ const DISCLAIMER = "Not an official Logos app. Demo and research only, test coin
 const SETUP_STEPS = ["init", "install-programs", "deploy", "register-set", "allow-set",
   "consumer-config", "consumer-unpause", "show"];
 
+// The lez_setup commands in the fake's command log (XMR_FAKE_COMMAND_LOG, one
+// JSON line per command), or -1 when the run keeps no log.
+function setupCommandsLogged() {
+  const log = process.env.XMR_FAKE_COMMAND_LOG || "";
+  if (!log) return -1;
+  let lines = [];
+  try { lines = readFileSync(log, "utf8").split("\n"); } catch (e) { return 0; }
+  let n = 0;
+  for (const l of lines) {
+    try { if (JSON.parse(l).cmd === "lez_setup") n += 1; } catch (e) { /* a partial or empty line */ }
+  }
+  return n;
+}
+
 async function badge(app) {
   return await text(app, "xmrAlpha.lezStateBadge");
 }
@@ -46,7 +61,9 @@ async function badge(app) {
 // a knob written just before a command only at its next 250 ms poll (it now
 // reads the control file before each command), and the refusal's toast could
 // cover the button, so the synthesized click was lost (click() now closes a
-// toast that covers its item; lib/xmr-ui.mjs uncover).
+// toast that covers its item; lib/xmr-ui.mjs uncover). Round 4 (VB3-1): the
+// fake's Start now resumes a failed setup, as the real pilot's does, so one
+// lost retry no longer fails the certificate case's starts as well.
 async function untilBadge(app, want) {
   await until(app, async () => (await shown(app, "xmrAlpha.lezStateBadge")) && (await badge(app)) === want,
     `lezStateBadge "${want}"`, 30000);
@@ -302,9 +319,22 @@ fakeTest("stagenet: setup stopped before register-set: LEZ SETUP FAILED, Create 
 
   control({ XMR_FAKE_LEZ_LEDGER: "none" });
   await until(app, async () => (await shown(app, "xmrAlpha.lez.retrySetup")) && (await enabled(app, "xmrAlpha.lez.retrySetup")), "Try again, again");
+  const logged = setupCommandsLogged();
   await click(app, "xmrAlpha.lez.retrySetup");
-  await until(app, async () => (await ev(app, "xmrAlpha.root", "st.lez.setup.phase")) !== "failed",
-    "the second Try again reached the pilot (setup running or done)", 10000);
+  try {
+    await until(app, async () => (await ev(app, "xmrAlpha.root", "st.lez.setup.phase")) !== "failed",
+      "the second Try again: setup running or done", 10000);
+  } catch (e) {
+    // VB3-2: a retry the pilot refuses within one tick sends no "running"
+    // state (states are sent at most 4 a second), so the view alone cannot
+    // tell a lost click from a refusal; the fake's command log can.
+    const now = setupCommandsLogged();
+    const why = logged < 0 ? "the click was lost, or the pilot refused it again (XMR_FAKE_COMMAND_LOG would tell which)"
+      : now > logged ? "the pilot got it and refused it again (lez_setup is in the fake's command log)"
+        : "the click never reached the pilot (no new lez_setup in the fake's command log)";
+    const where = await text(app, "xmrAlpha.lez.setFailed").catch(() => "?");
+    throw new Error(`the second Try again left the setup failed for 10 s: ${why}; ${where}`);
+  }
   await untilBadge(app, "SEQUENCER OK");
   await until(app, async () => !(await shown(app, "xmrAlpha.lez.retrySetup")), "Try again hidden once set up");
   const after = await text(app, "xmrAlpha.lez.setStatus");

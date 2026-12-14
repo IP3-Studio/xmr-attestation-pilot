@@ -43,6 +43,17 @@ Round 3 (U02):
 - R3-D7: a saved setup step build-programs (0.1.x data, test runs) is read
   as install-programs.
 
+Round 4 (R4-D4, VB3-1): every start runs or resumes a LEZ setup that is not
+done and not held, a failed one too, from the step it stopped at, as the real
+pilot's start does (engine.rs start_lez_sequencer). The stop cuts a running
+setup, as the real stop does (lez_setup.rs stopped_by_stop; VR4-2): it ends
+the walk and leaves the setup not_started at the step it reached, with the
+detail "LEZ setup stopped with the stack; it resumes at the next start", so
+nothing more is set up while the stack is stopped, and the next start resumes
+it from that step with no warning. A walk still running at a start is not
+started twice: the start sends the real pilot's warning "The <mode> LEZ setup
+did not start: LEZ setup is already running." (lez_setup()'s refusal).
+
 Scripted amounts (section 8):
   0.404 XMR          create-agreement refused AddressNotWithheld; failed
   0.503              publish refused_locally SetNotAllowed, can_send true
@@ -324,6 +335,7 @@ class Fake:
         self.reported_pgids = []
         self.forced_unknown = 0  # >0 while a script holds the sequencer unknown
         self.pending_pins = {}  # node -> the certificate shown in this run, unanswered
+        self.setup_walk = None  # the token of the LEZ setup walk now scheduled, if any
         try:
             self.port_base = int(os.environ.get("XMR_PILOT_PORT_BASE", "18700"))
         except ValueError:
@@ -468,6 +480,7 @@ class Fake:
             return
         if self.phase != "stopped":
             self.stop_children()
+            self.cut_setup()
             self.phase = "stopped"
             self.detail = "The stack is stopped."
         self.save()
@@ -503,6 +516,7 @@ class Fake:
         self.lez = self.default_lez()
         self.lez = self.lez if not isinstance(saved.get("lez"), dict) else dict(self.lez, **saved["lez"])
         self.lez["held"] = False
+        self.setup_walk = None  # a walk of the other mode's chain ends here
         # R3-D7: the old name of step 2 is read as the new one.
         if isinstance(self.lez.get("setup"), dict) and self.lez["setup"].get("step") == "build-programs":
             self.lez["setup"] = dict(self.lez["setup"], step="install-programs")
@@ -709,11 +723,18 @@ class Fake:
     def walk_setup(self, steps, start_at=None):
         lez = self.lez
         idx = steps.index(start_at) if start_at in steps else 0
+        # One walk at a time: a newer walk, or a mode switch, ends this one.
+        walk = object()
+        self.setup_walk = walk
 
         def step(i):
+            if self.setup_walk is not walk:
+                return
             if lez["held"] or lez["setup"]["phase"] != "running":
+                self.setup_walk = None
                 return
             if i == len(steps):
+                self.setup_walk = None
                 self.finish_setup()
                 self.notice("info", "LEZ is set up: the observer set is registered and allowed.")
                 self.changed()
@@ -722,6 +743,7 @@ class Fake:
             name = steps[i]
             if (name == "register-set" and self.mode == "stagenet"
                     and self.knob("XMR_FAKE_LEZ_LEDGER") == "elsewhere"):
+                self.setup_walk = None
                 lez["setup"] = {"phase": "failed", "step": name, "code_name": "SetRegisteredElsewhere",
                                 "detail": "This observer set is registered on another LEZ zone"}
                 self.notice("error", "LEZ setup stopped: this observer set is registered on another zone "
@@ -936,8 +958,7 @@ class Fake:
                             + ("; the first start sets up its LEZ chain, %s" % STAGENET_SETUP_TIME if first else ""))
         self.reply(cid)
         self.start_child()
-        if self.lez["setup"]["phase"] in ("not_started", "running") and not self.lez["held"]:
-            self.walk_setup(DEV_STEPS if self.mode == "dev" else STAGENET_STEPS, self.lez["setup"]["step"])
+        self.resume_setup()
         self.changed()
 
         def up():
@@ -946,6 +967,39 @@ class Fake:
                 self.detail = "Five observers and the coordinator are running"
                 self.changed()
         self.after(TICK * 2, up)
+
+    def resume_setup(self):
+        """engine.rs start_lez_sequencer (R4-D4, VB3-1): every start runs or
+        resumes a setup that is not done and not held, a failed one too, from
+        the step it stopped at (the real pilot resumes from its recorded
+        progress), a setup the stop cut (not_started at its step) too. A walk
+        still scheduled is not started twice: the start warns as the real
+        pilot does when lez_setup() refuses ("LEZ setup is already running").
+        Since the stop cuts the walk (cut_setup), a start after a stop never
+        meets one."""
+        setup = self.lez["setup"]
+        if setup["phase"] == "done" or self.lez["held"]:
+            return
+        if setup["phase"] == "running" and self.setup_walk is not None:
+            self.notice("warning", "The %s LEZ setup did not start: LEZ setup is already running." % self.mode)
+            return
+        self.walk_setup(DEV_STEPS if self.mode == "dev" else STAGENET_STEPS, setup["step"])
+
+    def cut_setup(self):
+        """The stop cuts a running setup (VR4-2): the real one stops the LEZ
+        tools first and waits for the setup's thread (engine.rs lez_setup,
+        stop_stack_for), which ends between steps as lez_setup.rs
+        stopped_by_stop: not_started at the step it reached, nothing marked
+        failed, no notice. The next start resumes it from that step. A setup
+        the XMR_FAKE_LEZ knob holds (setting_up) stays as the knob put it."""
+        self.setup_walk = None
+        setup = self.lez["setup"]
+        if setup["phase"] != "running" or self.lez["held"]:
+            return
+        self.lez["setup"] = {"phase": "not_started", "step": setup["step"], "code_name": None,
+                             "detail": "LEZ setup stopped with the stack; it resumes at the next start"}
+        self.changed()
+        self.save()
 
     def check_node_pins(self):
         """pins.rs pin_node for the node XMR_FAKE_NODE_PIN names: None when
@@ -1013,6 +1067,7 @@ class Fake:
             return self.reply(cid, error="The stack is not running.")
         self.phase = "stopping"
         self.detail = "Stopping the observers, the wallets and the LEZ sequencer"
+        self.cut_setup()
         self.reply(cid)
         self.changed()
 

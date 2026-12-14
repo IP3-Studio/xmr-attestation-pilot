@@ -78,7 +78,7 @@ What the alpha does not claim (the app says so on screen):
 - Stagenet's 10 confirmations are not reorg-safe: the whole network's hash rate is small enough for a few desktop CPUs to rewrite that depth.
 - The standalone LEZ is one sequencer on one machine. It executes the programs for real, but nobody else re-executes or proves them, and LEZ execution is public.
 - Keys are files readable by your user only, not encrypted. Any program running as your user can read them.
-- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.38 or later).
+- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.38 or later), and CI also runs the unit tests on Linux x86_64.
 
 ## Directory map
 
@@ -98,7 +98,7 @@ What the alpha does not claim (the app says so on screen):
 | `crates/xmr-lez-standalone` | Sets up, starts, checks and stops a standalone LEZ sequencer from Rust (replaces `lez_standalone.py` at run time) |
 | `lez/programs` | The attestation and consumer programs: their own cargo workspace and `Cargo.lock`; `build.sh` builds the RISC Zero guests; `prebuilt/v2/` holds the committed v2 guests and their `MANIFEST.json` |
 | `lez/standalone` | Builds and runs LEZ v0.4.1's standalone sequencer and wallet without Docker (developer tools) |
-| `flake.nix`, `nix/` | The package build: the five programs, LEZ's sequencer and wallet, the official Monero binaries and the guests, flat beside the plugin |
+| `flake.nix`, `nix/` | The package build: the five programs, LEZ's sequencer and wallet, the official Monero binaries and the guests, flat beside the plugin; and the devShell `tests`, the unit tests' toolchains |
 | `lez/tests` | Integration tests of the programs on a fresh standalone chain (an `app-stagenet` deployment with 2 s blocks) |
 | `basecamp` | The Basecamp app: C++ backend, QML view, `.rep` contract, a fake pilot, native, node and UI tests, nix flake |
 | `gate` | The phase B gas gate: benches, results and the third-party pins they build against |
@@ -110,12 +110,14 @@ What the alpha does not claim (the app says so on screen):
 
 ## Getting the dependencies
 
-**Rust crates.** `Cargo.lock` (and `lez/programs/Cargo.lock`) pins every crate. The alpha builds offline from a cargo home inside the repository; several scripts and tests expect it at `.cargo-home`:
+**Rust crates.** `Cargo.lock` (and `lez/programs/Cargo.lock`) pins every crate. The alpha builds offline from a cargo home inside the repository, which several scripts expect at `.cargo-home` (for example `lez/programs/build.sh` and `lez/standalone/build.sh`):
 
 ```sh
 export CARGO_HOME=$PWD/.cargo-home
 cargo fetch --locked                                    # once, online
 ```
+
+The tests do not need it: they also run online with cargo's default home, as CI runs them ("Build and test" below).
 
 **Third-party sources.** LEZ v0.4.1 (commit `3478211`) and the RISC Zero and LEZ forks of `keccak`, `curve25519-dalek`, `crypto-bigint`, `k256` and `sha2` are not in the repository. Fetch them once:
 
@@ -130,7 +132,7 @@ The script pins each source by commit and by SHA-256 (see its header) and unpack
 (cd lez/programs && cargo fetch --locked)
 ```
 
-**Toolchains.** Rust stable (the workspace was tested with 1.94.1), Python 3.9 or later (the harnesses and the reference), Node.js (the app's node tests) and nix (the package and the Basecamp app). The installed app needs none of these. Only rebuilding the RISC Zero guests needs rzup's `rust 1.94.1`, `cpp 2024.1.5`, `r0vm 3.1.0` and `cargo-risczero 3.1.0` (`curl -L https://risczero.com/install | bash`, then `rzup install ...`). LEZ's standalone sequencer needs Rust 1.95 or later (LEZ pins 1.98.1).
+**Toolchains.** Rust stable (the workspace was tested with 1.94.1), Python 3.9 or later (the harnesses and the reference), Node.js (the app's node tests) and nix (the package and the Basecamp app). The installed app needs none of these. `nix develop .#tests` gives the unit tests' toolchains, pinned by the flake: Rust 1.94.1 from the pinned rust-overlay (the compiler the package's programs are built with), and Node.js 22.19.0 and Python 3.13.7 from the pinned nixpkgs. Tests that start `/usr/bin/python3` by its path (some pilot and node tests) still use the system's Python. Only rebuilding the RISC Zero guests needs rzup's `rust 1.94.1`, `cpp 2024.1.5`, `r0vm 3.1.0` and `cargo-risczero 3.1.0` (`curl -L https://risczero.com/install | bash`, then `rzup install ...`). LEZ's standalone sequencer needs Rust 1.95 or later (LEZ pins 1.98.1).
 
 **Monero binaries.** The harnesses and the app's supervisor use the official Monero CLI v0.18.5.5 for macOS on Apple silicon, unpacked at `tools/monero-aarch64-apple-darwin11-v0.18.5.5/`:
 
@@ -172,6 +174,12 @@ The app's tests, from `basecamp/`:
 for t in node-tests/*-tests.mjs; do node "$t"; done   # view logic, no Basecamp needed
 python3 -I -B fake-pilot/test_fake_pilot.py
 nix run .#ui-tests -- --user-dir "$TMPDIR/xmr-ui-tests"   # every tests/*.mjs inside Basecamp 0.4.0
+```
+
+**In CI.** The job `unit-tests` of `.github/workflows/ci.yml` runs the unit suites on Linux (ubuntu-24.04, x86_64) through `nix develop .#tests`, with cargo's default home and the crates from crates.io: `cargo test --locked --workspace`, the `lez/programs` tests after `scripts/fetch-third-party.sh`, the node tests and the fake pilot test. It does not run the ignored tests, the Python reference, the LEZ integration tests or the UI tests. One `build.sh` test skips itself there, with its reason printed, because `lez/programs/build.sh` gets past its first checks only on macOS. Two node tests skip only their zsh runs there, with the reason printed, because the runner has no zsh. The same works locally, online and without `.cargo-home`:
+
+```sh
+nix develop .#tests --command env -u CARGO_HOME cargo test --locked --workspace
 ```
 
 ## Run the LEZ standalone sequencer
@@ -216,7 +224,7 @@ XMR_LEZ_BIN_DIR=$TMPDIR/lez-standalone-d/target-prove/release \
 ```
 
 - The backend looks for the pilot as `XMR_PILOT_BIN`, else `$XMR_PILOT_PROGRAMS/xmr-pilot`, else `$XMR_ALPHA_DIR/target/release/xmr-pilot` (only when `XMR_ALPHA_DIR` is set), else beside the plugin. `XMR_LEZ_BIN_DIR` holds LEZ's in-process `sequencer_service` and `wallet` (above). The Monero binaries and the guests come from the folder the pilot is given with `--resources`. `XMR_PILOT_RESOURCES` points both the pilot lookup and `--resources` at another folder, for example a built package's extracted variant, so the app runs that package's own programs.
-- The app's ports come from one base, 18700 unless `XMR_PILOT_PORT_BASE` (or the pilot's `--port-base`) says otherwise. Tests use bases from 19000 to 19900.
+- The app's ports come from one base, 18700 unless `XMR_PILOT_PORT_BASE` (or the pilot's `--port-base`) says otherwise. Tests use bases from 19000 to 21900, in steps of 100.
 - Dev and stagenet each set up their own LEZ chain inside `<data>` at the first start. The alpha's own stagenet deployment of phase D (`run/`, never part of the repository) is operated only with the v1 tools of the tag `v1-alpha`, from a terminal.
 
 ## Specifications and evidence

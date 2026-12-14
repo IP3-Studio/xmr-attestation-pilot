@@ -1030,10 +1030,10 @@ mod tests {
         "read_at_height": "67",
         "agreement": {"stage": "not_submitted|applied|already_applied|…", "code": null, "code_name": null,
                       "block": "57", "created_at_lez_height": "57"},
-        "publish": {"stage": "published", "shown_as": "accepted by LEZ (one sequencer on this Mac), block 61",
+        "publish": {"stage": "published", "shown_as": "accepted by LEZ (one sequencer on this computer), block 61",
                     "code": null, "code_name": null, "tx": "64 hex", "block": "61", "depth": "4", "fee": "8662400",
                     "resends": 0, "can_send": false, "running": false},
-        "consume": {"stage": "consumed", "shown_as": "accepted by LEZ (one sequencer on this Mac), block 67",
+        "consume": {"stage": "consumed", "shown_as": "accepted by LEZ (one sequencer on this computer), block 67",
                     "code": null, "code_name": null, "tx": "64 hex", "block": "67", "depth": "1", "fee": "1542072",
                     "resends": 0, "can_send": false, "running": false,
                     "act": {"action_reference": "64 hex", "beneficiary": "base58", "statement_hash": "64 hex",
@@ -1287,7 +1287,8 @@ mod tests {
         }
     }
 
-    /// The copy above is the spec's example (when the spec is at hand).
+    /// The copy above is the spec's example (when the spec is at hand): the
+    /// same key paths and the same values, apart from `ADDED_0_2_0`.
     #[test]
     fn the_copy_matches_the_spec() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spec/APP-v1-alpha.md");
@@ -1296,8 +1297,17 @@ mod tests {
         let j = spec[i..].find("```json\n").expect("its example") + i + "```json\n".len();
         let k = spec[j..].find("```").expect("the example's end") + j;
         let ours: Value = serde_json::from_str(SPEC_STATE_EXAMPLE).unwrap();
-        let theirs: Value = serde_json::from_str(&spec[j..k]).expect("the spec's example is JSON");
+        let mut theirs: Value = serde_json::from_str(&spec[j..k]).expect("the spec's example is JSON");
         assert_eq!(all_paths(&ours), without_added(all_paths(&theirs)), "spec/APP-v1-alpha.md section 4's example changed; update the copy");
+        // The values too (R4-D6): a text the spec rewords, such as "this
+        // computer", cannot stay behind in the copy.
+        for p in ADDED_0_2_0 {
+            let (parent, key) = p.rsplit_once('.').expect("a dotted path");
+            if let Some(m) = theirs.pointer_mut(&format!("/{}", parent.replace('.', "/"))).and_then(Value::as_object_mut) {
+                m.remove(key);
+            }
+        }
+        assert_eq!(ours, theirs, "spec/APP-v1-alpha.md section 4's example changed; update the copy");
     }
 
     #[test]

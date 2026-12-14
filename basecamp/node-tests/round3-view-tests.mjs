@@ -12,7 +12,8 @@ import { alpha, plain } from "./load-alpha.mjs";
 //   answer only after a confirmation (state's node_pins from the backend);
 // - R3-D4, "this computer" in the view's strings and the alpha badge;
 // - R3-D5, the operator commands composed from the pilot's lez.admin, each
-//   run here verbatim by sh and zsh against a stand-in xmr-lez-admin;
+//   run here verbatim by sh, zsh and bash (each one installed) against a
+//   stand-in xmr-lez-admin;
 // - R3-D7, the step labels for install-programs and the old build-programs;
 // - the fake pilot's lez.admin, image ids and certificate question, live.
 
@@ -73,6 +74,17 @@ function runAs(shell, line, cwd, argvFile) {
   rmSync(argvFile, { force: true });
   execFileSync(shell, ["-c", line], { cwd, env: { PATH: "/usr/bin:/bin", XMR_U02_ARGV: argvFile }, stdio: "pipe" });
   return readFileSync(argvFile, "utf8").split("\n").slice(0, -1);
+}
+// The shells a user may paste into: sh, zsh (macOS's default) and bash, each
+// one that is installed. sh must be there; a missing zsh or bash is skipped
+// with a printed reason (R4-D2: the ubuntu-24.04 CI runner has no zsh).
+const SHELLS = ["/bin/sh", "/bin/zsh", "/bin/bash"];
+function shellsHere(t) {
+  const here = SHELLS.filter((s) => existsSync(s));
+  assert.ok(here.includes("/bin/sh"), "no /bin/sh here");
+  for (const s of SHELLS.filter((s) => !here.includes(s)))
+    t.diagnostic(`skipped in ${s}: it is not installed here`);
+  return here;
 }
 
 // ------------------------------------------------------------- R3-D4
@@ -171,7 +183,8 @@ test("R3-D5: the commands are prefix, subcommand, args, own options; none withou
   assert.ok(!/alpha folder/.test(card), "the card still names the alpha folder");
 });
 
-test("R3-D5: every composed command runs verbatim in sh and zsh, from any folder", () => {
+test("R3-D5: every composed command runs verbatim in sh, zsh and bash (each one installed), from any folder", (t) => {
+  const shells = shellsHere(t);
   const root = scratch("admin");
   try {
     const tool = standIn(join(root, "plugin dir"));
@@ -192,7 +205,6 @@ test("R3-D5: every composed command runs verbatim in sh and zsh, from any folder
     want.set(alpha.operatorCommandGroups(reorg, null)[0].commands[0], ["consumer-unpause", ...head, "--reason", "after review"]);
     const elsewhere = join(root, "elsewhere");
     mkdirSync(elsewhere);
-    const shells = ["/bin/sh", "/bin/zsh", "/bin/bash"].filter((s) => existsSync(s));
     for (const [line, argv] of want)
       for (const sh of shells)
         assert.deepEqual(runAs(sh, line, elsewhere, join(root, "argv")), argv, `${sh}: ${line}`);
@@ -205,8 +217,9 @@ test("R3-D5: every composed command runs verbatim in sh and zsh, from any folder
                   args: "--deployment stagenet --root " + shq(join(data, "stagenet", "lez")) + " --app-id xmr-attestation-pilot-alpha" };
     const real = state({ agreements: [marked("reorg")] }, { admin: f02 });
     assert.deepEqual(plain(real.lez.admin), f02);
-    assert.deepEqual(runAs("/bin/zsh", alpha.pauseCommand(real.agreements[0], real), elsewhere, join(root, "argv")),
-                     ["consumer-pause", ...head, "--reason", "SUSPECT_REORG cccccccccccccccc"]);
+    for (const sh of shells)
+      assert.deepEqual(runAs(sh, alpha.pauseCommand(real.agreements[0], real), elsewhere, join(root, "argv")),
+                       ["consumer-pause", ...head, "--reason", "SUSPECT_REORG cccccccccccccccc"], sh);
     // An unquoted tool path (no special character) is taken too.
     assert.ok(state({}, { admin: { prefix: "env -i PATH=/usr/bin:/bin /opt/app/xmr-lez-admin", args: f02.args } }).lez.admin);
   } finally {
@@ -277,7 +290,8 @@ test("R3-D3: the view sends acceptNodePin only from the confirmation, for exactl
 
 // ------------------------------------------------------------- the fake, live
 
-test("the fake pilot, live: lez.admin in stagenet runs verbatim; the real image ids; the certificate question and its answer", async () => {
+test("the fake pilot, live: lez.admin in stagenet runs verbatim; the real image ids; the certificate question and its answer", async (t) => {
+  const shells = shellsHere(t);
   const root = scratch("fake");
   const data = join(root, "data");
   const plugin = join(root, "plugin");
@@ -325,9 +339,10 @@ test("the fake pilot, live: lez.admin in stagenet runs verbatim; the real image 
     // Its commands, as the view composes them, reach the stand-in in plugin/.
     const paused = alpha.parseState(JSON.stringify({ ...up.state, agreements: [marked("reorg")] }));
     const line = alpha.operatorCommandGroups(paused, paused.agreements[0])[0].commands[0];
-    assert.deepEqual(runAs("/bin/zsh", line, root, join(root, "argv")),
-                     ["consumer-unpause", "--deployment", "stagenet", "--root", join(data, "stagenet", "lez"),
-                      "--app-id", "xmr-attestation-pilot-alpha", "--reason", "false alarm"]);
+    for (const sh of shells)
+      assert.deepEqual(runAs(sh, line, root, join(root, "argv")),
+                       ["consumer-unpause", "--deployment", "stagenet", "--root", join(data, "stagenet", "lez"),
+                        "--app-id", "xmr-attestation-pilot-alpha", "--reason", "false alarm"], sh);
   } finally {
     child.stdin.end();
     await new Promise((r) => { child.on("exit", r); setTimeout(r, 3000); });

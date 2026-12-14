@@ -17,8 +17,14 @@
 #   squatter   DEP-4 with a second uid (RS M3), on the e2e run's dev chain
 #   orphans    under a child subreaper the pilot is SIGKILLed; the next
 #              start sweeps its leftovers and starts (RS M4)
-# --only takes a comma list of these names (squatter and orphans need the
-# data folder an e2e run left in --work).
+# --only takes a comma list of these names.
+#
+# The e2e run's data folder is a new folder from mktemp under /tmp, never in
+# --work: the pilot takes a test port base (19000-19999) only with its data
+# in a temporary folder (CI1 failed on <work>/e2e/data). squatter and orphans
+# use that folder; with --only and no e2e, the one the last e2e run recorded
+# in <work>/e2e-data.txt. It holds throwaway dev keys and is kept after the
+# run, as the logs are; the next e2e run deletes it. Logs: <work>/logs.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -33,7 +39,7 @@ lgpm_rev=88fd48e985fb566b2dfd50b1a5b69b3264a7125e
 programs="xmr-pilot xmr-observer xmr-coordinator xmr-lez-relayer xmr-lez-admin sequencer_service wallet monerod monero-wallet-rpc"
 images="ubuntu:24.04 debian:13 fedora:latest"
 
-usage() { sed -n '2,23p' "$0" >&2; exit 2; }
+usage() { awk 'NR > 1 && /^#/ { print; next } NR > 1 { exit }' "$0" >&2; exit 2; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --lgx) lgx=$2; shift 2 ;;
@@ -63,9 +69,18 @@ logs="$work/logs"
 mkdir -p "$logs"
 inst="$work/install"
 plugin="$inst/plugins/xmr_attestation_alpha"
-# e2e.sh makes its HOME and TMPDIR next to --data, so the container gets
-# the whole $work/e2e folder writable.
-data="$work/e2e/data"
+# The e2e data folder: <e2e_dir>/data, with e2e_dir from mktemp under /tmp
+# (set by the e2e section, else read from $e2e_rec). e2e.sh makes its HOME
+# and TMPDIR next to --data, so the container gets all of e2e_dir writable.
+e2e_rec="$work/e2e-data.txt"
+e2e_dir="" data=""
+# A folder recorded by an earlier run, only if it has mktemp's form.
+recorded_e2e_dir() {
+  local d
+  d=$(head -1 "$e2e_rec" 2>/dev/null || true)
+  case "$d" in /tmp/xmr-linux-checks-e2e.??????) [ -d "$d" ] && echo "$d" ;; esac
+  return 0
+}
 uid=$(id -u) gid=$(id -g)
 squat_dir="" squat_pid=""
 
@@ -165,14 +180,19 @@ if want e2e; then
       docker rm xmr-linux-checks-prep >/dev/null
       img=xmr-linux-checks-e2e
     fi
-    rm -rf "$work/e2e"; mkdir -p "$work/e2e"
+    prev=$(recorded_e2e_dir)
+    if [ -n "$prev" ]; then rm -rf "$prev"; fi
+    e2e_dir=$(mktemp -d /tmp/xmr-linux-checks-e2e.XXXXXX)
+    data="$e2e_dir/data"
+    echo "$e2e_dir" > "$e2e_rec"
+    echo "e2e: data folder $data (temporary; logs in $logs)"
     # The same absolute paths inside and out: deployment.json records them,
     # and the squatter and orphan checks reuse this data folder on the host.
     rc=0
     start=$(date +%s)
     docker run --rm --network none --label xmr-linux-checks --user "$uid:$gid" \
       -e HOME=/nonexistent -e PATH=/usr/bin:/bin \
-      -v "$repo:$repo:ro" -v "$app:$app:ro" -v "$work/e2e:$work/e2e" \
+      -v "$repo:$repo:ro" -v "$app:$app:ro" -v "$e2e_dir:$e2e_dir" \
       "$img" "$repo/scripts/ci/e2e.sh" --pilot "$app" --data "$data" --port-base "$base" \
       > "$logs/e2e-container.log" 2>&1 || rc=$?
     tail -30 "$logs/e2e-container.log"
@@ -181,11 +201,20 @@ if want e2e; then
   fi
 fi
 
+# squatter and orphans: this run's e2e data folder; with no e2e in --only,
+# the one the last e2e run recorded.
+if ! want e2e && { want squatter || want orphans; }; then
+  e2e_dir=$(recorded_e2e_dir)
+  if [ -n "$e2e_dir" ]; then data="$e2e_dir/data"; echo "NOTE squatter and orphans use the recorded e2e data folder $data"; fi
+fi
+
 # ----------------------------------------------------------------- squatter
 if want squatter; then
   section "squatter: DEP-4 with a second uid"
   dep="$data/dev/lez/dev/deployment.json"
-  if [ ! -f "$dep" ]; then
+  if [ -z "$data" ]; then
+    fail "squatter: no e2e data folder (run e2e first)"
+  elif [ ! -f "$dep" ]; then
     fail "squatter: no dev deployment from the e2e run ($dep)"
   else
     port=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$dep")
@@ -227,7 +256,9 @@ fi
 # ------------------------------------------------------------------ orphans
 if want orphans; then
   section "orphans: SIGKILL under a child subreaper, then start again"
-  if [ ! -f "$data/dev/setup.json" ]; then
+  if [ -z "$data" ]; then
+    fail "orphans: no e2e data folder (run e2e first)"
+  elif [ ! -f "$data/dev/setup.json" ]; then
     fail "orphans: no dev setup from the e2e run in $data"
   else
     # On the runner itself (not a container): Linux is a must for prctl and
