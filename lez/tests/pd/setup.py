@@ -1,14 +1,21 @@
-"""Setup of a throwaway deployment, design 8.2 with --kind throwaway:
-init (with the sweep), build-programs, deploy --immutable, register-set (the 3-of-5 set of the
-unit tests' fixed keys), allow-set, consumer-config, show, consumer-unpause; then one funded
-payer for the runner's raw calls. Results go to ctx.setup (DEP-1 and DEP-5 check them).
+"""Setup of an app deployment, programs ABI v2 (phase G design 2.3; ADMIN_CLI_V2):
+init --kind app-stagenet --policy stage-a (with the sweep) --copy-binaries, install-programs from the prebuilt v2 guests,
+deploy --immutable, register-set (a 3-of-5 set of this run's own keys: an app deployment refuses
+every compiled-in test key), allow-set, consumer-config (it binds only a verified P, B1), show,
+consumer-unpause; then one funded payer for the runner's raw calls. Results go to ctx.setup
+(DEP-1 and DEP-5 check them).
 """
 import json
 import os
 
 from . import common as cm
 from . import ref
-from .chain import ChainError, rel
+from .chain import ALPHA, ChainError, rel
+
+# app-stagenet: the install's own stagenet chain kind (A03): policy stage-a, so the 9.2 table's stagenet
+# statements apply; ports outside 18800-18899; test keys refused. 2 s blocks here, for the run's length.
+KIND = "app-stagenet"
+PREBUILT = os.path.join(ALPHA, "lez", "programs", "prebuilt", "v2")
 
 
 class SetupError(RuntimeError):
@@ -26,16 +33,16 @@ def setup(ctx, log=print):
     ev = ctx.ev.chain(ctx)
     os.makedirs(ctx.work, mode=0o700, exist_ok=True)
 
-    log(f"[setup {ctx.name}] init on port {ctx.port}, {ctx.block_seconds}s blocks")
-    c = ctx.admin("init", "--kind", "throwaway", "--port", str(ctx.port), "--block-interval", f"{ctx.block_seconds}s",
-                  "--bin-dir", ctx.lez_bin_dir)
+    log(f"[setup {ctx.name}] init --kind {KIND} on port {ctx.port}, {ctx.block_seconds}s blocks")
+    c = ctx.admin("init", "--kind", KIND, "--port", str(ctx.port), "--block-interval", f"{ctx.block_seconds}s",
+                  "--bin-dir", ctx.lez_bin_dir, "--copy-binaries")
     ctx.sequencer_started = True   # init starts it; stop it whatever happened
     s["init"] = _need(c, "init")
     ctx.dep = json.load(open(os.path.join(ctx.dep_dir, "deployment.json")))
     s["init_height"] = ctx.height()
 
-    log(f"[setup {ctx.name}] build-programs")
-    s["build"] = _need(ctx.admin("build-programs", "--build-root", ctx.build_root), "build-programs")
+    log(f"[setup {ctx.name}] install-programs --from {rel(PREBUILT)}")
+    s["build"] = _need(ctx.admin("install-programs", "--from", PREBUILT), "install-programs")
 
     log(f"[setup {ctx.name}] deploy --immutable")
     s["deploy"] = _need(ctx.admin("deploy", "--immutable"), "deploy")
@@ -53,7 +60,8 @@ def setup(ctx, log=print):
                                            "--min-threshold", "3", "--max-amount", "10000000000000"), "consumer-config")
     s["show_before_unpause"] = _need(ctx.admin("show", "--app-id", ctx.app_id), "show")
     cfg = ctx.record(ctx.C, cm.cfg_seed(ctx.app_id))
-    if not cfg or not cfg["paused"] or cfg["allowed_sets"] != [obs["observer_set_id"]] or cfg["min_threshold"] != 3:
+    if (not cfg or not cfg["paused"] or cfg["allowed_sets"] != [obs["observer_set_id"]] or cfg["min_threshold"] != 3
+            or cfg.get("attest_program") != ctx.P):
         raise SetupError(f"CFG after consumer-config is not as configured: {cfg}")
     s["consumer_unpause"] = _need(ctx.admin("consumer-unpause", "--app-id", ctx.app_id, "--reason",
                                             "integration runner: configuration checked with show"), "consumer-unpause")
@@ -66,10 +74,13 @@ def setup(ctx, log=print):
 
     ev.update({
         "deployment": ctx.name,
+        "kind": KIND,
+        "programs_abi": ctx.dep.get("programs_abi"),
         "zone_id": ctx.dep.get("zone_id"),
         "programs": {"attest": ctx.P, "consumer": ctx.C},
         "image_ids": {k: v.get("image_id") for k, v in s["build"].get("programs", {}).items() if isinstance(v, dict)},
         "bin_sha256": {k: v.get("bin_sha256") for k, v in s["build"].get("programs", {}).items() if isinstance(v, dict)},
+        "manifest_sha256": s["build"].get("manifest_sha256"),
         "binaries_sha256": s["init"].get("binaries_sha256"),
         "admin": s["init"]["accounts"]["admin"]["account_id"],
         "relayer": s["init"]["accounts"]["relayer"]["account_id"],

@@ -28,11 +28,18 @@ pub fn matrix(text: &str) -> Result<(usize, Vec<String>), String> {
     Ok((usize::try_from(size).map_err(|_| "QR size")?, rows))
 }
 
+/// The one address guard of every address the view shows with a QR code
+/// (`reveal_payment` and the funder card, review RS L4): a standard
+/// stagenet address, or an error naming `whose` address it is. A regtest
+/// address would look like a mainnet one, so nothing else is accepted.
+pub fn stagenet_only(address: &str, whose: &str) -> Result<(), String> {
+    Address::parse(address, Network::Stagenet).map(|_| ()).map_err(|_| format!("{whose} address is not a standard stagenet address"))
+}
+
 /// The reply's `result`. `address` must be a standard stagenet address: the
-/// agreement's, read from the coordinator's record. A regtest address
-/// would look like a mainnet one, so nothing else is accepted.
+/// agreement's, read from the coordinator's record ([`stagenet_only`]).
 pub fn payment_details(address: &str, amount_atomic: u64) -> Result<Value, String> {
-    Address::parse(address, Network::Stagenet).map_err(|_| "the agreement's address is not a standard stagenet address".to_string())?;
+    stagenet_only(address, "the agreement's")?;
     let uri = monero_uri(address, amount_atomic);
     let (size, rows) = matrix(&uri)?;
     Ok(json!({
@@ -42,6 +49,16 @@ pub fn payment_details(address: &str, amount_atomic: u64) -> Result<Value, Strin
         "uri": uri,
         "qr": {"size": size, "rows": rows},
     }))
+}
+
+/// The funder card's address, URI and QR (design D2): `monero:<address>`
+/// with no amount, since the user chooses what to send from a faucet or
+/// another stagenet wallet. Through the same guard as `reveal_payment`.
+pub fn address_card(address: &str) -> Result<Value, String> {
+    stagenet_only(address, "the funder's")?;
+    let uri = format!("monero:{address}");
+    let (size, rows) = matrix(&uri)?;
+    Ok(json!({"address": address, "uri": uri, "qr": {"size": size, "rows": rows}}))
 }
 
 #[cfg(test)]
@@ -78,5 +95,18 @@ mod tests {
     fn only_stagenet_addresses() {
         assert!(payment_details(MAINNET, 1).is_err());
         assert!(payment_details("5abc", 1).is_err());
+        assert_eq!(address_card(MAINNET).unwrap_err(), "the funder's address is not a standard stagenet address");
+        assert!(address_card("5abc").is_err());
+        assert!(address_card("").is_err());
+    }
+
+    #[test]
+    fn the_funder_card_has_no_amount() {
+        let v = address_card(STAGENET).expect("card");
+        assert_eq!(v["uri"], format!("monero:{STAGENET}"));
+        assert_eq!(v["address"], STAGENET);
+        let size = v["qr"]["size"].as_u64().unwrap() as usize;
+        assert_eq!(v["qr"]["rows"].as_array().unwrap().len(), size);
+        assert_eq!(&v["qr"]["rows"][0].as_str().unwrap()[..7], "1111111");
     }
 }

@@ -1,0 +1,101 @@
+# Rebuilds the committed ABI v2 guests (lez/programs/prebuilt/v2) from source
+# on a macOS runner and fails on any byte of difference (phase G design 3.7
+# D16 check 2 and T4; review-security H1 fixes 1 and 4; review-feasibility M5
+# fixes 1-3). The work is scripts/ci/guest-repro.sh; see its header.
+#
+# Blocking: it runs on every tag and on any change to the guests' sources,
+# their build or the committed binaries, and fails unless the rebuild equals
+# the committed .bin files, MANIFEST.json and expected_images.rs. release.yml
+# calls it (workflow_call) and needs it, because a tag that a workflow creates
+# with GITHUB_TOKEN starts no other workflow.
+#
+# No Linux rebuild, on purpose: it is expected to differ. The rzup toolchain's
+# prebuilt riscv32 std embeds paths of the machine it was built on, and the
+# Linux and macOS toolchains are built separately, so identical sources give
+# other bytes and other image ids on Linux (review-feasibility M5). The
+# committed guests are built on macOS arm64, so only macOS arm64 can
+# reproduce them.
+name: guest-repro
+
+on:
+  push:
+    branches: ["**"]
+    # GitHub does not evaluate path filters for tag pushes: every tag runs.
+    tags: ["**"]
+    paths:
+      - "lez/programs/prebuilt/**"
+      - "lez/programs/guest/**"
+      - "lez/programs/logic/**"
+      - "lez/programs/build.sh"
+      - "lez/programs/Cargo.toml"
+      - "lez/programs/Cargo.lock"
+      - "lez/programs/image-id/**"
+      - "crates/xmr-lez-wire/**"
+      - "crates/xmr-attest-protocol/**"
+      - "crates/xmr-lez-admin/src/expected_images.rs"
+      - "lez/standalone/make_program_bin.py"
+      - "Cargo.toml"
+      - "scripts/fetch-third-party.sh"
+      - "scripts/ci/guest-repro.sh"
+      - ".github/workflows/guest-repro.yml"
+  pull_request:
+    # The same list as push.paths (no YAML anchors, for older parsers).
+    paths:
+      - "lez/programs/prebuilt/**"
+      - "lez/programs/guest/**"
+      - "lez/programs/logic/**"
+      - "lez/programs/build.sh"
+      - "lez/programs/Cargo.toml"
+      - "lez/programs/Cargo.lock"
+      - "lez/programs/image-id/**"
+      - "crates/xmr-lez-wire/**"
+      - "crates/xmr-attest-protocol/**"
+      - "crates/xmr-lez-admin/src/expected_images.rs"
+      - "lez/standalone/make_program_bin.py"
+      - "Cargo.toml"
+      - "scripts/fetch-third-party.sh"
+      - "scripts/ci/guest-repro.sh"
+      - ".github/workflows/guest-repro.yml"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  guest-repro:
+    name: Rebuild the v2 guests and compare (macOS arm64)
+    # arm64: the committed guests were built with the aarch64-apple-darwin
+    # rzup toolchains, which the script checks file by file.
+    runs-on: macos-15
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Host Rust 1.94.1 (builds rzup and the image-id tool)
+        run: |
+          rustup toolchain install 1.94.1 --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=1.94.1" >> "$GITHUB_ENV"
+
+      - name: Rebuild and compare
+        env:
+          XMR_REPRO_WORK: ${{ runner.temp }}/xmr-guest-repro
+          # Read-only (contents: read); rzup reads GitHub releases through the
+          # API, which rate-limits anonymous callers.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: /bin/sh scripts/ci/guest-repro.sh
+
+      - name: Build logs
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP"/xmr-guest-repro/logs/*.log; do
+            [ -f "$f" ] || continue
+            echo "::group::$(basename "$f")"
+            tail -200 "$f"
+            echo "::endgroup::"
+          done

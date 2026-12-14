@@ -8,11 +8,14 @@
 # the workspace root (see build.sh) and builds there.
 [workspace]
 resolver = "2"
-members = ["logic", "guest", "image-id"]
+members = ["logic", "guest"]
 # `cargo test` builds the logic crate only: the guest's build.rs refuses to
-# build without the XMR_LEZ_* parameters (design 2.5), which tests do not set.
-# image-id is build.sh's host tool (the image id of a .bin).
+# build without XMR_LEZ_POLICY (phase G design 2.2), which tests do not set.
+# image-id/ (build.sh's host tool, the image id of a .bin) is not a member: it
+# is a one-crate workspace with its own Cargo.lock, so that it builds from a
+# clean checkout without gate/ (review-feasibility M6; design 3.7).
 default-members = ["logic"]
+exclude = ["image-id"]
 
 [workspace.dependencies]
 lee_core = { path = "../../gate/lez-bench/lez-src/lee/state_machine/core" }

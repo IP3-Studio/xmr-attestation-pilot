@@ -4,31 +4,33 @@
 // within 10 s, nothing listening on the test block".
 //
 // The pilot is chosen in the environment of `nix run` itself (a test file
-// cannot choose it): XMR_PILOT_BIN unset, so the backend runs
-// $XMR_PILOT_PROGRAMS/xmr-pilot. Run it with the sandbox off:
+// cannot choose it). 0.2.0: the backend starts the pilot as `serve --data D
+// --resources <folder>`. Under `nix run .#ui-tests` the plugin folder is the
+// test build's module, which holds no Monero, LEZ or prebuilt guests, so the
+// run names the built package's variant folder with XMR_PILOT_RESOURCES
+// (round 3, U02): the backend then runs that folder's own xmr-pilot with that
+// folder as --resources, exactly as an installed package runs (no shim, no
+// other override). Run it with the sandbox off:
 //
+//   V=<the .lgx of the build, extracted>/variants/darwin-arm64
 //   export LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 \
 //     LOGOS_TEST_TIMEOUT=900 \
-//     XMR_PILOT_PROGRAMS=/tmp/xmr-e-R01/release \
-//     XMR_LEZ_BIN_DIR=/tmp/lez-standalone-d/target-prove/release \
-//     XMR_PILOT_PORT_BASE=19700 \
-//     XMR_ALPHA_DIR=<alpha> \
-//     CARGO=/tmp/xmr-e-E2/cargo-bin/cargo \
-//     TMPDIR=/tmp/xmr-e-E2/tmp
-//   unset XMR_PILOT_BIN XMR_FAKE_CONTROL
-//   nix run .#ui-tests -- --user-dir "/tmp/xmr-e-E2/user dir" --width 1600 --height 900
+//     XMR_PILOT_RESOURCES=$V \
+//     XMR_PILOT_PORT_BASE=<a free block's base> \
+//     QML_INSPECTOR_PORT=<base + 99> \
+//     XMR_UI_TEST_USER_DIR="<scratch>/user dir" \
+//     TMPDIR=<scratch>/tmp
+//   unset XMR_FAKE_CONTROL XMR_ALPHA_DIR XMR_PILOT_BIN XMR_PILOT_PROGRAMS XMR_LEZ_BIN_DIR CARGO
+//   nix run .#ui-tests -- --user-dir "<scratch>/user dir" --width 1600 --height 900
 //
-// - CARGO (forwarded by the backend; the pilot puts cargo's folder first on the
-//   admin tool's PATH): logos-basecamp-dev puts nix's GNU coreutils first on
-//   PATH, and lez/programs/build.sh calls `stat -f` (BSD), so dev setup fails
-//   at build-programs under this harness unless cargo's folder holds a BSD
-//   `stat`. E2 used a scratch folder of links to ~/.cargo/bin's entries plus
-//   stat -> /usr/bin/stat (build-reports/phase-e-2026-12-11/E2.md).
+// - 0.2.0's dev setup installs the prebuilt guests (install-programs): no
+//   cargo, rzup or build.sh, so phase E's CARGO work-around is gone.
 // - LOGOS_TEST_TIMEOUT: logos-basecamp-dev gives each test file 120 s by
 //   default (`timeout`, which kills only node and would orphan Basecamp and the
 //   stack). This file needs about 4 minutes: dev LEZ setup alone takes ~75 s.
-// - XMR_PILOT_PORT_BASE must be a test base (section 3); the block B to B+99
-//   must be free. The harness gives the file a fresh profile, so dev starts
+// - XMR_PILOT_PORT_BASE must be a block base from 19000 to 20900 (section 3;
+//   20300 is U01's block in phase G); the block B to B+99 must be free, but for
+//   the inspector's port when QML_INSPECTOR_PORT lies in it. The harness gives the file a fresh profile, so dev starts
 //   from nothing (LEZ setup runs in full).
 // - The file skips itself (every test logs a skip and passes) when state says
 //   "fake": true. The fake-pilot files skip themselves against this pilot.
@@ -48,7 +50,11 @@ import {
 const fw = await import(resolve(process.env.LOGOS_QT_MCP, "test-framework/framework.mjs"));
 
 const PORT_BASE = parseInt(process.env.XMR_PILOT_PORT_BASE || "", 10);
-const MY_USER_DIR = "/tmp/xmr-e-E2/user dir";
+// The built package's variant folder (XMR_PILOT_RESOURCES), cleaned of a
+// trailing slash; "" when the run names none.
+const RESOURCES = (process.env.XMR_PILOT_RESOURCES || "").replace(/\/+$/, "");
+const MY_USER_DIR = process.env.XMR_UI_TEST_USER_DIR || "/tmp/xmr-e-E2/user dir";
+const INSPECTOR_PORT = parseInt(process.env.QML_INSPECTOR_PORT || "3768", 10);
 const PUB_READBACK = ["published", "already_published"];
 const CON_READBACK = ["consumed", "already_consumed"];
 const AGR_READBACK = ["applied", "already_applied"];
@@ -164,14 +170,15 @@ function psTable() {
 }
 const live = (p) => !p.stat.includes("Z");
 
-// The pilot of this file's app: `xmr-pilot serve --data <data> --alpha <alpha>`
+// The pilot of this file's app: `xmr-pilot serve --data <data> --resources <dir>`
+// (0.2.0; `--alpha <alpha>` before)
 // with <data> under this file's profile (the harness's user dir, or ours if the
 // framework honoured it).
 function findPilot() {
   const roots = [process.env.BASECAMP_TEST_USER_DIR || "", MY_USER_DIR].filter((r) => r.length > 0);
   const out = [];
   for (const p of psTable().filter(live)) {
-    const m = p.cmd.match(/\/xmr-pilot serve --data (.+?) --alpha (.+)$/);
+    const m = p.cmd.match(/\/xmr-pilot serve --data (.+?) --(?:resources|alpha) (.+)$/);
     if (!m) continue;
     const data = m[1];
     if (roots.some((r) => data.startsWith(r) || data.startsWith("/private" + r))) out.push({ ...p, data });
@@ -219,7 +226,9 @@ function runProcesses(pilot) {
 function listeners() {
   try {
     const out = execFileSync("/usr/sbin/lsof", ["-nP", `-iTCP:${PORT_BASE}-${PORT_BASE + 99}`, "-sTCP:LISTEN"], { encoding: "utf8" });
-    return out.split("\n").filter((l) => l.trim().length > 0 && !l.startsWith("COMMAND"));
+    // The harness's inspector may sit in the block (QML_INSPECTOR_PORT): not the stack's.
+    return out.split("\n").filter((l) => l.trim().length > 0 && !l.startsWith("COMMAND")
+      && !l.includes(`:${INSPECTOR_PORT} (LISTEN)`));
   } catch (e) {
     if (e.status === 1 && !(e.stdout || "").trim()) return [];
     throw new Error(`lsof failed: ${e.message}`);
@@ -228,12 +237,21 @@ function listeners() {
 
 // ======================================================================= tests
 
-realTest("real pilot: hello protocol 2 without fake, the alpha folder found, dev mode", async (app) => {
-  expect(PORT_BASE >= 19000 && PORT_BASE <= 19900 && PORT_BASE % 100 === 0, `XMR_PILOT_PORT_BASE is not a test base: ${process.env.XMR_PILOT_PORT_BASE}`);
+realTest("real pilot: hello protocol 2 without fake, the programs found, override badge, dev mode", async (app) => {
+  expect(PORT_BASE >= 19000 && PORT_BASE <= 20900 && PORT_BASE % 100 === 0, `XMR_PILOT_PORT_BASE is not a test block's base: ${process.env.XMR_PILOT_PORT_BASE}`);
   const st = await state(app);
   expect(st.fake !== true, "state says fake");
   expect(!(await shown(app, "xmrAlpha.fakeBadge")), "the fake badge is shown against the real pilot");
   expect(st.alpha_dir_ok === true, `alpha_dir_ok ${st.alpha_dir_ok}, missing ${JSON.stringify(st.missing)}`);
+  // Round 3 (U02): the built package's variant folder through
+  // XMR_PILOT_RESOURCES, a developer override like the others; no pilot shim.
+  expect(RESOURCES.length > 0, "XMR_PILOT_RESOURCES is not set in the environment of nix run");
+  expect(st.override === true && st.overrides.includes("XMR_PILOT_RESOURCES"), `override ${st.override}, ${JSON.stringify(st.overrides)}`);
+  for (const name of ["XMR_PILOT_BIN", "XMR_PILOT_PROGRAMS", "XMR_LEZ_BIN_DIR", "XMR_ALPHA_DIR"])
+    expect(!st.overrides.includes(name), `${name} is set: the run must use only the package's variant folder`);
+  await until(app, async () => await shown(app, "xmrAlpha.overrideBadge"), "override badge");
+  expect((await text(app, "xmrAlpha.lezBadge")) === "LEZ: STANDALONE · ONE SEQUENCER · THIS COMPUTER", "LEZ badge");
+  console.log(`    overrides: ${st.overrides.join(", ")}`);
   // Which --user-dir Basecamp took: the harness appends its own after ours.
   const args = JSON.parse(await ev(app, "xmrAlpha.root", "JSON.stringify(Qt.application.arguments)"));
   const dirs = [];
@@ -248,6 +266,15 @@ realTest("real pilot: hello protocol 2 without fake, the alpha folder found, dev
   expect((await stackPhase(app)) === "stopped", `stack ${await stackPhase(app)} at the start`);
   const pilots = findPilot();
   expect(pilots.length === 1, `${pilots.length} pilots of this profile in the process table`);
+  // The variant's own pilot, with the variant folder as --resources: the
+  // process itself, not a shim in front of it.
+  const real = (p) => { try { return execFileSync("/bin/realpath", [p], { encoding: "utf8" }).trim(); } catch (e) { return p; } };
+  const cmd = pilots[0].cmd;
+  const prog = cmd.slice(0, cmd.indexOf(" serve --data "));
+  const res = (cmd.match(/ --resources (.+?)(?: --port-base \d+)?$/) || [])[1] || "";
+  expect(real(prog) === real(RESOURCES + "/xmr-pilot"), `the pilot is not the variant's own xmr-pilot`);
+  expect(real(res) === real(RESOURCES), "--resources is not the variant folder");
+  console.log(`    the pilot is the variant's own xmr-pilot, with --resources the variant folder (XMR_PILOT_RESOURCES); no shim`);
   console.log(`    the pilot runs (pid ${pilots[0].pid}, its own group: ${pilots[0].pgid === pilots[0].pid}); no listener on ${PORT_BASE}-${PORT_BASE + 99}: ${listeners().length === 0}`);
   expect(listeners().length === 0, `the test block is not free: ${listeners().join(" | ")}`);
 });
@@ -288,7 +315,9 @@ realTest("Start: LEZ SETTING UP, then SEQUENCER OK (dev LEZ setup, all steps)", 
   expect(st.lez.ready === true && st.lez.sequencer === "ok", "LEZ not ready");
   expect(st.lez.set.registered && st.lez.set.allowed && st.lez.set.in_consumer, `set ${JSON.stringify(st.lez.set)}`);
   expect(st.lez.consumer.configured === true && st.lez.consumer.paused === false, `consumer ${JSON.stringify(st.lez.consumer)}`);
-  const steps = ["init", "build-programs", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"];
+  // 0.2.0: step 2 installs the prebuilt guests (the pilot may still call it
+  // build-programs; the view shows it as install-programs).
+  const steps = ["init", "install-programs", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"];
   const statuses = [];
   for (const s of steps) {
     const name = `xmrAlpha.lez.step.${s}.status`;
@@ -297,6 +326,15 @@ realTest("Start: LEZ SETTING UP, then SEQUENCER OK (dev LEZ setup, all steps)", 
   console.log(`    setup steps: ${statuses.join(", ")}`);
   expect(statuses.every((s) => / DONE$/i.test(s)), `not every step DONE: ${statuses.join(", ")}`);
   expect((await ev(app, "xmrAlpha.autoMine", "checked")) === true, "auto-mine is off");
+  const img = st.lez.programs || {};
+  console.log(`    image ids in state: P ${img.attest_image ? img.attest_image.length + " hex" : "none"}, C ${img.consumer_image ? img.consumer_image.length + " hex" : "none"}; rows shown: ${await shown(app, "xmrAlpha.lez.attestImage")}, ${await shown(app, "xmrAlpha.lez.consumerImage")}`);
+  // R3-D8: when the pilot sends them, they are the development pair of
+  // expected_images.rs. R3-D5: dev sends no lez.admin.
+  if (img.attest_image || img.consumer_image) {
+    expect(img.attest_image === "0c2f9544e9b84112e17aa580a1cecf6223fb641b7e9d32604afc3a1ccafe8787", `P's image id ${img.attest_image}`);
+    expect(img.consumer_image === "5e96f320fcc54c40b5e9253eef7a6112f8bd27d92f36e14b100b156a9238ece2", `C's image id ${img.consumer_image}`);
+  }
+  expect(st.lez.admin === null, "dev state carries lez.admin");
   console.log(`    LEZ height ${st.lez.height}, block interval ${st.lez.block_interval}, relayer balance ${st.lez.accounts.relayer_balance}; auto-mine on; ${st.stack.observers.length} observers`);
 });
 

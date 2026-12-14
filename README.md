@@ -4,6 +4,45 @@
 
 > **Disclaimer.** This is not an official Logos application or product. It is an experimental alpha for demonstration and research purposes only. It runs on Monero stagenet and a local, standalone LEZ sequencer and must not be used with real funds. It is provided "as is", without warranty of any kind, and gives no guarantee of security, correctness, availability or fitness for any purpose. It has not been audited. Use it at your own risk.
 
+## Install the app (0.2.0)
+
+Version 0.2.0 is the first one you can install from inside Basecamp. You need nothing else: every program the app runs is in the package, and it needs no Rust, Python, compiler or copy of this repository.
+
+**What you need**
+
+- Logos Basecamp **0.4.0** or newer.
+- macOS on an Apple chip, or 64-bit Linux (x86_64 or ARM64) with **glibc 2.38 or later**: Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 39 or newer. Not Windows, not Intel Macs, not older Linux releases.
+- **A download of about 375 MB.** Basecamp downloads the package for all three platforms in one file and gives up after 10 minutes, so you need a connection of about **6 Mbit/s** or faster. Installed, the app takes about 225 MB, and Basecamp needs about 0.7 GB of memory while it installs.
+- Free disk space for the local chains the app runs. Each mode's first start adds about 190 MB to `<data>` (see **Disk** below), so about 0.5-0.6 GB once both modes have run, and the chains then grow while the app runs.
+
+**Steps**
+
+1. Add the **Basecamp apps by thehat** catalogue to Basecamp, as its page explains: <https://github.com/roxanneen/basecamp-apps#add-the-catalogue-to-basecamp>. In short: **Applications**, **Manage Repositories**, then add `https://raw.githubusercontent.com/roxanneen/basecamp-apps/main/logos-repo.json`.
+2. In **Applications**, under **Basecamp apps by thehat**, install **XMR Attestation (Alpha)**.
+3. Check the publisher fingerprint and accept **Trust & install** for the publisher **thehat**.
+4. Open the app, choose **Dev · regtest** or **Stagenet**, and press **Start the stack**.
+
+The signature says who published the package. It does not say that the app is safe or reviewed.
+
+**What it runs.** Nothing runs until you press Start for a mode. Then, on this computer:
+
+- **Dev** (no network): a private Monero regtest chain, five observers, a coordinator and a private LEZ chain. The first start creates their keys and sets the LEZ chain up, in about a minute.
+- **Stagenet**: five observers that talk to five public Monero stagenet nodes, a coordinator, a funder wallet that you fund with stagenet coins (they have no value), and the app's own private LEZ chain. The first stagenet start sets that chain up, which takes about 4 to 5 minutes. The app connects only to those five nodes; every other connection stays on this computer. It ships the fingerprints of the five nodes' TLS certificates and checks each node's certificate at every stagenet start, before the node is used, against those fingerprints and any you accepted. If a node shows a different certificate, the start stops with a warning, and nothing is pinned. The app then shows the node, the pinned fingerprint and the new one, and says that this may be a routine renewal or an attack. It trusts the new certificate only if you confirm, and the next start pins it.
+
+**Where your data is.** The app keeps everything it creates in one folder, called `<data>` in the specs:
+
+```text
+<Basecamp's data folder>/module_data/xmr_attestation_alpha_backend/<instance>/
+```
+
+On macOS, Basecamp's data folder is `~/Library/Application Support/Logos/LogosBasecamp`. On Linux it is Basecamp's own data folder in your home folder (usually `~/.local/share/Logos/LogosBasecamp`). `<data>` is readable by your user only (mode 0700). It holds every key the app made: the observers' keys, the coordinator's agreement wallets, the payer and funder Monero wallets and their passwords, the LEZ admin and relayer wallets, and the two LEZ chains. It also holds the Monero wallets' shared ring database, in `<data>/<mode>/secrets/ringdb`. The app does not use `~/.shared-ringdb`. The app writes nothing outside `<data>` and never writes into its own install folder.
+
+**Uninstalling does not delete `<data>`.** After an uninstall, or an upgrade, your keys and any stagenet coins in the funder wallet or in an agreement wallet stay in that folder. Move the coins out first if you want them, then delete the folder yourself. An upgrade replaces only the app's programs: the data, the keys and both local chains carry on.
+
+**If the app's background control program is killed** (its supervisor, `xmr-pilot`, ended with SIGKILL), the programs it started keep running until the app opens again, which stops them. Uninstalling does not stop them: log out or restart to stop them. This was seen on macOS; Linux has not been checked yet, and a crash or force quit of Basecamp itself has not been tested.
+
+**Disk.** Each mode's first start adds about 190 MB to `<data>`: the mode's own copy of LEZ's sequencer and wallet (about 140 MB) plus its chain. With the write-ahead log at its bound and the capped info logs below, that is up to about 0.3 GB per mode, so about 0.5-0.6 GB for both modes, before growth. The local chains grow while the app runs. The LEZ build in the package caps its write-ahead log at 64 MiB, so the log stays under about 80 MB, and keeps at most 3 info log files of up to 8 MiB each; the rest of each chain grows with its blocks. Dev makes a LEZ block every 2 seconds, and in a 40-minute test of idle dev `<data>` grew by about 13 MB per hour (measured before the info log cap: about 4.5 MB per hour of that was the info log, which now stops growing at about 24 MiB). Dev mode can be started over from inside the app ("Start dev over"), which deletes all of `<data>/dev`. There is no reset for stagenet in 0.2.0, because its wallets can hold coins.
+
 ## What this is
 
 An alpha of a threshold attestation of Monero payments, checked by programs on LEZ (the Logos Execution Zone) and driven from a Logos Basecamp app:
@@ -29,6 +68,7 @@ The design and its reasoning are in [PLAN.md](PLAN.md) and the specs below.
 | D. LEZ programs | Done. 54 test cases on a throwaway standalone chain; deployed on the alpha's own standalone LEZ sequencer. |
 | E. Basecamp app | Done. The full dev flow runs through the app (create, pay, attest, publish, consume), with UI tests at phone, tablet and desktop widths. |
 | F | Not started. |
+| G. Installable app (0.2.0) | In progress. One signed package per version from the thehat catalogue, with every program inside it; each install runs its own LEZ chains with programs v2 (each program's own header account is its admin), shipped prebuilt; builds for macOS and Linux in CI. The v1 programs deployed in phase D stay as they are (tag `v1-alpha`). |
 
 What the alpha does not claim (the app says so on screen):
 
@@ -37,13 +77,14 @@ What the alpha does not claim (the app says so on screen):
 - Stagenet only, no mainnet value, and not a trustless bridge.
 - Stagenet's 10 confirmations are not reorg-safe: the whole network's hash rate is small enough for a few desktop CPUs to rewrite that depth.
 - The standalone LEZ is one sequencer on one machine. It executes the programs for real, but nobody else re-executes or proves them, and LEZ execution is public.
-- Built and tested on macOS on Apple silicon only. Paths and toolchains below are for that platform.
+- Keys are files readable by your user only, not encrypted. Any program running as your user can read them.
+- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.38 or later).
 
 ## Directory map
 
 | Path | What |
 |---|---|
-| `Cargo.toml`, `Cargo.lock` | The Rust workspace (ten crates) and the exact versions and checksums of every crate it uses |
+| `Cargo.toml`, `Cargo.lock` | The Rust workspace (eleven crates) and the exact versions and checksums of every crate it uses |
 | `crates/xmr-attest-protocol` | Canonical statement, observer registry, recipient commitment and BIP-340 rules (`no_std`) |
 | `crates/xmr-monero` | Monero keys, addresses and the daemon and wallet RPC clients (pinned TLS) |
 | `crates/xmr-pilot-json` | Strict JSON, agreement fields and observer sets for the off-chain services |
@@ -54,9 +95,11 @@ What the alpha does not claim (the app says so on screen):
 | `crates/xmr-lez-relayer` | Relayer CLI: publish, consume, status |
 | `crates/xmr-lez-admin` | Admin CLI: deployment setup, deploys, observer sets, pauses, consumer configuration |
 | `crates/xmr-pilot` | The supervisor behind the Basecamp app (dev regtest chain or stagenet, observers, coordinator, LEZ) |
-| `lez/programs` | The attestation and consumer programs: their own cargo workspace and `Cargo.lock`; `build.sh` builds the RISC Zero guests |
-| `lez/standalone` | Builds and runs LEZ v0.4.1's standalone sequencer and wallet without Docker |
-| `lez/tests` | Integration tests of the programs on a throwaway standalone chain |
+| `crates/xmr-lez-standalone` | Sets up, starts, checks and stops a standalone LEZ sequencer from Rust (replaces `lez_standalone.py` at run time) |
+| `lez/programs` | The attestation and consumer programs: their own cargo workspace and `Cargo.lock`; `build.sh` builds the RISC Zero guests; `prebuilt/v2/` holds the committed v2 guests and their `MANIFEST.json` |
+| `lez/standalone` | Builds and runs LEZ v0.4.1's standalone sequencer and wallet without Docker (developer tools) |
+| `flake.nix`, `nix/` | The package build: the five programs, LEZ's sequencer and wallet, the official Monero binaries and the guests, flat beside the plugin |
+| `lez/tests` | Integration tests of the programs on a fresh standalone chain (an `app-stagenet` deployment with 2 s blocks) |
 | `basecamp` | The Basecamp app: C++ backend, QML view, `.rep` contract, a fake pilot, native, node and UI tests, nix flake |
 | `gate` | The phase B gas gate: benches, results and the third-party pins they build against |
 | `reference/python` | Independent Python reference of the protocol; generates `vectors/v1-alpha.json` |
@@ -87,7 +130,7 @@ The script pins each source by commit and by SHA-256 (see its header) and unpack
 (cd lez/programs && cargo fetch --locked)
 ```
 
-**Toolchains.** Rust stable (the workspace was tested with 1.94.1), Python 3.9 or later, Node.js (the app's node tests) and nix (the Basecamp app). The RISC Zero guests need rzup's `rust 1.94.1`, `cpp 2024.1.5`, `r0vm 3.1.0` and `cargo-risczero 3.1.0` (`curl -L https://risczero.com/install | bash`, then `rzup install ...`). LEZ's standalone sequencer needs Rust 1.95 or later (LEZ pins 1.98.1).
+**Toolchains.** Rust stable (the workspace was tested with 1.94.1), Python 3.9 or later (the harnesses and the reference), Node.js (the app's node tests) and nix (the package and the Basecamp app). The installed app needs none of these. Only rebuilding the RISC Zero guests needs rzup's `rust 1.94.1`, `cpp 2024.1.5`, `r0vm 3.1.0` and `cargo-risczero 3.1.0` (`curl -L https://risczero.com/install | bash`, then `rzup install ...`). LEZ's standalone sequencer needs Rust 1.95 or later (LEZ pins 1.98.1).
 
 **Monero binaries.** The harnesses and the app's supervisor use the official Monero CLI v0.18.5.5 for macOS on Apple silicon, unpacked at `tools/monero-aarch64-apple-darwin11-v0.18.5.5/`:
 
@@ -105,7 +148,7 @@ That SHA-256 is the one in the release's signed `hashes.txt` (https://www.getmon
 ```sh
 export CARGO_HOME=$PWD/.cargo-home
 
-cargo test --offline --workspace                     # the ten crates
+cargo test --offline --workspace                     # the eleven crates
 cargo run --offline -p xmr-attest-protocol --example emit_vectors    # rewrites vectors/v1-alpha.rust.json
 
 cd reference/python
@@ -118,7 +161,8 @@ cd ../..
 ```
 
 - Some workspace tests start local services on loopback ports; the observer and coordinator tests use 47900-47999.
-- The RISC Zero guests are built by `lez/programs/build.sh`, which needs `XMR_LEZ_ADMIN`, `XMR_LEZ_ATTEST_PROGRAM` and `XMR_LEZ_POLICY` and builds in its own root (`XMR_LEZ_BUILD_ROOT`); see [lez/programs/README.md](lez/programs/README.md). The admin tool runs it for you when it sets up a deployment ([crates/xmr-lez-admin/README.md](crates/xmr-lez-admin/README.md)).
+- The v2 RISC Zero guests are prebuilt and committed in `lez/programs/prebuilt/v2/{development,stage-a}/` with `MANIFEST.json` (sha256, image id, mark and build inputs of each). `lez/programs/build.sh` rebuilds them from source; it takes only `XMR_LEZ_POLICY`, refuses `XMR_LEZ_ADMIN` and `XMR_LEZ_ATTEST_PROGRAM`, and builds in its own root (`XMR_LEZ_BUILD_ROOT`); see [lez/programs/README.md](lez/programs/README.md). A rebuild from two roots must give the committed bytes; CI checks this on macOS. The trusted image ids are compiled into the admin tool (`crates/xmr-lez-admin/src/expected_images.rs`; the four ids are also listed in spec/LEZ-PROGRAMS-v1-alpha.md, section 2.5), and `xmr-lez-admin install-programs` checks a deployment's guests against them ([crates/xmr-lez-admin/README.md](crates/xmr-lez-admin/README.md)).
+- The v1 programs of phase D (the alpha's stagenet deployment) are the tag `v1-alpha`; build and operate them only from that tag.
 - The regtest and stagenet harnesses are in `scripts/` (for example `scripts/phase_c_regtest.py`); they need the Monero binaries above.
 - The LEZ integration tests are in [lez/tests/README.md](lez/tests/README.md).
 
@@ -146,34 +190,42 @@ H=$TMPDIR/lez-home; P=18840
 
 `build.sh` downloads LEZ's crates and git dependencies and two prebuilt native libraries, each checked against a pinned SHA-256. A chain lives in its home folder; for a fresh chain, use a new folder. Details, timings and the wallet commands are in [lez/standalone/README.md](lez/standalone/README.md).
 
-## Run the Basecamp app (standalone mode)
+## Build the package
 
-The app is a Basecamp 0.4.0 module. Basecamp's standalone mode loads it from an install folder, with its own profile, beside (not inside) your everyday Basecamp:
+The root flake builds the installable package for the platform it runs on (sandbox off for nix):
+
+```sh
+nix build .#lgx-portable        # xmr_attestation_alpha-<platform>.lgx
+```
+
+It puts the five programs, LEZ's `sequencer_service` and `wallet` (built from LEZ v0.4.1 `3478211` with the patches in `nix/lez/patches/`: no funded test accounts, a capped write-ahead log, capped info logs, and the vendored `rust-rapidsnark` patched to link no native library, so no rapidsnark, ffiasm or GMP code is linked), the official Monero v0.18.5.5 `monerod` and `monero-wallet-rpc` (checked against the signed hash list), the prebuilt guests (`programs/`), the licences and `THIRD-PARTY-NOTICES.txt` flat beside the plugin. On macOS the platform file is about 129 MB, and its unpacked variant about 222 MB. The build fails a platform file above 150 MB and a variant above 300 MB. CI builds the three platform files for a draft release; the publisher merges and signs them for the catalogue (spec/APP-v1-alpha.md, section 9, D17-D19).
+
+## Run the Basecamp app from source (developers)
+
+Basecamp's standalone mode loads the app from an install folder, with its own profile, beside (not inside) your everyday Basecamp. With no `XMR_*` variable set, the app uses the programs beside its plugin, as the installed package does. For a development build, the overrides below point it elsewhere; the app then shows a "developer override" badge:
 
 ```sh
 export CARGO_HOME=$PWD/.cargo-home
 cargo build --offline --release -p xmr-pilot -p xmr-observer -p xmr-coordinator -p xmr-lez-relayer -p xmr-lez-admin
 (cd basecamp && nix build .#install-portable -o "$TMPDIR/xmr-app/install")
 
-XMR_ALPHA_DIR=$PWD \
 XMR_PILOT_PROGRAMS=$PWD/target/release \
 XMR_LEZ_BIN_DIR=$TMPDIR/lez-standalone-d/target-prove/release \
   /Applications/LogosBasecamp.app/Contents/MacOS/LogosBasecamp \
     --module "$TMPDIR/xmr-app/install" --user-dir "$TMPDIR/xmr-app/user-dir"
 ```
 
-- `XMR_ALPHA_DIR` is this repository; `XMR_PILOT_PROGRAMS` holds the five release binaries; `XMR_LEZ_BIN_DIR` holds LEZ's in-process `sequencer_service` and `wallet` (above).
-- Dev mode runs everything locally: a regtest Monero chain, five observers, the coordinator and a throwaway LEZ chain. It needs the Monero binaries, `.cargo-home`, `cargo` and the RISC Zero toolchain.
-- The app's ports come from `XMR_PILOT_PORT_BASE` (default 18700).
-- Stagenet mode needs a deployment under `run/`, which is never part of the repository (spec/APP-v1-alpha.md).
+- The backend looks for the pilot as `XMR_PILOT_BIN`, else `$XMR_PILOT_PROGRAMS/xmr-pilot`, else `$XMR_ALPHA_DIR/target/release/xmr-pilot` (only when `XMR_ALPHA_DIR` is set), else beside the plugin. `XMR_LEZ_BIN_DIR` holds LEZ's in-process `sequencer_service` and `wallet` (above). The Monero binaries and the guests come from the folder the pilot is given with `--resources`. `XMR_PILOT_RESOURCES` points both the pilot lookup and `--resources` at another folder, for example a built package's extracted variant, so the app runs that package's own programs.
+- The app's ports come from one base, 18700 unless `XMR_PILOT_PORT_BASE` (or the pilot's `--port-base`) says otherwise. Tests use bases from 19000 to 19900.
+- Dev and stagenet each set up their own LEZ chain inside `<data>` at the first start. The alpha's own stagenet deployment of phase D (`run/`, never part of the repository) is operated only with the v1 tools of the tag `v1-alpha`, from a terminal.
 
 ## Specifications and evidence
 
 - [spec/ADDENDUM-v1-alpha.md](spec/ADDENDUM-v1-alpha.md): the protocol (statement, registry, recipient commitment, BIP-340 approvals, strict JSON).
 - [spec/VECTORS-FORMAT.md](spec/VECTORS-FORMAT.md): the shared test-vector format.
 - [spec/OBSERVER-v1-alpha.md](spec/OBSERVER-v1-alpha.md): the observers and the coordinator.
-- [spec/LEZ-PROGRAMS-v1-alpha.md](spec/LEZ-PROGRAMS-v1-alpha.md): the LEZ programs, the relayer and the admin tool.
-- [spec/APP-v1-alpha.md](spec/APP-v1-alpha.md): the Basecamp app and its supervisor.
+- [spec/LEZ-PROGRAMS-v1-alpha.md](spec/LEZ-PROGRAMS-v1-alpha.md): the LEZ programs, the relayer and the admin tool. Revision 4 describes the v2 programs of 0.2.0; the v1 text is in the tag `v1-alpha`.
+- [spec/APP-v1-alpha.md](spec/APP-v1-alpha.md): the Basecamp app and its supervisor. Draft 4 describes the installable 0.2.0; the file keeps its name so that links stay valid.
 - [spec/grounding/](spec/grounding/): upstream behaviour checked by hand (LEZ v0.4.1's programs, Monero v0.18.5.5 on regtest).
 - [spec/evidence/](spec/evidence/): what each phase's runs produced.
 
@@ -190,4 +242,4 @@ at your option. Copyright 2026 IP3Studio.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-Third-party code keeps its own license: the sources fetched by `scripts/fetch-third-party.sh` (LEZ: MIT or Apache-2.0; the RustCrypto and sponges forks: MIT or Apache-2.0; curve25519-dalek: BSD-3-Clause), the crates pinned by `Cargo.lock`, the Monero binaries (BSD-3-Clause) and `reference/python/data/bip340-test-vectors.csv`, the official BIP-340 test vectors (from `bitcoin/bips`, BSD-2-Clause).
+Third-party code keeps its own license: the sources fetched by `scripts/fetch-third-party.sh` (LEZ: MIT or Apache-2.0; the RustCrypto and sponges forks: MIT or Apache-2.0; curve25519-dalek: BSD-3-Clause), the crates pinned by `Cargo.lock`, the Monero binaries (BSD-3-Clause), LEZ's `sequencer_service` and `wallet` in the package (MIT or Apache-2.0; the package's `THIRD-PARTY-NOTICES.txt` lists every licence it carries) and `reference/python/data/bip340-test-vectors.csv`, the official BIP-340 test vectors (from `bitcoin/bips`, BSD-2-Clause).

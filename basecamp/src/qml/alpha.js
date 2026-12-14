@@ -30,15 +30,32 @@ var LEZ_READBACK = ["published", "already_published", "consumed", "already_consu
                     "applied", "already_applied"]
 // LEZ stages drawn as busy: on their way, never failed.
 var LEZ_BUSY = ["submitted", "included", "dropped", "transitional"]
-var LEZ_SETUP_STEPS = ["init", "build-programs", "deploy", "register-set", "allow-set",
+// 0.2.0: step 2 is install-programs (the prebuilt guests). R3-D7: a pilot
+// (0.1.x data, test runs) that still says build-programs is read as
+// install-programs and shown in the same place, with the same label.
+var LEZ_SETUP_STEPS = ["init", "install-programs", "deploy", "register-set", "allow-set",
                        "consumer-config", "consumer-unpause", "show"]
+var LEZ_STEP_ALIASES = { "build-programs": "install-programs" }
 
-// Header badge texts (spec section 6).
-var ALPHA_BADGE = "ALPHA · ONE OPERATOR · ONE MAC"
-var LEZ_BADGE = "LEZ: STANDALONE · ONE SEQUENCER · THIS MAC"
+// Header badge texts (spec section 6). R3-D4: "this computer", not "this
+// Mac": the app ships for Linux too.
+var ALPHA_BADGE = "ALPHA · ONE OPERATOR · ONE COMPUTER"
+var LEZ_BADGE = "LEZ: STANDALONE · ONE SEQUENCER · THIS COMPUTER"
 var FAKE_BADGE = "FAKE PILOT · NOTHING IS ON LEZ"
 var PAUSED_BADGE = "CONSUMPTION PAUSED"
 var APP_PAUSED_BADGE = "PUBLICATION PAUSED"
+// 0.2.0 (design D5, RS M5): a developer override chose the programs.
+var OVERRIDE_BADGE = "DEVELOPER OVERRIDE"
+// The funder card's line (design 1.2, RS L4), word for word.
+var FUNDER_NO_VALUE = "stagenet coins only; they have no value"
+// The first stagenet start sets up the install's own LEZ chain on 15 s blocks
+// (design D3, RF L3).
+var STAGENET_SETUP_TIME = "about 4-5 minutes"
+// The LEZ app id every operator command names (xmr-pilot lez.rs APP_ID).
+var APP_ID = "xmr-attestation-pilot-alpha"
+// R3-D5: the longest lez.admin prefix or args the view takes (the install's
+// absolute paths, shell-quoted).
+var MAX_ADMIN_TEXT = 4096
 
 // ------------------------------------------------------------------ values
 
@@ -101,6 +118,12 @@ function hex(value) {
     return /^[0-9a-fA-F]+$/.test(s) ? s : ""
 }
 
+// A RISC Zero image id: 64 hex characters, lowercased, or "".
+function imageId(value) {
+    var s = str(value)
+    return /^[0-9a-fA-F]{64}$/.test(s) ? s.toLowerCase() : ""
+}
+
 // A base58 id (LEZ program and account ids), or "".
 function base58(value) {
     var s = str(value)
@@ -120,6 +143,10 @@ function emptyState() {
         fake: false,
         mode: "",
         alpha_dir_ok: true,
+        missing: [],
+        override: false,
+        overrides: [],
+        node_pins: [],
         port_base: 0,
         stack: { phase: "", detail: "", chain: null, auto_mine: false, funder: null, observers: [] },
         lez: null,
@@ -186,6 +213,8 @@ function parseLez(raw) {
     var sequencer = str(o.sequencer)
     var phase = str(setup.phase)
     var step = str(setup.step)
+    if (LEZ_STEP_ALIASES.hasOwnProperty(step))
+        step = LEZ_STEP_ALIASES[step]
     var deployment = str(o.deployment)
     var ledger = str(set.ledger)
     // Anything the view does not know is treated as unknown: never as ok.
@@ -198,7 +227,11 @@ function parseLez(raw) {
         height: digits(o.height),
         block_interval: /^[0-9]+(?:\.[0-9]+)?(?:ms|s|m)$/.test(str(o.block_interval)) ? str(o.block_interval) : "",
         zone_id: idText(o.zone_id),
-        programs: { attest: idText(programs.attest), consumer: idText(programs.consumer) },
+        // 0.2.0 (RS H1, R3-D8): the mode's trusted image ids, compiled into
+        // the pilot and shown once the program is deployed: 64 hex only,
+        // anything else is not shown.
+        programs: { attest: idText(programs.attest), consumer: idText(programs.consumer),
+                    attest_image: imageId(programs.attest_image), consumer_image: imageId(programs.consumer_image) },
         accounts: {
             admin: idText(accounts.admin),
             relayer: idText(accounts.relayer),
@@ -224,9 +257,63 @@ function parseLez(raw) {
             min_threshold: num(consumer.min_threshold),
             max_amount_atomic: digits(consumer.max_amount_atomic)
         },
+        // R3-D5: the installed admin tool's command head (stagenet only).
+        admin: parseAdmin(o.admin),
         // Ready needs an ok sequencer, whatever else the flag says.
         ready: bool(o.ready) && sequencer === "ok"
     }
+}
+
+// One line of lez.admin (R3-D5): printable text the pilot shell-quoted, at
+// most MAX_ADMIN_TEXT characters, else "". It names the install's absolute
+// paths: that is what lets the commands run verbatim in a terminal. No
+// control character (a newline would run a second command when pasted) and
+// no Monero address.
+function adminText(value) {
+    var s = str(value)
+    if (s.length === 0 || s.length > MAX_ADMIN_TEXT)
+        return ""
+    if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(s) || /[1-9A-HJ-NP-Za-km-z]{95,}/.test(s))
+        return ""
+    return s
+}
+
+// lez.admin = {"prefix": P, "args": A} (R3-D5): P is the shell-quoted
+// environment and absolute path of the installed xmr-lez-admin, A the
+// shell-quoted options that select the install's own stagenet deployment and
+// the app id. Answers { prefix, args }, or null when either is missing or
+// malformed (P must end with the tool, A must start with an option): then
+// the view shows no command.
+function parseAdmin(raw) {
+    var o = obj(raw)
+    if (!o)
+        return null
+    var prefix = adminText(o.prefix)
+    var args = adminText(o.args)
+    if (!/xmr-lez-admin['"]?$/.test(prefix) || !/^--[a-z]/.test(args))
+        return null
+    return { prefix: prefix, args: args }
+}
+
+// The node certificates the pilot showed and refused (R3-D3), as the backend
+// adds them to state ("node_pins"): [{ mode, node, host, expected, got }]. A
+// node name, its "host:port", and two certificate fingerprints (SHA-256 of
+// the DER, 64 lowercase hex; expected "" when the pilot had none). Anything
+// malformed is dropped.
+function parseNodePins(raw) {
+    return list(raw).map(function (r) {
+        var o = obj(r) || {}
+        var mode = str(o.mode)
+        var node = str(o.node)
+        var host = str(o.host)
+        var expected = o.expected === null ? "" : str(o.expected)
+        var got = str(o.got)
+        if ((mode !== "dev" && mode !== "stagenet") || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(node)
+                || !/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[0-9]{1,5}$/.test(host)
+                || !/^[0-9a-f]{64}$/.test(got) || (expected.length > 0 && !/^[0-9a-f]{64}$/.test(expected)))
+            return null
+        return { mode: mode, node: node, host: host, expected: expected, got: got }
+    }).filter(function (p) { return p !== null }).slice(0, 16)
 }
 
 function parseObserver(raw) {
@@ -321,6 +408,18 @@ function parseState(json) {
         fake: raw.fake === true,
         mode: mode === "dev" || mode === "stagenet" ? mode : "",
         alpha_dir_ok: raw.alpha_dir_ok !== false,
+        // What the pilot did not find (names relative to the plugin folder,
+        // with a reason for a file with an unsafe mode); never a path.
+        missing: list(raw.missing).filter(function (m) { return typeof m === "string" && m.length > 0 })
+                                  .slice(0, 20).map(noPath),
+        // Added by the backend when any XMR_* override is set (spec section 5):
+        // the names only, never the values.
+        override: raw.override === true,
+        overrides: list(raw.overrides).filter(function (n) {
+            return typeof n === "string" && /^XMR_[A-Z0-9_]{1,40}$/.test(n)
+        }).slice(0, 12),
+        // Added by the backend (R3-D3): certificates waiting for the user.
+        node_pins: parseNodePins(raw.node_pins),
         port_base: num(raw.port_base),
         lez: parseLez(raw.lez),
         stack: {
@@ -402,7 +501,7 @@ function reached(a) {
 }
 
 // Where a closed agreement's record shows a failure, or -1: a consumer
-// agreement refused on LEZ (0), a package that failed this Mac's re-check (3),
+// agreement refused on LEZ (0), a package that failed this computer's re-check (3),
 // a LEZ step that ended red (4 or 5: blocked, lez_error, a permanent refusal),
 // else an error alert where the agreement got to. Closing never turns such a
 // stage green (review-app M2).
@@ -634,11 +733,11 @@ function lezShownAs(which, step) {
     case "published":
     case "consumed":
     case "applied":
-        return "accepted by LEZ (one sequencer on this Mac), block " + block
+        return "accepted by LEZ (one sequencer on this computer), block " + block
     case "already_published":
     case "already_consumed":
     case "already_applied":
-        return "already accepted by LEZ (one sequencer on this Mac)"
+        return "already accepted by LEZ (one sequencer on this computer)"
     case "transitional": return "blocks are landing; reading again"
     case "lez_error": return "LEZ answered something impossible"
     case "unknown": return "sequencer: unknown"
@@ -755,6 +854,12 @@ function fakeBadge(state) {
     return { visible: state.fake === true, text: FAKE_BADGE, tone: "bad" }
 }
 
+// { visible, text, tone }: shown, in the warning colour, whenever the backend
+// says "override": true (a developer override chose the programs; D5).
+function overrideBadge(state) {
+    return { visible: state.override === true, text: OVERRIDE_BADGE, tone: "warn" }
+}
+
 // { visible, text, tone }: shown, in the error colour, whenever lez.app_paused
 // (the admin paused publication for the app; every Publish would end Paused).
 function appPausedBadge(state) {
@@ -774,9 +879,11 @@ function setComplete(lez) {
 // The LEZ state badge: exactly one of, in this order (spec section 6):
 // LEZ SETTING UP, SEQUENCER UNKNOWN, SEQUENCER STOPPED, LEZ SETUP FAILED,
 // SET NOT REGISTERED, SEQUENCER OK. Answers { key, text, tone }.
-// Cases the spec's list does not name: no LEZ state yet reads as unknown;
-// stagenet not ready with the sequencer ok reads as SET NOT REGISTERED; dev not
+// Cases the spec's list does not name: no LEZ state yet reads as unknown; not
 // ready with the sequencer ok reads as LEZ SETTING UP (setup still to run).
+// 0.2.0: stagenet's own setup registers the set by itself, as dev's does, so
+// SET NOT REGISTERED shows only for a stagenet setup that says done without a
+// complete set.
 function lezStateBadge(state) {
     var lez = state.lez
     if (lez && lez.setup.phase === "running")
@@ -788,12 +895,10 @@ function lezStateBadge(state) {
     if (lez.setup.phase === "failed")
         return { key: "setup_failed", text: "LEZ SETUP FAILED", tone: "bad" }
     var stagenet = lez.deployment === "stagenet" || (lez.deployment === "" && state.mode === "stagenet")
-    if (stagenet && !setComplete(lez))
+    if (stagenet && lez.setup.phase === "done" && !setComplete(lez))
         return { key: "not_registered", text: "SET NOT REGISTERED", tone: "warn" }
     if (lez.ready)
         return { key: "ok", text: "SEQUENCER OK", tone: "ok" }
-    if (stagenet)
-        return { key: "not_registered", text: "SET NOT REGISTERED", tone: "warn" }
     return { key: "setting_up", text: "LEZ SETTING UP", tone: "busy" }
 }
 
@@ -908,16 +1013,65 @@ function pauseFailed(state) {
     return pauseOpen(state).filter(function (a) { return a.marks.pause === "failed" })
 }
 
+// R3-D5: one operator command for the install's own stagenet deployment, as
+// the pilot's lez.admin gives its head: P, the subcommand, A (the deployment
+// and the app id), then the command's own options. It runs verbatim in a
+// terminal, from any folder. "" without lez.admin, and always in dev: dev
+// sends none (Stop and Start dev over reset dev).
+function adminCommand(state, subcommand, options) {
+    if (!state || state.mode !== "stagenet" || !state.lez || state.lez.deployment === "dev")
+        return ""
+    var admin = state.lez.admin
+    if (!admin)
+        return ""
+    return admin.prefix + " " + subcommand + " " + admin.args + (str(options).length > 0 ? " " + options : "")
+}
+
 // The exact command that pauses consumption for one marked agreement, as text
-// to copy (section 4's reorg and equivocation rule), run from the alpha
-// folder. Stagenet only: dev's deployment lives in the app's data folder, a
-// path the view never shows; there, Stop and Start dev over reset it.
+// to copy (section 4's reorg and equivocation rule). Stagenet only, from
+// lez.admin (R3-D5); "" without it.
 function pauseCommand(a, state) {
-    if (!a || state.mode !== "stagenet")
+    if (!a)
         return ""
     var reason = (a.marks.equivocation ? "EQUIVOCATION " : "SUSPECT_REORG ") + a.agreement_id.slice(0, 16)
-    return "xmr-lez-admin consumer-pause --deployment stagenet --app-id xmr-attestation-pilot-alpha --reason \""
-        + reason + "\""
+    return adminCommand(state, "consumer-pause", "--reason \"" + reason + "\"")
+}
+
+// The operator's commands after consumption was paused on stagenet (APP
+// section 4's reorg and equivocation rule, LEZ 8.3), as groups the operator
+// chooses between after review: [{ key, title, commands: [line, …] }]. Each
+// line runs verbatim (R3-D5): no placeholder and no comment line, so a
+// group's text can be pasted into a terminal as it is. [] without lez.admin.
+// `cause` is the marked agreement whose mark paused consumption, or null
+// (someone else paused it).
+function operatorCommandGroups(state, cause) {
+    if (adminCommand(state, "show", "").length === 0)
+        return []
+    var groups = []
+    if (cause && cause.marks.equivocation) {
+        // The install's own stagenet chain has one observer set, this one:
+        // C's config needs at least one set, so it cannot drop it, and
+        // consumption stays paused (LEZ 8.3). P stops taking its statements.
+        var set = state.lez.set.observer_set_id
+        if (/^[0-9a-f]{64}$/.test(set))
+            groups.push({ key: "disallow",
+                          title: "Equivocation: stop this observer set from publishing. Consumption stays paused: "
+                               + "it is this install's only set, and the consumer needs at least one (LEZ 8.3).",
+                          commands: [adminCommand(state, "disallow-set", "--set-id " + set + " --emergency")] })
+        return groups
+    }
+    if (cause) {
+        groups.push({ key: "falseAlarm", title: "A false alarm, after review: resume consumption.",
+                      commands: [adminCommand(state, "consumer-unpause", "--reason \"false alarm\"")] })
+        groups.push({ key: "confirmed", title: "A confirmed reorg: block that one agreement for good, then resume.",
+                      commands: [adminCommand(state, "block-agreement", "--agreement " + cause.agreement_id
+                                              + " --reason \"confirmed reorg\""),
+                                 adminCommand(state, "consumer-unpause", "--reason \"agreement blocked\"")] })
+        return groups
+    }
+    groups.push({ key: "resume", title: "After review: resume consumption.",
+                  commands: [adminCommand(state, "consumer-unpause", "--reason \"after review\"")] })
+    return groups
 }
 
 // "Read LEZ again": whenever the stack runs.
@@ -925,11 +1079,48 @@ function canReadLez(state) {
     return stackRunning(state)
 }
 
+// ------------------------------------------------- node certificates (R3-D3)
+
+// The certificate question to show: the newest waiting pin of the current
+// mode (the last; the bridge keeps one per mode, VR2-1), or null. An older
+// one is stale: the latest start of that mode no longer asks it.
+function nodePinQuestion(state) {
+    var pins = list(state ? state.node_pins : null)
+    for (var i = pins.length - 1; i >= 0; --i) {
+        if (pins[i].mode === state.mode)
+            return pins[i]
+    }
+    return null
+}
+
+// A fingerprint in groups of four hex digits ("1490 7145 00eb …"), to read
+// and compare; "" for anything else.
+function fingerprintGroups(hex) {
+    var s = str(hex)
+    return /^[0-9a-f]{64}$/.test(s) ? s.match(/.{4}/g).join(" ") : ""
+}
+
+// The question's text (R3-D3): the node, its host, that nothing was pinned,
+// and that this may be a routine renewal or an attack.
+function nodePinText(pin) {
+    return "The stagenet node " + pin.node + " (" + pin.host + ") showed a certificate that is not the one "
+        + "pinned for it, so the stack did not start and nothing was pinned. This may be a routine renewal of "
+        + "the node's certificate, or an attack: someone between this computer and the node showing their own "
+        + "certificate. Trust the new one only if you are sure of the network you are on."
+}
+
+// The confirmation's text: what trusting it does.
+function nodePinConfirmText(pin) {
+    return "Trust the new certificate of " + pin.node + " (" + pin.host + ")? The app records it, and the next "
+        + "start pins it and uses the node with it. If it is an attacker's, whoever holds it can see and change "
+        + "what the observers that use this node read from it. Nothing is trusted until you confirm."
+}
+
 // "Pre-checked here" (the package) and "Accepted by LEZ" (the readback) are
 // two separate lines; "" when there is nothing to say.
 function precheckedLine(a) {
     return a.package && a.package.verified
-        ? "Pre-checked here: " + a.package.approvals + " observer approvals verified on this Mac" : ""
+        ? "Pre-checked here: " + a.package.approvals + " observer approvals verified on this computer" : ""
 }
 
 // Only a readback under an ok sequencer says "Accepted by LEZ". Under
@@ -1024,9 +1215,25 @@ function lezSetupSteps(state) {
     })
 }
 
-// Dev: "Try again" after a failed setup (lez_setup).
+// "Try again" after a failed setup (lez_setup); 0.2.0: stagenet too, since
+// stagenet sets up its own chain as dev does.
 function canRetrySetup(state) {
-    return state.mode === "dev" && stackRunning(state) && !!state.lez && state.lez.setup.phase === "failed"
+    return (state.mode === "dev" || state.mode === "stagenet") && stackRunning(state) && !!state.lez
+        && state.lez.setup.phase === "failed"
+}
+
+// The stagenet setup's time, while it is still to run or runs (spec section 6:
+// "about 4-5 minutes"); "" once done, in dev, or without LEZ state.
+function stagenetSetupLine(state) {
+    if (state.mode !== "stagenet")
+        return ""
+    var phase = state.lez ? state.lez.setup.phase : "not_started"
+    if (phase === "running")
+        return "Setting up this computer's own stagenet LEZ chain: " + STAGENET_SETUP_TIME + " on 15 s blocks."
+    if (phase === "not_started")
+        return "The first stagenet start sets up this computer's own stagenet LEZ chain: "
+            + STAGENET_SETUP_TIME + " on 15 s blocks. It is local and costs no coins."
+    return ""
 }
 
 // Stagenet: "Register on LEZ" while the set is not registered, allowed and in
@@ -1167,6 +1374,42 @@ function qrRuns(qr) {
         }
     }
     return { size: size, runs: runs }
+}
+
+// The funder_details reply (stagenet only; X03): { ok, error, address, uri,
+// qr, balance_xmr }. Only a standard stagenet address (95 base58 characters
+// starting with 5) is shown: a mainnet-format (regtest) address never is (RS
+// L4). The URI must be exactly monero:<address>, with no amount; a QR that
+// does not match it is dropped. The note shown is the view's own text,
+// FUNDER_NO_VALUE, never the pilot's.
+function parseFunder(json, mode) {
+    var raw
+    try {
+        raw = obj(JSON.parse(str(json)))
+    } catch (e) {
+        raw = null
+    }
+    if (!raw)
+        return { ok: false, error: "The pilot's answer could not be read." }
+    if (str(raw.error).length > 0)
+        return { ok: false, error: noPath(raw.error) }
+    if (mode !== "stagenet")
+        return { ok: false, error: "The funder exists only in stagenet mode." }
+    var address = str(raw.address)
+    if (!/^5[1-9A-HJ-NP-Za-km-z]{94}$/.test(address))
+        return { ok: false, error: "The pilot's answer is not a stagenet address: it is not shown." }
+    if (raw.network !== undefined && raw.network !== "stagenet")
+        return { ok: false, error: "The pilot's answer is not for stagenet: it is not shown." }
+    var uri = str(raw.uri)
+    var balance = str(raw.balance)
+    return {
+        ok: true,
+        error: "",
+        address: address,
+        uri: uri === "monero:" + address ? uri : "",
+        qr: uri === "monero:" + address ? qrRuns(raw.qr) : null,
+        balance_xmr: /^[0-9]+\.[0-9]{1,12}$/.test(balance) ? balance : ""
+    }
 }
 
 // The reveal_payment reply, checked: { ok, error, address, amount_xmr,

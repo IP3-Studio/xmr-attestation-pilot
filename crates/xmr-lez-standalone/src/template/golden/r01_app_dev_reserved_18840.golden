@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r01_app_dev_reserved_18840 (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18840", "--app-dev"]
+== exit 1
+== stdout
+== stderr
+error: port 18840: 18840-18849 are kept for the real LEZ deployments (run/lez); an app-dev home never uses them
+== tree
+== end

@@ -1,0 +1,65 @@
+Leave LEZ's two published test accounts out of the pre-genesis state
+(phase G, design D14, review-security M2 fix 1, task N02).
+
+LEZ v0.4.1 (3478211) funds two public accounts in the pre-genesis state of
+every chain, 10^13 and 2 x 10^13 (lez/testnet_initial_state/src/lib.rs:36-37).
+Their secrets are published (lib.rs:14-23, Justfile:178-179). The sequencer's
+RPC takes any local caller, so a stranger who reaches it first can move both
+balances to their own key before xmr-lez-admin's `init` sweeps them.
+
+With this patch neither account exists at genesis, so there is nothing to
+take. The constants and `initial_public_user_accounts` stay, because LEZ's
+own tests name them; those tests that use the accounts as payers no longer
+hold on a patched build. A new unit test checks that neither account is in
+`initial_state()`. The admin is funded by the fresh-key genesis
+(`setup --genesis-key`), which this does not touch.
+
+Apply with `patch -p1` (or `git apply`) at the LEZ source root.
+
+--- a/lez/testnet_initial_state/src/lib.rs
++++ b/lez/testnet_initial_state/src/lib.rs
+@@ -159,14 +159,19 @@
+     ]
+ }
+ 
++/// The pre-genesis public accounts: the system accounts only.
++///
++/// XMR attestation pilot (`nix/lez/patches/0001-no-test-accounts.patch`): upstream also funds
++/// the two published test accounts of `initial_public_user_accounts` here. Their secrets are
++/// public, so on a chain whose RPC any local process can reach, a stranger can take both
++/// balances before the operator sweeps them. They are left out: neither account exists at
++/// genesis, and neither can pay a fee.
+ fn initial_public_accounts() -> HashMap<AccountId, Account> {
+-    initial_public_user_accounts()
+-        .iter()
+-        .map(|acc_data| (acc_data.account_id, Account::funded(acc_data.balance)))
+-        .chain([(
+-            system_accounts::bridge_account_id(),
+-            system_accounts::bridge_account(),
+-        )])
++    [(
++        system_accounts::bridge_account_id(),
++        system_accounts::bridge_account(),
++    )]
++    .into_iter()
+         .chain([(
+             system_accounts::clock_account_id(),
+             system_accounts::clock_account(),
+@@ -361,6 +366,17 @@
+                     &keys.nullifier_secret_key()
+                 ))
+             );
++        }
++    }
++
++    #[test]
++    fn the_published_test_accounts_are_not_in_the_pre_genesis_state() {
++        let state = initial_state();
++        let accounts = initial_public_user_accounts();
++        assert_eq!(accounts.len(), 2);
++        for data in accounts {
++            assert!(state.get_account_by_id_ref(data.account_id).is_none());
++            assert_eq!(state.get_account_by_id(data.account_id), Account::default());
+         }
+     }
+ 

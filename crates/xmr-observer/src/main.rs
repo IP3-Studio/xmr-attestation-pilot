@@ -5,7 +5,8 @@
 //! xmr-observer init --data DIR             create DIR, a signing key, an API token and the API's TLS identity
 //! xmr-observer public-key --data DIR       print the BIP-340 public key
 //! xmr-observer api-fingerprint --data DIR  print the SHA-256 of the API's TLS certificate, which clients pin
-//! xmr-observer serve --data DIR            run with DIR/observer.json
+//! xmr-observer serve --data DIR [--ringdb-dir DIR]
+//!                                          run with DIR/observer.json
 //! xmr-observer tls-fingerprint HOST:PORT   print a daemon's TLS certificate SHA-256
 //! ```
 //!
@@ -37,11 +38,26 @@ use crate::config::Config;
 use crate::service::Observer;
 use crate::store::{private_dir, read_secret, write_private, Store};
 
-const USAGE: &str = "usage: xmr-observer (init | public-key | api-fingerprint | serve) --data DIR | xmr-observer tls-fingerprint HOST:PORT";
+const USAGE: &str = "usage: xmr-observer (init | public-key | api-fingerprint) --data DIR | xmr-observer serve --data DIR [--ringdb-dir DIR] | xmr-observer tls-fingerprint HOST:PORT";
 
 fn data_dir(args: &[String]) -> Result<PathBuf, String> {
     match args {
         [flag, dir] if flag == "--data" => Ok(PathBuf::from(dir)),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+/// `serve`'s arguments: `--data DIR`, then optionally `--ringdb-dir DIR`,
+/// the wallet RPC's shared ring database (`--shared-ringdb-dir`, review
+/// RS L1). The pilot passes its mode's `<data>/<mode>/secrets/ringdb`;
+/// without it the folder is `DIR/wallets/ringdb`, inside the observer's
+/// own data, never `~/.shared-ringdb`.
+fn serve_args(args: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
+    match args {
+        [flag, dir] if flag == "--data" => Ok((PathBuf::from(dir), None)),
+        [flag, dir, rflag, ringdb] if flag == "--data" && rflag == "--ringdb-dir" && !ringdb.is_empty() => {
+            Ok((PathBuf::from(dir), Some(PathBuf::from(ringdb))))
+        }
         _ => Err(USAGE.to_string()),
     }
 }
@@ -89,11 +105,23 @@ fn cmd_public_key(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Process inspection. macOS asks `/bin/ps`, `/bin/kill` and `/usr/sbin/lsof`
+// (unchanged from 0.1.0). Linux reads `/proc` and calls kill(2) itself:
+// `/bin/ps` and `/bin/kill` are missing on NixOS and lsof on minimal
+// installs (design 3.5, D15).
+
+/// What looks at processes, for messages.
+#[cfg(not(target_os = "linux"))]
+const INSPECTOR: &str = "ps";
+#[cfg(target_os = "linux")]
+const INSPECTOR: &str = "/proc";
+
 /// `ps -o FIELD=` for one process, or `None` if there is none. ps runs in a
 /// UTF-8 locale: in the C locale (launchd, cron, a clean environment) macOS
 /// ps vis-encodes the non-ASCII bytes of a path in the arguments ('é' as
 /// 'M-CM-)'), which then never match (review finding WALLET-V3). ps, kill
 /// and lsof are run by absolute path, not looked up through PATH.
+#[cfg(not(target_os = "linux"))]
 fn ps_field(pid: u32, field: &str) -> Option<String> {
     let out = Command::new("/bin/ps")
         .env("LC_ALL", "en_US.UTF-8")
@@ -108,6 +136,7 @@ fn alive(pid: u32) -> bool {
     kill(pid, "-0")
 }
 
+#[cfg(not(target_os = "linux"))]
 fn kill(pid: u32, signal: &str) -> bool {
     Command::new("/bin/kill")
         .args([signal, &pid.to_string()])
@@ -116,8 +145,25 @@ fn kill(pid: u32, signal: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// kill(2) with the signal named as `/bin/kill` takes it (`-0`, `-TERM`,
+/// `-KILL`). Only a positive pid: 0 and negative pids name process groups.
+#[cfg(target_os = "linux")]
+fn kill(pid: u32, signal: &str) -> bool {
+    let sig = match signal {
+        "-0" => 0,
+        "-TERM" => linux::SIGTERM,
+        "-KILL" => linux::SIGKILL,
+        _ => return false,
+    };
+    let Some(pid) = i32::try_from(pid).ok().filter(|p| *p > 0) else { return false };
+    // SAFETY: kill(2) only reads its two integers; the pid is positive, so
+    // it names one process.
+    unsafe { linux::kill(pid, sig) == 0 }
+}
+
 /// The pid listening on 127.0.0.1:`port`, if lsof shows one (it shows this
 /// user's processes).
+#[cfg(not(target_os = "linux"))]
 fn port_holder(port: u16) -> Option<u32> {
     let out = Command::new("/usr/sbin/lsof")
         .args(["-nP", "-a", &format!("-iTCP@127.0.0.1:{port}"), "-sTCP:LISTEN", "-Fp"])
@@ -126,19 +172,146 @@ fn port_holder(port: u16) -> Option<u32> {
     String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.strip_prefix('p')?.parse().ok())
 }
 
-/// A process as ps showed it: enough to decide whether it is a child that a
-/// crashed run of this observer left behind, and to recognise it again.
+/// The pid listening on 127.0.0.1:`port`, from `/proc`: the socket's inode
+/// in `/proc/net/tcp`, then the process with an fd on it. As with lsof, only
+/// this user's processes are seen (the fds of others cannot be read).
+#[cfg(target_os = "linux")]
+fn port_holder(port: u16) -> Option<u32> {
+    let inode = procfs::listening_inode(&fs::read_to_string("/proc/net/tcp").ok()?, port)?;
+    let want = format!("socket:[{inode}]");
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else { continue };
+        if fds.flatten().any(|fd| fs::read_link(fd.path()).is_ok_and(|l| l.as_os_str() == want.as_str())) {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+/// The start time that tells this process from a later one with the same
+/// pid: `ps -o lstart=` on macOS, the start in clock ticks since boot
+/// (`/proc/PID/stat` field 22) on Linux. `None` once the process is gone
+/// (on Linux also while it is a zombie, which only its reaper can remove).
+fn started(pid: u32) -> Option<String> {
+    #[cfg(not(target_os = "linux"))]
+    return ps_field(pid, "lstart");
+    #[cfg(target_os = "linux")]
+    return procfs::stat(pid).filter(|s| s.state != 'Z').map(|s| s.start_ticks.to_string());
+}
+
+/// The `/proc` readers and parsers Linux uses. The parsers are pure and are
+/// tested on every platform.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod procfs {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// The fields of `/proc/PID/stat` this observer uses.
+    pub struct Stat {
+        pub state: char,
+        pub ppid: u32,
+        pub start_ticks: u64,
+    }
+
+    /// Parse `/proc/PID/stat`. The command name (field 2) is in parentheses
+    /// and may itself hold spaces and ')', so the fields are counted from
+    /// the last ')'.
+    pub fn parse_stat(text: &str) -> Option<Stat> {
+        let rest = &text[text.rfind(')')? + 1..];
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        // f[0] is field 3 (state), f[1] field 4 (ppid), f[19] field 22 (starttime).
+        Some(Stat { state: f.first()?.chars().next()?, ppid: f.get(1)?.parse().ok()?, start_ticks: f.get(19)?.parse().ok()? })
+    }
+
+    /// `/proc/PID/cmdline` as ps shows the arguments: joined by one space.
+    /// `None` for an empty one (a zombie or a kernel thread).
+    pub fn parse_cmdline(bytes: &[u8]) -> Option<String> {
+        let bytes = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+        if bytes.is_empty() {
+            return None;
+        }
+        Some(bytes.split(|b| *b == 0).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" "))
+    }
+
+    /// The executable `/proc/PID/exe` names, without the " (deleted)" the
+    /// kernel adds once the file has been replaced (an app update).
+    pub fn exe_path(link: &Path) -> PathBuf {
+        match link.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+            Some(s) => PathBuf::from(s),
+            None => link.to_path_buf(),
+        }
+    }
+
+    /// The inode of the socket listening on 127.0.0.1:`port` in the text of
+    /// `/proc/net/tcp` (state 0A is LISTEN). The address is the kernel's
+    /// network-order word printed as a host integer, so its native-endian
+    /// bytes are the address's bytes.
+    pub fn listening_inode(tcp: &str, port: u16) -> Option<u64> {
+        tcp.lines().skip(1).find_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (addr, p) = f.get(1)?.split_once(':')?;
+            let addr = u32::from_str_radix(addr, 16).ok()?.to_ne_bytes();
+            let p = u16::from_str_radix(p, 16).ok()?;
+            (addr == [127, 0, 0, 1] && p == port && *f.get(3)? == "0A").then(|| f.get(9)?.parse().ok()).flatten()
+        })
+    }
+
+    pub fn stat(pid: u32) -> Option<Stat> {
+        parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    pub fn cmdline(pid: u32) -> Option<String> {
+        parse_cmdline(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+    }
+
+    /// The process's executable. Unreadable for another user's process,
+    /// which is then never taken for one of this observer's children.
+    pub fn exe(pid: u32) -> Option<String> {
+        Some(exe_path(&fs::read_link(format!("/proc/{pid}/exe")).ok()?).to_string_lossy().into_owned())
+    }
+}
+
+/// The few libc calls Linux needs, declared here: std links libc, and the
+/// observer has no `libc` dependency of its own (design rule: no new crates).
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::os::raw::{c_int, c_ulong};
+
+    pub const SIGKILL: c_int = 9;
+    pub const SIGTERM: c_int = 15;
+    pub const PR_SET_PDEATHSIG: c_int = 1;
+
+    extern "C" {
+        pub fn kill(pid: c_int, sig: c_int) -> c_int;
+        pub fn getppid() -> c_int;
+        pub fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    /// `prctl(PR_SET_PDEATHSIG, SIGTERM)`.
+    pub fn term_on_parent_death() -> bool {
+        // SAFETY: PR_SET_PDEATHSIG reads only the signal number.
+        unsafe { prctl(PR_SET_PDEATHSIG, SIGTERM as c_ulong) == 0 }
+    }
+}
+
+/// A process as ps (or `/proc`) showed it: enough to decide whether it is a
+/// child that a crashed run of this observer left behind, and to recognise
+/// it again.
 struct Proc {
     pid: u32,
-    /// The start time, which a process that later gets the same pid does
-    /// not share.
+    /// The start time ([`started`]), which a process that later gets the
+    /// same pid does not share.
     started: String,
     ppid: String,
+    /// The executable's path (ps `comm` on macOS, `/proc/PID/exe` on Linux,
+    /// whose `comm` keeps only 15 characters).
     comm: String,
     args: String,
 }
 
 impl Proc {
+    #[cfg(not(target_os = "linux"))]
     fn of(pid: u32) -> Option<Proc> {
         Some(Proc {
             pid,
@@ -149,15 +322,86 @@ impl Proc {
         })
     }
 
-    /// Still running, and still the process that was looked at.
-    fn same(&self) -> bool {
-        ps_field(self.pid, "lstart").is_some_and(|s| s == self.started)
+    #[cfg(target_os = "linux")]
+    fn of(pid: u32) -> Option<Proc> {
+        let stat = procfs::stat(pid).filter(|s| s.state != 'Z')?;
+        Some(Proc {
+            pid,
+            started: stat.start_ticks.to_string(),
+            ppid: stat.ppid.to_string(),
+            comm: procfs::exe(pid)?,
+            args: procfs::cmdline(pid)?,
+        })
     }
 
-    /// A `monero-wallet-rpc` whose parent is gone: re-parented to launchd
-    /// (pid 1), as a crashed observer's child is.
+    /// Still running, and still the process that was looked at.
+    fn same(&self) -> bool {
+        started(self.pid).is_some_and(|s| s == self.started)
+    }
+
+    fn is_named(&self, name: &str) -> bool {
+        Path::new(&self.comm).file_name().is_some_and(|n| n == name)
+    }
+
+    /// A `monero-wallet-rpc` whose observer is gone. On macOS that means
+    /// re-parented to launchd (pid 1), as a crashed observer's child is. On
+    /// Linux a session's orphans go to `systemd --user`, a child subreaper,
+    /// not to pid 1 (review-security M4): there the parent must just not be
+    /// a running `xmr-observer`. A child with a run record is judged by that
+    /// record instead ([`stop_if_ours`]).
     fn orphaned_wallet_rpc(&self) -> bool {
-        self.ppid == "1" && Path::new(&self.comm).file_name().is_some_and(|n| n == "monero-wallet-rpc")
+        self.is_named("monero-wallet-rpc") && self.parent_gone()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn parent_gone(&self) -> bool {
+        self.ppid == "1"
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parent_gone(&self) -> bool {
+        self.ppid == "1" || !self.ppid.parse().ok().and_then(Proc::of).is_some_and(|p| p.is_named("xmr-observer"))
+    }
+}
+
+/// The wallet RPC's run record, `<data>/wallet-rpc.pid`: the child, and the
+/// observer that started it, each with its start time. A restart stops the
+/// recorded child only while it is still that same process and its observer
+/// is gone, whoever its parent now is (review-security M4: on Linux an
+/// orphan's parent is not pid 1). Written as `key=value` lines; a file
+/// holding only a pid (0.1.0) is still read.
+#[derive(Debug, PartialEq)]
+struct RunRecord {
+    pid: u32,
+    started: Option<String>,
+    observer: Option<(u32, String)>,
+}
+
+impl RunRecord {
+    fn parse(text: &str) -> Option<RunRecord> {
+        if let Ok(pid) = text.trim().parse() {
+            return Some(RunRecord { pid, started: None, observer: None });
+        }
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::to_string);
+        let observer = get("observer").and_then(|p| p.parse().ok()).zip(get("observer_started"));
+        Some(RunRecord { pid: get("pid")?.parse().ok()?, started: get("started"), observer })
+    }
+
+    fn render(&self) -> String {
+        let mut s = format!("pid={}\n", self.pid);
+        if let Some(t) = &self.started {
+            s += &format!("started={t}\n");
+        }
+        if let Some((pid, t)) = &self.observer {
+            s += &format!("observer={pid}\nobserver_started={t}\n");
+        }
+        s
+    }
+
+    /// The record of a child just started by this process.
+    fn of_child(pid: u32) -> RunRecord {
+        let me = std::process::id();
+        RunRecord { pid, started: started(pid), observer: started(me).map(|t| (me, t)) }
     }
 }
 
@@ -183,22 +427,37 @@ fn stop_orphan(p: &Proc) -> Result<(), String> {
 }
 
 /// Stop `pid` if it is provably a child that a crashed run of this observer
-/// left behind: a `monero-wallet-rpc` whose parent is launchd and whose
-/// arguments name this observer's wallet directory and port, as `start`
-/// passes them. Any other process is left alone. An orphaned
-/// `monero-wallet-rpc` that serves this port (`holds_port`), or whose
-/// arguments say it does, but that cannot be proven to be that child is an
-/// error naming its pid, for an operator to check.
-fn stop_if_ours(pid: u32, cfg: &WalletRpcConfig, holds_port: bool) -> Result<(), String> {
+/// left behind. Proof is either the run record (`record`): the very process
+/// it names, with the same start time, whose recorded observer is gone; or,
+/// without one, a `monero-wallet-rpc` whose observer is gone
+/// ([`Proc::orphaned_wallet_rpc`]) and whose arguments name this observer's
+/// wallet directory and port, as `start` passes them. Any other process is
+/// left alone. An orphaned `monero-wallet-rpc` that serves this port
+/// (`holds_port`), or whose arguments say it does, but that cannot be proven
+/// to be that child is an error naming its pid, for an operator to check.
+fn stop_if_ours(pid: u32, cfg: &WalletRpcConfig, holds_port: bool, record: Option<&RunRecord>) -> Result<(), String> {
     if !alive(pid) {
         return Ok(());
     }
     let Some(p) = Proc::of(pid) else {
         if alive(pid) {
-            return Err(format!("pid {pid} may be a monero-wallet-rpc left by a crashed run, but ps cannot show it"));
+            return Err(format!("pid {pid} may be a monero-wallet-rpc left by a crashed run, but {INSPECTOR} cannot show it"));
         }
         return Ok(());
     };
+    if !p.is_named("monero-wallet-rpc") {
+        return Ok(());
+    }
+    if let Some(RunRecord { started: Some(t), observer: Some((opid, ot)), .. }) = record.filter(|r| r.pid == pid) {
+        if *t == p.started {
+            if started(*opid).is_some_and(|s| s == *ot) {
+                return Err(format!(
+                    "monero-wallet-rpc pid {pid} is still the child of the running xmr-observer pid {opid}; stop that observer first"
+                ));
+            }
+            return stop_orphan(&p);
+        }
+    }
     if !p.orphaned_wallet_rpc() {
         return Ok(());
     }
@@ -209,7 +468,7 @@ fn stop_if_ours(pid: u32, cfg: &WalletRpcConfig, holds_port: bool) -> Result<(),
         return Ok(());
     }
     Err(format!(
-        "monero-wallet-rpc pid {pid} (parent launchd, as after a crash) serves 127.0.0.1:{} but cannot be proven to be a \
+        "monero-wallet-rpc pid {pid} (its observer gone, as after a crash) serves 127.0.0.1:{} but cannot be proven to be a \
          child of this observer: its arguments do not show the wallet directory {}. If it is one (started with another \
          spelling of --data, say), stop it with `kill {pid}` and start again.",
         cfg.port,
@@ -219,33 +478,89 @@ fn stop_if_ours(pid: u32, cfg: &WalletRpcConfig, holds_port: bool) -> Result<(),
 
 /// Stop a `monero-wallet-rpc` that a crashed run of this observer left
 /// behind: it would hold the wallet RPC port and any open agreement wallet,
-/// and this observer could not start. Two places name it: the pid file,
-/// written as soon as the child exists, and the port, which an orphan holds
-/// even if a crash came before its pid file. Only a process that is provably
-/// that child is signalled ([`stop_if_ours`]). The pid file is removed once
-/// its process is gone or proven not to be that child, never before, so that
-/// a later start can still find it (review finding WALLET-V3).
+/// and this observer could not start. Two places name it: the run record
+/// (the pid file, [`RunRecord`]), written as soon as the child exists, and
+/// the port, which an orphan holds even if a crash came before its record.
+/// Only a process that is provably that child is signalled
+/// ([`stop_if_ours`]). The pid file is removed once its process is gone or
+/// proven not to be that child, never before, so that a later start can
+/// still find it (review finding WALLET-V3).
 fn stop_stale_wallet_rpc(pid_file: &Path, cfg: &WalletRpcConfig) -> Result<(), String> {
-    if let Some(pid) = fs::read_to_string(pid_file).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
-        stop_if_ours(pid, cfg, false)?;
+    let record = fs::read_to_string(pid_file).ok().and_then(|t| RunRecord::parse(&t));
+    if let Some(r) = &record {
+        stop_if_ours(r.pid, cfg, false, Some(r))?;
     }
     let _ = fs::remove_file(pid_file);
     if std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, cfg.port)).is_err() {
         if let Some(pid) = port_holder(cfg.port) {
-            stop_if_ours(pid, cfg, true)?;
+            stop_if_ours(pid, cfg, true, record.as_ref())?;
         }
     }
     Ok(())
 }
 
-/// The wallet RPC's pid file, removed when this is dropped: on every way
-/// out of `serve`, after the child is gone (see [`start_wallet_rpc`]).
+/// The wallet RPC's pid file (its [`RunRecord`]), removed when this is
+/// dropped: on every way out of `serve`, after the child is gone (see
+/// [`start_wallet_rpc`]).
 struct PidFile(PathBuf);
 
 impl PidFile {
-    fn write(&self, pid: u32) -> Result<(), String> {
-        write_private(&self.0, pid.to_string().as_bytes()).map_err(|e| format!("{}: {e}", self.0.display()))
+    fn write(&self, record: &RunRecord) -> Result<(), String> {
+        write_private(&self.0, record.render().as_bytes()).map_err(|e| format!("{}: {e}", self.0.display()))
     }
+}
+
+/// Linux: the wallet RPC is started through this binary again (as
+/// `/proc/self/exe`, which is this observer's executable even after an
+/// update replaced the file), with these two variables naming the real
+/// binary and the observer. [`exec_wallet_rpc`] sets `PR_SET_PDEATHSIG`, so
+/// the child gets SIGTERM (and saves its wallets) when the observer dies by
+/// any means, then execs the real binary under the same pid and arguments.
+/// `xmr_monero` builds the child's command line, so this is how the observer
+/// gets the call between fork and exec without a change there.
+#[cfg(target_os = "linux")]
+const WALLET_RPC_EXEC: &str = "XMR_OBSERVER_WALLET_RPC_EXEC";
+#[cfg(target_os = "linux")]
+const WALLET_RPC_PARENT: &str = "XMR_OBSERVER_WALLET_RPC_PARENT";
+#[cfg(target_os = "linux")]
+const SELF_EXE: &str = "/proc/self/exe";
+
+/// Route the wallet RPC's start through [`exec_wallet_rpc`]. Called from
+/// `serve` on its main thread before any other thread exists (setting the
+/// environment is then safe), and the child is started from that thread:
+/// Linux sends the parent-death signal when the thread that forked the
+/// child ends, and the main thread ends with the process.
+#[cfg(target_os = "linux")]
+fn via_parent_death_exec(wallet_cfg: &mut WalletRpcConfig) {
+    std::env::set_var(WALLET_RPC_EXEC, &wallet_cfg.binary);
+    std::env::set_var(WALLET_RPC_PARENT, std::process::id().to_string());
+    wallet_cfg.binary = PathBuf::from(SELF_EXE);
+}
+
+/// The first step of a wallet RPC started by [`via_parent_death_exec`]:
+/// never returns. It exits instead of running the wallet RPC if the observer
+/// is already gone (it may have died before the signal was set) or the
+/// signal cannot be set.
+#[cfg(target_os = "linux")]
+fn exec_wallet_rpc(binary: std::ffi::OsString) -> ! {
+    use std::os::unix::process::CommandExt;
+    let parent: Option<i32> = std::env::var(WALLET_RPC_PARENT).ok().and_then(|p| p.parse().ok());
+    if !linux::term_on_parent_death() {
+        eprintln!("xmr-observer: prctl(PR_SET_PDEATHSIG) failed: {}", std::io::Error::last_os_error());
+        std::process::exit(1);
+    }
+    // SAFETY: getppid(2) takes no arguments and cannot fail.
+    if parent.is_none_or(|p| unsafe { linux::getppid() } != p) {
+        eprintln!("xmr-observer: the observer that started this wallet RPC is gone");
+        std::process::exit(1);
+    }
+    let err = Command::new(&binary)
+        .args(std::env::args_os().skip(1))
+        .env_remove(WALLET_RPC_EXEC)
+        .env_remove(WALLET_RPC_PARENT)
+        .exec();
+    eprintln!("xmr-observer: {}: {err}", Path::new(&binary).display());
+    std::process::exit(127);
 }
 
 impl Drop for PidFile {
@@ -261,13 +576,18 @@ impl Drop for PidFile {
 /// /X/observer-1` (review finding WALLET-V3). The pid file is written as
 /// soon as the child exists, before the wait for it to answer. Its guard
 /// comes first in the result, so that it is dropped after the child.
-fn start_wallet_rpc(dir: &Path, cfg: &Config) -> Result<(PidFile, WalletRpc, PathBuf), String> {
+/// `parent_death` (Linux; `serve` sets it, the tests do not): start the
+/// child through [`exec_wallet_rpc`], so that it stops when the observer
+/// dies. `ringdb` is the child's `--shared-ringdb-dir` (review RS L1; see
+/// [`serve_args`]); `None` gives `<data>/wallets/ringdb`.
+fn start_wallet_rpc(dir: &Path, cfg: &Config, ringdb: Option<&Path>, parent_death: bool) -> Result<(PidFile, WalletRpc, PathBuf), String> {
     let data = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let wallets_dir = data.join("wallets");
     private_dir(&wallets_dir).map_err(|e| e.to_string())?;
     // monero-wallet-rpc logs agreement addresses, amounts and txids even at
     // level 0, so its log lives with the secrets and is never exported.
-    let wallet_cfg = WalletRpcConfig {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut wallet_cfg = WalletRpcConfig {
         binary: cfg.wallet_rpc_binary.clone(),
         network: match cfg.network {
             xmr_attest_protocol::Network::Stagenet => WalletNetwork::Stagenet,
@@ -282,9 +602,16 @@ fn start_wallet_rpc(dir: &Path, cfg: &Config) -> Result<(PidFile, WalletRpc, Pat
     };
     let pid_path = data.join("wallet-rpc.pid");
     stop_stale_wallet_rpc(&pid_path, &wallet_cfg)?;
+    #[cfg(target_os = "linux")]
+    if parent_death {
+        via_parent_death_exec(&mut wallet_cfg);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = parent_death;
     let pid_file = PidFile(pid_path);
-    let mut rpc = WalletRpc::start(&wallet_cfg).map_err(|e| format!("wallet RPC: {e:?}"))?;
-    pid_file.write(rpc.pid())?;
+    let ringdb = ringdb.map(Path::to_path_buf).unwrap_or_else(|| wallet_cfg.fallback_ringdb_dir(None));
+    let mut rpc = WalletRpc::start_with(&wallet_cfg, None, &ringdb).map_err(|e| format!("wallet RPC: {e:?}"))?;
+    pid_file.write(&RunRecord::of_child(rpc.pid()))?;
     rpc.wait_ready().map_err(|e| format!("wallet RPC: {e:?}"))?;
     Ok((pid_file, rpc, wallets_dir))
 }
@@ -367,7 +694,7 @@ mod wallet_rpc_start_tests {
         // crash.
         let pid = match how {
             "now" => {
-                let started = start_wallet_rpc(data, &cfg).expect("start");
+                let started = start_wallet_rpc(data, &cfg, None, false).expect("start");
                 let pid = started.1.pid();
                 std::mem::forget(started);
                 pid
@@ -423,11 +750,14 @@ mod wallet_rpc_start_tests {
     }
 
     /// A restart stopped the orphan and started a new child; stop that.
-    fn check_restarted(orphan: &Orphan, started: (PidFile, WalletRpc, PathBuf), pid_path: &Path) {
-        let (pid_file, rpc, _) = started;
+    fn check_restarted(orphan: &Orphan, restarted: (PidFile, WalletRpc, PathBuf), pid_path: &Path) {
+        let (pid_file, rpc, _) = restarted;
         assert!(!alive(orphan.0), "the orphan {} still runs", orphan.0);
         assert_ne!(rpc.pid(), orphan.0);
-        assert_eq!(fs::read_to_string(pid_path).expect("pid file"), rpc.pid().to_string());
+        let record = RunRecord::parse(&fs::read_to_string(pid_path).expect("pid file")).expect("run record");
+        assert_eq!(record.pid, rpc.pid());
+        assert_eq!(record.started, started(rpc.pid()));
+        assert_eq!(record.observer, Some((std::process::id(), started(std::process::id()).expect("this process"))));
         rpc.stop();
         drop(pid_file);
         assert!(!pid_path.exists(), "the pid file outlived its child");
@@ -442,7 +772,7 @@ mod wallet_rpc_start_tests {
         // `serve --data observer-1` from `dir`, then a crash; then a restart
         // with `--data /DIR/observer-1/.` from elsewhere.
         let orphan = crash_after_start("now", &dir, "observer-1", &binary, 47911);
-        let started = start_wallet_rpc(&dir.join("observer-1").join("."), &config(&binary, 47911));
+        let started = start_wallet_rpc(&dir.join("observer-1").join("."), &config(&binary, 47911), None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &dir.join("observer-1").join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -460,7 +790,7 @@ mod wallet_rpc_start_tests {
         let binary = offline_wallet_rpc(&dir);
         let data = dir.join("observer-1");
         let orphan = crash_after_start("now", &dir, &data.to_string_lossy(), &binary, 47912);
-        let started = start_wallet_rpc(&data, &config(&binary, 47912));
+        let started = start_wallet_rpc(&data, &config(&binary, 47912), None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &data.join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir.parent().expect("scratch"));
     }
@@ -475,7 +805,7 @@ mod wallet_rpc_start_tests {
         let orphan = crash_after_start("now", &dir, &data.to_string_lossy(), &binary, 47913);
         // As after a crash between the child's start and its pid file.
         fs::remove_file(data.join("wallet-rpc.pid")).expect("pid file");
-        let started = start_wallet_rpc(&data, &config(&binary, 47913));
+        let started = start_wallet_rpc(&data, &config(&binary, 47913), None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &data.join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -490,7 +820,7 @@ mod wallet_rpc_start_tests {
         // Left by the code before WALLET-V3, started as `--data observer-1`:
         // its arguments show no path this check can match.
         let orphan = crash_after_start("before-v3", &dir, "observer-1", &binary, 47914);
-        let err = start_wallet_rpc(&data, &config(&binary, 47914)).err().expect("the start must refuse");
+        let err = start_wallet_rpc(&data, &config(&binary, 47914), None, false).err().expect("the start must refuse");
         println!("{err}");
         assert!(err.contains(&format!("pid {}", orphan.0)), "{err}");
         assert!(alive(orphan.0), "a process that is not provably ours was stopped");
@@ -510,10 +840,10 @@ mod wallet_rpc_start_tests {
         fs::create_dir(&data).expect("data dir");
         let pid_path = data.join("wallet-rpc.pid");
         let (data2, cfg) = (data.clone(), config(&binary, 47915));
-        let starting = thread::spawn(move || start_wallet_rpc(&data2, &cfg).map(|_| ()));
+        let starting = thread::spawn(move || start_wallet_rpc(&data2, &cfg, None, false).map(|_| ()));
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
-            if let Some(pid) = fs::read_to_string(&pid_path).ok().and_then(|t| t.trim().parse::<u32>().ok()) {
+            if let Some(pid) = fs::read_to_string(&pid_path).ok().and_then(|t| RunRecord::parse(&t)).map(|r| r.pid) {
                 break pid;
             }
             assert!(Instant::now() < deadline, "no pid file while the start waits for the child");
@@ -527,6 +857,55 @@ mod wallet_rpc_start_tests {
         let result = starting.join().expect("start thread");
         assert!(result.as_ref().is_err_and(|e| e.contains("exited")), "{result:?}");
         assert!(!pid_path.exists(), "the pid file outlived its child");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A `monero-wallet-rpc` (a copy of sleep) that this test process
+    /// starts and reaps: its parent is alive and not pid 1, as an orphan's
+    /// is on Linux under `systemd --user` (review-security M4).
+    fn child_named_wallet_rpc(dir: &Path) -> (u32, thread::JoinHandle<()>) {
+        let binary = dir.join("monero-wallet-rpc");
+        fs::copy("/bin/sleep", &binary).expect("copy sleep");
+        let mut child = Command::new(&binary).arg("60").spawn().expect("spawn");
+        let pid = child.id();
+        // Reap it as soon as it dies, so that it does not linger as a zombie.
+        (pid, thread::spawn(move || drop(child.wait())))
+    }
+
+    #[test]
+    #[ignore = "runs ps"]
+    fn the_run_record_proves_an_orphan_whose_parent_is_not_pid_1() {
+        let dir = scratch("record");
+        let cfg = config(Path::new("/nonexistent"), 47916);
+        let wallet_cfg = WalletRpcConfig {
+            binary: cfg.wallet_rpc_binary.clone(),
+            network: WalletNetwork::Regtest,
+            daemon_address: "127.0.0.1:47929".into(),
+            daemon_tls_pin: None,
+            trusted_daemon: true,
+            wallet_dir: dir.join("wallets"),
+            port: 47916,
+            log_file: dir.join("wallet-rpc.log"),
+        };
+        let (pid, reaper) = child_named_wallet_rpc(&dir);
+        let p = Proc::of(pid).expect("the child runs");
+        assert_eq!(p.ppid, std::process::id().to_string());
+        assert!(!p.orphaned_wallet_rpc(), "the ppid rule alone does not see it");
+        // Without a record, or with one that does not prove it, it is left alone.
+        stop_if_ours(pid, &wallet_cfg, false, None).expect("left alone");
+        let other_start = RunRecord { pid, started: Some("not its start".into()), observer: Some((1, "x".into())) };
+        stop_if_ours(pid, &wallet_cfg, false, Some(&other_start)).expect("left alone");
+        assert!(alive(pid));
+        // Its recorded observer still runs (this process): refused, not stopped.
+        let live = RunRecord::of_child(pid);
+        let err = stop_if_ours(pid, &wallet_cfg, false, Some(&live)).expect_err("refused");
+        assert!(err.contains(&format!("pid {pid}")) && err.contains("still the child"), "{err}");
+        assert!(alive(pid));
+        // Its recorded observer is gone (the same pid, another start): stopped.
+        let gone = RunRecord { observer: Some((std::process::id(), "an earlier start".into())), ..RunRecord::of_child(pid) };
+        stop_if_ours(pid, &wallet_cfg, false, Some(&gone)).expect("stopped");
+        reaper.join().expect("reaper");
+        assert!(!alive(pid), "the recorded orphan still runs");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -552,6 +931,78 @@ mod wallet_rpc_start_tests {
     }
 }
 
+#[cfg(test)]
+mod run_record_tests {
+    //! The run record and the `/proc` parsers: pure, so they run on every
+    //! platform.
+
+    use super::*;
+
+    #[test]
+    fn a_run_record_round_trips() {
+        let r = RunRecord { pid: 42, started: Some("Sat Dec 12 20:10:17 2026".into()), observer: Some((7, "123456".into())) };
+        assert_eq!(r.render(), "pid=42\nstarted=Sat Dec 12 20:10:17 2026\nobserver=7\nobserver_started=123456\n");
+        assert_eq!(RunRecord::parse(&r.render()), Some(r));
+    }
+
+    #[test]
+    fn a_0_1_0_pid_file_is_a_record_without_proof() {
+        assert_eq!(RunRecord::parse("4242\n"), Some(RunRecord { pid: 4242, started: None, observer: None }));
+        assert_eq!(RunRecord::parse("pid=5\n"), Some(RunRecord { pid: 5, started: None, observer: None }));
+        // An observer without its start time proves nothing.
+        assert_eq!(RunRecord::parse("pid=5\nobserver=6\n").expect("record").observer, None);
+        assert_eq!(RunRecord::parse(""), None);
+        assert_eq!(RunRecord::parse("started=1\n"), None);
+        assert_eq!(RunRecord::parse("pid=x\n"), None);
+    }
+
+    #[test]
+    fn proc_stat_is_read_from_the_last_parenthesis() {
+        // Fields 5-24 of a real line: pgrp .. itrealvalue, then starttime (22).
+        let tail = "4 5 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        let s = procfs::parse_stat(&format!("1234 (monero-wallet-r) S 77 {tail}")).expect("stat");
+        assert_eq!((s.state, s.ppid, s.start_ticks), ('S', 77, 987654));
+        // A command name with spaces and ')' in it.
+        let s = procfs::parse_stat(&format!("1234 (a) b) Z 1 {tail}")).expect("stat");
+        assert_eq!((s.state, s.ppid, s.start_ticks), ('Z', 1, 987654));
+        assert!(procfs::parse_stat("1234 (x) S 1 2").is_none());
+        assert!(procfs::parse_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn proc_cmdline_reads_as_ps_args() {
+        let marker = " --wallet-dir /d/Développement/observer-1/wallets --rpc-bind-ip 127.0.0.1 --rpc-bind-port 47911 ";
+        let raw = "/nix/store/x/bin/monero-wallet-rpc\0--wallet-dir\0/d/Développement/observer-1/wallets\0--rpc-bind-ip\0127.0.0.1\0--rpc-bind-port\047911\0--rpc-ssl\0enabled\0";
+        let args = procfs::parse_cmdline(raw.as_bytes()).expect("args");
+        assert!(args.starts_with("/nix/store/x/bin/monero-wallet-rpc --wallet-dir"));
+        assert!(args.contains(marker), "{args}");
+        assert_eq!(procfs::parse_cmdline(b""), None);
+        assert_eq!(procfs::parse_cmdline(b"\0"), None);
+    }
+
+    #[test]
+    fn proc_exe_drops_the_deleted_mark() {
+        let p = procfs::exe_path(Path::new("/nix/store/a/bin/monero-wallet-rpc (deleted)"));
+        assert_eq!(p, Path::new("/nix/store/a/bin/monero-wallet-rpc"));
+        assert_eq!(procfs::exe_path(Path::new("/usr/bin/x")), Path::new("/usr/bin/x"));
+    }
+
+    #[test]
+    fn proc_net_tcp_finds_only_a_loopback_listener_on_the_port() {
+        // 127.0.0.1 as the kernel prints it on this host's byte order.
+        let lo = format!("{:08X}", u32::from_ne_bytes([127, 0, 0, 1]));
+        let any = "00000000";
+        let tcp = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             \x20  0: {any}:B7A7 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1 0 100 0 0 10 0\n\
+             \x20  1: {lo}:B7A7 {lo}:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 222 1 0 20 4 30 10 -1\n\
+             \x20  2: {lo}:B7A7 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 333 1 0 100 0 0 10 0\n"
+        );
+        assert_eq!(procfs::listening_inode(&tcp, 0xB7A7), Some(333));
+        assert_eq!(procfs::listening_inode(&tcp, 47912), None);
+    }
+}
+
 /// An exclusive lock on `<data>/observer.lock`, held for the process
 /// lifetime: a second `serve` on the same data directory refuses to start
 /// before it touches the wallet RPC or the state.
@@ -573,7 +1024,7 @@ fn daemon_client(d: &config::DaemonEndpoint) -> Result<DaemonClient, String> {
     DaemonClient::new(&d.url, Duration::from_secs(30), d.tls_pin)
 }
 
-fn cmd_serve(dir: &Path) -> Result<(), String> {
+fn cmd_serve(dir: &Path, ringdb: Option<&Path>) -> Result<(), String> {
     let _lock = lock_data_dir(dir)?;
     let cfg_path = dir.join("observer.json");
     let cfg = Config::parse(&fs::read(&cfg_path).map_err(|e| format!("{}: {e}", cfg_path.display()))?)
@@ -584,7 +1035,7 @@ fn cmd_serve(dir: &Path) -> Result<(), String> {
     // Before the wallet RPC starts: a broken API identity fails here.
     let api = api_tls::open_or_create(dir)?;
 
-    let (_pid_file, rpc, wallets_dir) = start_wallet_rpc(dir, &cfg)?;
+    let (_pid_file, rpc, wallets_dir) = start_wallet_rpc(dir, &cfg, ringdb, true)?;
 
     let chain = daemon_client(&cfg.daemon)?;
     let cross: Option<Box<dyn backend::Chain>> = match &cfg.cross_check_daemon {
@@ -616,12 +1067,20 @@ fn cmd_api_fingerprint(dir: &Path) -> Result<(), String> {
 }
 
 fn main() {
+    // A wallet RPC on its way to exec (Linux, `via_parent_death_exec`):
+    // started as /proc/self/exe with the real binary named.
+    #[cfg(target_os = "linux")]
+    if let Some(binary) = std::env::var_os(WALLET_RPC_EXEC) {
+        if std::env::args_os().next().is_some_and(|a| a == SELF_EXE) {
+            exec_wallet_rpc(binary);
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     let result = match args.get(1).map(String::as_str) {
         Some("init") => data_dir(&args[2..]).and_then(|d| cmd_init(&d)),
         Some("public-key") => data_dir(&args[2..]).and_then(|d| cmd_public_key(&d)),
         Some("api-fingerprint") => data_dir(&args[2..]).and_then(|d| cmd_api_fingerprint(&d)),
-        Some("serve") => data_dir(&args[2..]).and_then(|d| cmd_serve(&d)),
+        Some("serve") => serve_args(&args[2..]).and_then(|(d, r)| cmd_serve(&d, r.as_deref())),
         Some("tls-fingerprint") => match args.get(2..) {
             Some([t]) => cmd_tls_fingerprint(t),
             _ => Err(USAGE.to_string()),
@@ -631,5 +1090,94 @@ fn main() {
     if let Err(e) = result {
         eprintln!("xmr-observer: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod ringdb_tests {
+    //! Review RS L1 (F01): `serve --ringdb-dir DIR` gives the wallet RPC
+    //! `--shared-ringdb-dir DIR`; without it the folder is inside the
+    //! observer's data. A stand-in for `monero-wallet-rpc` records its
+    //! arguments and exits, so nothing answers; binds 127.0.0.1:19703 for
+    //! the port check only (F01's block).
+
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    use xmr_attest_protocol::{Network, Observer as RegObserver, Registry};
+
+    use super::*;
+    use crate::config::DaemonEndpoint;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xmr-observer-f01-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        fs::canonicalize(&dir).expect("canonical scratch directory")
+    }
+
+    fn config(binary: &Path, port: u16) -> Config {
+        let me = RegObserver { observer_id: "observer-1".into(), public_key: bip340::public_key(&[1; 32]).expect("key") };
+        Config {
+            observer_id: "observer-1".into(),
+            network: Network::Stagenet,
+            daemon: DaemonEndpoint { url: "http://127.0.0.1:19704".into(), tls_pin: None },
+            cross_check_daemon: None,
+            wallet_rpc_binary: binary.to_path_buf(),
+            wallet_rpc_port: port,
+            api_port: 19705,
+            app_id: "xmr-pilot-test".into(),
+            min_confirmations: 10,
+            max_amount_atomic: 1,
+            max_not_after_lez_height: 1,
+            max_tip_age_seconds: 0,
+            restore_span_blocks: 1,
+            recheck_seconds: 60,
+            registry: Registry::new(1, vec![me], 1).expect("registry"),
+        }
+    }
+
+    /// The stand-in's arguments, one per line.
+    fn args_of(dir: &Path, ringdb: Option<&Path>) -> Vec<String> {
+        let out = dir.join("args");
+        let bin = dir.join("monero-wallet-rpc");
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&bin).expect("stand-in");
+        f.write_all(format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n", out.display()).as_bytes()).expect("stand-in");
+        drop(f);
+        let data = dir.join("observer-1");
+        fs::create_dir_all(&data).expect("data");
+        let e = start_wallet_rpc(&data, &config(&bin, 19703), ringdb, false).err().expect("the stand-in never answers");
+        assert!(e.contains("wallet RPC"), "{e}");
+        fs::read_to_string(&out).expect("the stand-in ran").lines().map(str::to_string).collect()
+    }
+
+    fn values_of(args: &[String], flag: &str) -> Vec<String> {
+        args.iter().enumerate().filter(|(_, a)| *a == flag).map(|(i, _)| args.get(i + 1).cloned().unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn serve_takes_an_optional_ringdb_dir() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(serve_args(&a(&["--data", "/d"])), Ok((PathBuf::from("/d"), None)));
+        assert_eq!(serve_args(&a(&["--data", "/d", "--ringdb-dir", "/x/stagenet/secrets/ringdb"])), Ok((PathBuf::from("/d"), Some(PathBuf::from("/x/stagenet/secrets/ringdb")))));
+        for bad in [&["--ringdb-dir", "/r", "--data", "/d"][..], &["--data", "/d", "--ringdb-dir"], &["--data", "/d", "--ringdb-dir", ""], &["--data", "/d", "--other", "/r"], &[]] {
+            assert!(serve_args(&a(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_wallet_rpc_gets_the_given_ringdb_or_one_inside_the_observers_data() {
+        let dir = scratch("given");
+        let ringdb = dir.join("data/stagenet/secrets/ringdb");
+        let args = args_of(&dir, Some(&ringdb));
+        assert_eq!(values_of(&args, "--shared-ringdb-dir"), vec![ringdb.display().to_string()], "{args:?}");
+        assert_eq!(fs::metadata(&ringdb).expect("made").permissions().mode() & 0o777, 0o700);
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = scratch("fallback");
+        let args = args_of(&dir, None);
+        let fallback = dir.join("observer-1/wallets/ringdb");
+        assert_eq!(values_of(&args, "--shared-ringdb-dir"), vec![fallback.display().to_string()], "{args:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

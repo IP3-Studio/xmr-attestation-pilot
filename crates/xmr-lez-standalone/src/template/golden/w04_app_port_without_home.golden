@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case w04_app_port_without_home (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet", "--port", "19140"]
+== exit 1
+== stdout
+== stderr
+error: port 19140: the RPC port P and the ops port P+1 must both lie in 18800-18899
+== tree
+== end

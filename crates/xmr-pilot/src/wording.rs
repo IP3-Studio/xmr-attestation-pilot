@@ -231,8 +231,8 @@ pub const NOT_CONSUMED: &str = "not consumed yet";
 /// 7.5 words only publish and consume.
 pub const NOT_CREATED: &str = "not created on LEZ yet";
 /// "accepted by LEZ" is only ever said with this qualifier (`APP` 1, 7).
-pub const ACCEPTED: &str = "accepted by LEZ (one sequencer on this Mac)";
-pub const ALREADY_ACCEPTED: &str = "already accepted by LEZ (one sequencer on this Mac)";
+pub const ACCEPTED: &str = "accepted by LEZ (one sequencer on this computer)";
+pub const ALREADY_ACCEPTED: &str = "already accepted by LEZ (one sequencer on this computer)";
 pub const BLOCKED: &str = "blocked by the operator after review; will not be consumed";
 /// The create order's step 2 failure (`APP` section 4).
 pub const ADDRESS_NOT_WITHHELD_BY_COORDINATOR: &str = "the coordinator did not withhold the address";
@@ -507,11 +507,11 @@ mod tests {
         assert_eq!(t(Publish, Reverted, Some(62), None), "LEZ refused it in block 62; fee paid");
         assert_eq!(t(Publish, Reverted, Some(62), Some("Expired")), "LEZ refused it in block 62; fee paid; probably expired on LEZ (Expired)");
         assert_eq!(t(Publish, Dropped, None, None), "not picked up; will retry");
-        assert_eq!(t(Publish, Published, Some(61), None), "accepted by LEZ (one sequencer on this Mac), block 61");
-        assert_eq!(t(Consume, Consumed, Some(67), None), "accepted by LEZ (one sequencer on this Mac), block 67");
-        assert_eq!(t(Agreement, Applied, Some(57), None), "accepted by LEZ (one sequencer on this Mac), block 57");
+        assert_eq!(t(Publish, Published, Some(61), None), "accepted by LEZ (one sequencer on this computer), block 61");
+        assert_eq!(t(Consume, Consumed, Some(67), None), "accepted by LEZ (one sequencer on this computer), block 67");
+        assert_eq!(t(Agreement, Applied, Some(57), None), "accepted by LEZ (one sequencer on this computer), block 57");
         for s in [AlreadyPublished, AlreadyConsumed, AlreadyApplied] {
-            assert_eq!(t(Publish, s, Some(1), None), "already accepted by LEZ (one sequencer on this Mac)");
+            assert_eq!(t(Publish, s, Some(1), None), "already accepted by LEZ (one sequencer on this computer)");
         }
         assert_eq!(t(Publish, Transitional, None, None), "blocks are landing; reading again");
         assert_eq!(t(Publish, LezError, None, None), "LEZ answered something impossible");

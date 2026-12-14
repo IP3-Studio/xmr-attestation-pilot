@@ -8,7 +8,7 @@ import Logos.Controls
 
 import "alpha.js" as Alpha
 
-// The stack this Mac runs for the selected mode (spec section 6): the mode,
+// The stack this computer runs for the selected mode (spec section 6): the mode,
 // Start and Stop, the chain and the five observers; in dev mode mining, in
 // stagenet mode the funder wallet and a check of the observers' nodes. It
 // asks through its signals; Main.qml sends the commands.
@@ -34,20 +34,21 @@ LogosFrame {
     // Show funder address (stagenet): Main.qml holds the pilot's answer.
     property bool funderAsked: false
     property string funderAddress: ""
+    // Alpha.qrRuns() of monero:<address> (no amount), or null.
+    property var funderQr: null
     property string funderError: ""
     // The address this card put on the clipboard, if any (section 6: cleared
     // when the address closes, if the clipboard still holds it).
     property string copiedAddress: ""
 
-    // Inline confirmations (section 6): Register on LEZ, Start dev over.
-    property bool confirmingRegister: false
+    // Inline confirmation (section 6): Start dev over. 0.2.0: stagenet sets
+    // up its own chain, so "Register on LEZ" and its confirmation are gone.
     property bool confirmingReset: false
 
     readonly property var lez: st.lez
     readonly property bool hasLez: lez !== null && lez !== undefined
     readonly property var setupSteps: Alpha.lezSetupSteps(st)
     readonly property bool setComplete: hasLez && lez.set.registered && lez.set.allowed && lez.set.in_consumer
-    readonly property bool canRegister: live && Alpha.canRegister(st)
     readonly property bool canRetrySetup: live && Alpha.canRetrySetup(st)
     readonly property bool canResetDev: live && Alpha.canResetDev(st)
     readonly property bool paused: hasLez && lez.consumer.paused
@@ -56,6 +57,11 @@ LogosFrame {
         { key: "zone", label: qsTr("Zone"), value: lez.zone_id },
         { key: "attest", label: qsTr("P, the attestation program"), value: lez.programs.attest },
         { key: "consumer", label: qsTr("C, the consumer program"), value: lez.programs.consumer },
+        // 0.2.0 (RS H1, R3-D8): the mode's trusted image ids, compiled into
+        // the pilot and shown once the program is deployed, to compare with
+        // the release notes and LEZ-PROGRAMS 2.5.
+        { key: "attestImage", label: qsTr("P's image id"), value: lez.programs.attest_image },
+        { key: "consumerImage", label: qsTr("C's image id"), value: lez.programs.consumer_image },
         { key: "admin", label: qsTr("Admin account"), value: lez.accounts.admin },
         { key: "relayer", label: qsTr("Relayer account"), value: lez.accounts.relayer }
     ] : []
@@ -86,10 +92,8 @@ LogosFrame {
     // A tab close destroys the card with the address possibly still on the
     // clipboard (spec section 6, "Copied addresses"; review-app L4).
     Component.onDestruction: clearCopiedAddress()
-    onStagenetChanged: confirmingRegister = false
     onDevChanged: confirmingReset = false
     onCanResetDevChanged: if (!canResetDev) confirmingReset = false
-    onCanRegisterChanged: if (!canRegister) confirmingRegister = false
 
     // Clears the clipboard only if it still holds the address copied here.
     function clearCopiedAddress() {
@@ -111,8 +115,11 @@ LogosFrame {
 
     function stepWords(step) {
         switch (step) {
-        case "init": return qsTr("start the dev sequencer and accounts")
-        case "build-programs": return qsTr("build P and C (about 30 s)")
+        case "init": return qsTr("start the sequencer and accounts")
+        // R3-D7: step 2 is install-programs; the old name of 0.1.x data and
+        // test runs gets the same label.
+        case "install-programs":
+        case "build-programs": return qsTr("install the prebuilt P and C, checked against the image ids built into the app")
         case "deploy": return qsTr("deploy P and C")
         case "register-set": return qsTr("register the observer set")
         case "allow-set": return qsTr("allow the set for the app")
@@ -124,33 +131,11 @@ LogosFrame {
     }
 
     // Stagenet: the operator's commands after a pause (APP section 4's reorg
-    // and equivocation rule, LEZ 8.3), run from the alpha folder. No path.
-    function pauseCommands() {
-        var base = "xmr-lez-admin "
-        var dep = " --deployment stagenet --app-id xmr-attestation-pilot-alpha"
-        var a = card.pauseCause
-        if (a !== null && a.marks.equivocation) {
-            var set = card.hasLez ? card.lez.set.observer_set_id : ""
-            return [
-                qsTr("# Equivocation: keep consumption paused (it is), then drop the set and resume."),
-                base + "disallow-set" + dep + " --set-id " + (set.length > 0 ? set : "<set id>") + " --emergency",
-                base + "consumer-config" + dep + " --allowed-set <every other allowed set> --min-threshold "
-                    + (card.hasLez && card.lez.consumer.min_threshold > 0 ? card.lez.consumer.min_threshold : "<threshold>")
-                    + " --max-amount " + (card.hasLez && card.lez.consumer.max_amount_atomic.length > 0
-                                          ? card.lez.consumer.max_amount_atomic : "<max amount>")
-                    + " --emergency",
-                base + "consumer-unpause" + dep + " --reason \"set dropped after equivocation\""
-            ].join("\n")
-        }
-        var agreement = a !== null ? a.agreement_id : "<agreement id>"
-        return [
-            qsTr("# A false alarm, after review: resume consumption."),
-            base + "consumer-unpause" + dep + " --reason \"false alarm\"",
-            qsTr("# A confirmed reorg: block that one agreement for good, then resume."),
-            base + "block-agreement" + dep + " --agreement " + agreement + " --reason \"confirmed reorg\"",
-            base + "consumer-unpause" + dep + " --reason \"agreement blocked\""
-        ].join("\n")
-    }
+    // and equivocation rule, LEZ 8.3), in groups to choose between after
+    // review. R3-D5: from the pilot's lez.admin, so each runs verbatim in a
+    // terminal for the installed app (the install's absolute paths, shell-
+    // quoted); none without lez.admin, and none in dev.
+    readonly property var pauseGroups: card.paused && card.stagenet ? Alpha.operatorCommandGroups(card.st, card.pauseCause) : []
 
     // Reads and writes the clipboard for clearCopiedAddress().
     TextEdit {
@@ -249,7 +234,7 @@ LogosFrame {
             Layout.fillWidth: true
             text: card.live && card.phase !== "stopped"
                   ? qsTr("Stop the stack to switch modes.")
-                  : qsTr("Dev runs a private regtest chain on this Mac. Stagenet uses public stagenet nodes and the alpha's funder wallet. Each mode keeps its own observers and agreements.")
+                  : qsTr("Dev runs a private regtest chain on this computer. Stagenet uses public stagenet nodes, this install's own funder wallet and its own local LEZ chain; its first start sets that chain up, which takes about 4-5 minutes. Each mode keeps its own observers and agreements.")
             color: Theme.palette.textSecondary
             font.pixelSize: Theme.typography.secondaryText
             wrapMode: Text.Wrap
@@ -329,9 +314,11 @@ LogosFrame {
             }
         }
 
-        // Stagenet mode: the funder pays agreements; it is the operator's own
-        // test wallet, so its address is shown for funding it.
+        // Stagenet mode only (design D2, RS L4): the funder card. The funder
+        // pays agreements; it is this install's own stagenet wallet, so its
+        // address and QR are shown for funding it. Never in dev.
         ColumnLayout {
+            objectName: "xmrAlpha.funderCard"
             Layout.fillWidth: true
             visible: card.stagenet
             spacing: Theme.spacing.small
@@ -339,6 +326,14 @@ LogosFrame {
             LogosText {
                 text: qsTr("Funder wallet")
                 font.weight: Theme.typography.weightBold
+            }
+            LogosText {
+                objectName: "xmrAlpha.funderNoValue"
+                Layout.fillWidth: true
+                text: Alpha.FUNDER_NO_VALUE
+                color: Theme.palette.warning
+                font.weight: Theme.typography.weightBold
+                wrapMode: Text.Wrap
             }
             LogosText {
                 objectName: "xmrAlpha.funderBalance"
@@ -412,9 +407,17 @@ LogosFrame {
                     onCopied: (value) => card.copiedAddress = value
                 }
             }
+            QrCode {
+                objectName: "xmrAlpha.funderQr"
+                Layout.alignment: Qt.AlignHCenter
+                visible: card.stagenet && card.funderAsked && card.funderAddress.length > 0 && size > 0
+                code: card.stagenet && card.funderAsked && card.funderAddress.length > 0 ? card.funderQr : null
+                label: qsTr("QR code of the funder's stagenet address")
+                maximumSide: Math.min(200, card.width)
+            }
             LogosText {
                 Layout.fillWidth: true
-                text: qsTr("The alpha's own stagenet wallet. Fund it from a stagenet faucet: it pays an agreement when its unlocked balance covers the amount and the fee.")
+                text: qsTr("This install's own stagenet wallet, made at the first stagenet start. Fund it from a stagenet faucet or another stagenet wallet: it pays an agreement when its unlocked balance covers the amount and the fee.")
                 color: Theme.palette.textSecondary
                 font.pixelSize: Theme.typography.secondaryText
                 wrapMode: Text.Wrap
@@ -522,8 +525,8 @@ LogosFrame {
             Layout.fillWidth: true
             visible: card.hasLez
             text: !card.hasLez ? ""
-                : card.lez.deployment === "dev" ? qsTr("Deployment: dev, the app's own on this Mac")
-                : card.lez.deployment === "stagenet" ? qsTr("Deployment: stagenet, the alpha's standalone deployment on this Mac")
+                : card.lez.deployment === "dev" ? qsTr("Deployment: dev, the app's own on this computer")
+                : card.lez.deployment === "stagenet" ? qsTr("Deployment: stagenet, the app's own local chain on this computer")
                 : qsTr("Deployment: not known yet")
             color: Theme.palette.textSecondary
             font.pixelSize: Theme.typography.secondaryText
@@ -563,20 +566,31 @@ LogosFrame {
             wrapMode: Text.Wrap
         }
 
-        // Dev: the setup steps of section 4.
+        // The setup steps of section 4: dev, and 0.2.0 stagenet (its own
+        // chain, about 4-5 minutes on 15 s blocks).
         ColumnLayout {
             objectName: "xmrAlpha.lez.setup"
             Layout.fillWidth: true
-            visible: card.dev && card.hasLez
+            visible: (card.dev || card.stagenet) && card.hasLez
             spacing: Theme.spacing.tiny
 
             LogosText {
                 Layout.fillWidth: true
-                text: card.hasLez && card.lez.setup.phase === "done" ? qsTr("Dev LEZ setup: done")
-                    : card.hasLez && card.lez.setup.phase === "running" ? qsTr("Dev LEZ setup: running")
-                    : card.hasLez && card.lez.setup.phase === "failed" ? qsTr("Dev LEZ setup: failed")
-                    : qsTr("Dev LEZ setup: runs at the first start")
+                text: (card.stagenet ? qsTr("Stagenet LEZ setup: %1") : qsTr("Dev LEZ setup: %1"))
+                      .arg(card.hasLez && card.lez.setup.phase === "done" ? qsTr("done")
+                         : card.hasLez && card.lez.setup.phase === "running" ? qsTr("running")
+                         : card.hasLez && card.lez.setup.phase === "failed" ? qsTr("failed")
+                         : qsTr("runs at the first start"))
                 font.weight: Theme.typography.weightBold
+                wrapMode: Text.Wrap
+            }
+            LogosText {
+                objectName: "xmrAlpha.lez.setupTime"
+                Layout.fillWidth: true
+                visible: text.length > 0
+                text: Alpha.stagenetSetupLine(card.st)
+                color: Theme.palette.textSecondary
+                font.pixelSize: Theme.typography.secondaryText
                 wrapMode: Text.Wrap
             }
             Repeater {
@@ -632,17 +646,18 @@ LogosFrame {
                     enabled: card.canRetrySetup
                     onClicked: card.lezSetupRequested()
                 }
+                // Dev only: stagenet has no reset in 0.2.0 (Q5).
                 LogosButton {
                     objectName: "xmrAlpha.lez.resetDev"
                     text: qsTr("Start dev over")
-                    visible: !card.confirmingReset
+                    visible: card.dev && !card.confirmingReset
                     enabled: card.canResetDev
                     onClicked: card.confirmingReset = true
                 }
             }
             LogosText {
                 Layout.fillWidth: true
-                visible: !card.canResetDev && !card.confirmingReset
+                visible: card.dev && !card.canResetDev && !card.confirmingReset
                 text: qsTr("Start dev over works while the stack is stopped.")
                 color: Theme.palette.textSecondary
                 font.pixelSize: Theme.typography.secondaryText
@@ -651,7 +666,7 @@ LogosFrame {
             LogosNotice {
                 objectName: "xmrAlpha.lez.resetConfirmation"
                 Layout.fillWidth: true
-                visible: card.confirmingReset
+                visible: card.dev && card.confirmingReset
                 severity: LogosNotice.Warning
                 title: qsTr("Start dev over?")
                 message: qsTr("This deletes the app's whole dev folder: the regtest chain, the dev payer's wallet, the five dev observers with their keys and wallets, the coordinator with every dev agreement and package, and the dev LEZ deployment with its sequencer, accounts, programs and set ledger. The next start sets dev up again with new keys. Stagenet is not touched. This cannot be undone.")
@@ -677,7 +692,8 @@ LogosFrame {
             }
         }
 
-        // Stagenet: this mode's set on the stagenet deployment.
+        // Stagenet: this mode's set on the install's own stagenet chain (its
+        // setup above registers it; no "Register on LEZ" in 0.2.0).
         ColumnLayout {
             objectName: "xmrAlpha.lez.set"
             Layout.fillWidth: true
@@ -702,7 +718,7 @@ LogosFrame {
                 Layout.fillWidth: true
                 visible: card.hasLez && card.lez.setup.phase === "failed"
                 text: card.hasLez && card.lez.setup.phase === "failed"
-                      ? qsTr("Registration stopped at %1: %2").arg(card.lez.setup.step.length > 0 ? card.lez.setup.step : "?")
+                      ? qsTr("Setup stopped at %1: %2").arg(card.lez.setup.step.length > 0 ? card.lez.setup.step : "?")
                           .arg(card.lez.setup.code_name === "SetRegisteredElsewhere"
                                ? qsTr("this set is registered on another zone (SetRegisteredElsewhere); only new stagenet observers get past it")
                                : card.lez.setup.code_name === "AllowListFull"
@@ -712,40 +728,6 @@ LogosFrame {
                 color: Theme.palette.error
                 font.pixelSize: Theme.typography.secondaryText
                 wrapMode: Text.Wrap
-            }
-            LogosButton {
-                objectName: "xmrAlpha.lez.register"
-                text: qsTr("Register on LEZ")
-                visible: !card.setComplete && !card.confirmingRegister
-                enabled: card.canRegister
-                onClicked: card.confirmingRegister = true
-            }
-            LogosNotice {
-                objectName: "xmrAlpha.lez.registerConfirmation"
-                Layout.fillWidth: true
-                visible: card.confirmingRegister
-                severity: LogosNotice.Warning
-                title: qsTr("Register this observer set on LEZ?")
-                message: qsTr("This sends three admin transactions to the stagenet LEZ deployment: register the set, allow it for the app, and add it to the consumer. It adds a line to the set ledger and cannot be undone. The app can have at most four sets, and this uses one of them.")
-                shown: true
-                closable: false
-                actions: [
-                    LogosButton {
-                        objectName: "xmrAlpha.lez.registerConfirm"
-                        text: qsTr("Register it")
-                        variant: LogosButton.Variant.Primary
-                        enabled: card.canRegister
-                        onClicked: {
-                            card.confirmingRegister = false
-                            card.lezSetupRequested()
-                        }
-                    },
-                    LogosButton {
-                        objectName: "xmrAlpha.lez.registerCancel"
-                        text: qsTr("Not now")
-                        onClicked: card.confirmingRegister = false
-                    }
-                ]
             }
         }
 
@@ -759,7 +741,8 @@ LogosFrame {
             title: qsTr("A mark is open and consumption is NOT paused")
             message: card.dev
                      ? qsTr("The app's pause of consumption failed. Consume is held for every agreement. Stop, then Start dev over, to reset dev.")
-                     : qsTr("The app's pause of consumption failed, and the app does not send it again. Consume is held for every agreement. Run this from the alpha folder in a terminal:")
+                     : qsTr("The app's pause of consumption failed, and the app does not send it again. Consume is held for every agreement.")
+                       + (card.pauseFailedCommands.length > 0 ? " " + qsTr("Run this in a terminal:") : "")
             shown: true
             closable: false
         }
@@ -802,32 +785,62 @@ LogosFrame {
                         : qsTr("Reason: SUSPECT_REORG on agreement %1.").arg(Alpha.shortId(a.agreement_id))
                 if (card.dev)
                     return why + " " + qsTr("The app never unpauses. Start dev over clears it.")
-                return why + " " + qsTr("The app never unpauses. After review, run these from the alpha folder in a terminal:")
+                return why + " " + qsTr("The app never unpauses.")
+                     + (card.pauseGroups.length > 0 ? " " + qsTr("After review, run one of these in a terminal:") : "")
             }
             shown: true
             closable: false
         }
-        RowLayout {
+        // One group per choice, each with its own copy button: a group's
+        // text is only commands, one per line, so it can be pasted as it is.
+        ColumnLayout {
+            objectName: "xmrAlpha.lez.pauseCommands"
             Layout.fillWidth: true
-            visible: card.paused && card.stagenet
+            visible: card.pauseGroups.length > 0
             spacing: Theme.spacing.small
 
-            LogosSelectableText {
-                objectName: "xmrAlpha.lez.pauseCommands"
-                Layout.fillWidth: true
-                // "<set id>" and the like are placeholders, not markup.
-                textFormat: TextEdit.PlainText
-                text: card.paused && card.stagenet ? card.pauseCommands() : ""
-                font.family: Theme.typography.mono
-                font.pixelSize: Theme.typography.secondaryText
-                wrapMode: TextEdit.WrapAnywhere
-            }
-            LogosCopyButton {
-                objectName: "xmrAlpha.lez.copyPauseCommands"
-                Layout.alignment: Qt.AlignTop
-                value: card.paused && card.stagenet ? card.pauseCommands() : ""
-                feedbackText: qsTr("Commands copied")
-                Accessible.name: qsTr("Copy the commands")
+            Repeater {
+                model: card.pauseGroups.length
+
+                delegate: ColumnLayout {
+                    id: groupItem
+                    required property int index
+                    readonly property var group: index < card.pauseGroups.length ? card.pauseGroups[index]
+                                                                               : ({ key: "", title: "", commands: [] })
+                    objectName: "xmrAlpha.lez.pauseCommands." + group.key
+                    Layout.fillWidth: true
+                    spacing: Theme.spacing.tiny
+
+                    LogosText {
+                        objectName: "xmrAlpha.lez.pauseCommands." + groupItem.group.key + ".title"
+                        Layout.fillWidth: true
+                        text: groupItem.group.title
+                        font.pixelSize: Theme.typography.secondaryText
+                        font.weight: Theme.typography.weightBold
+                        wrapMode: Text.Wrap
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: Theme.spacing.small
+
+                        LogosSelectableText {
+                            objectName: "xmrAlpha.lez.pauseCommands." + groupItem.group.key + ".text"
+                            Layout.fillWidth: true
+                            textFormat: TextEdit.PlainText
+                            text: groupItem.group.commands.join("\n")
+                            font.family: Theme.typography.mono
+                            font.pixelSize: Theme.typography.secondaryText
+                            wrapMode: TextEdit.WrapAnywhere
+                        }
+                        LogosCopyButton {
+                            objectName: "xmrAlpha.lez.pauseCommands." + groupItem.group.key + ".copy"
+                            Layout.alignment: Qt.AlignTop
+                            value: groupItem.group.commands.join("\n")
+                            feedbackText: qsTr("Commands copied")
+                            Accessible.name: qsTr("Copy: %1").arg(groupItem.group.title)
+                        }
+                    }
+                }
             }
         }
     }

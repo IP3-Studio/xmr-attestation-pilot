@@ -84,6 +84,16 @@ pub struct Model {
     /// not start, and nothing overwrites the file (fix-pilot, review-pilot
     /// H1).
     pub state_error: Option<String>,
+    /// The startup sweep (the first job, `Cleanup`) has not finished. A
+    /// `start` is then accepted even while the sweep shows `stopping`, and
+    /// waits behind it: the sweep never takes `starting` away (Y01 F1,
+    /// R3-D1).
+    pub sweeping: bool,
+    /// Counts accepted starts. A start job runs only if it is the latest
+    /// accepted start, and a stop job leaves a start accepted after it
+    /// alone: with jobs queued behind the sweep (or behind a cancelled
+    /// start), start, stop, start must end started (R3-D1).
+    pub start_gen: u64,
 }
 
 impl Model {
@@ -136,6 +146,39 @@ fn missing_for(layout: &Layout, mode: Mode) -> Vec<String> {
     layout.programs.missing(&layout.alpha, mode, tc.as_ref())
 }
 
+/// Why the programs check (`Programs::all_present`) failed, as a
+/// sentence without its full stop (VD-11): the installed app names its own
+/// programs and says to reinstall; a developer's alpha folder keeps the
+/// alpha-folder text.
+fn programs_problem(layout: &Layout) -> String {
+    let p = &layout.programs;
+    if !p.is_resources() {
+        return "The alpha's programs are missing from the alpha folder".into();
+    }
+    let mut what: Vec<String> = [&p.observer, &p.coordinator, &p.monerod, &p.wallet_rpc]
+        .into_iter()
+        .filter(|b| !crate::layout::is_executable(b))
+        .map(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| b.display().to_string()))
+        .collect();
+    what.extend(p.unsafe_files());
+    format!("Some of the app's own programs are missing or unsafe ({}); reinstall XMR Attestation (Alpha)", what.join(", "))
+}
+
+/// [`programs_problem`] as a detail line.
+fn programs_detail(layout: &Layout) -> String {
+    scrub(&format!("{}.", programs_problem(layout)))
+}
+
+/// [`programs_problem`] as a command's refusal.
+fn programs_refusal(layout: &Layout) -> String {
+    let s = programs_problem(layout);
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_lowercase().chain(c).collect(),
+        None => s,
+    }
+}
+
 /// The cross-check node's name of observer `i` (stagenet).
 fn cross_check_of(mode: Mode, i: usize) -> Option<&'static str> {
     (mode == Mode::Stagenet).then(|| crate::layout::ASSIGN[i].1)
@@ -147,8 +190,10 @@ pub fn idle_observers(mode: Mode) -> Vec<ObserverHealth> {
 
 enum Job {
     Cleanup,
-    Start(Mode),
-    Stop,
+    /// The start accepted as number N (`Model::start_gen`).
+    Start(Mode, u64),
+    /// A stop, with the number of the last start accepted before it.
+    Stop(u64),
     /// A child the stack needs stopped: stop the rest, phase error.
     Fail(String),
     /// `reset_dev` at this port base (the stack is stopped).
@@ -191,7 +236,7 @@ impl Pilot {
                 detail: match &state_error {
                     Some(e) => scrub(&format!("{e}.")),
                     None if alpha_ok => STOPPED.into(),
-                    None => "The alpha's programs are missing from the alpha folder.".into(),
+                    None => programs_detail(&layout),
                 },
                 height: None,
                 auto_mine,
@@ -204,6 +249,8 @@ impl Pilot {
                 port_base,
                 missing,
                 state_error,
+                sweeping: false,
+                start_gen: 0,
             }),
             layout,
             out: OnceLock::new(),
@@ -223,6 +270,9 @@ impl Pilot {
         let _ = self.out.set(out);
         let rx = self.jobs_rx.lock().unwrap_or_else(|e| e.into_inner()).take().expect("started once");
         let me = self.clone();
+        // Set before the job is queued, so that a `start` that comes first
+        // already waits behind the sweep (R3-D1).
+        self.model.lock().unwrap_or_else(|e| e.into_inner()).sweeping = true;
         thread::Builder::new().name("stack".into()).spawn(move || me.worker(rx)).expect("the stack thread starts");
         self.send(Job::Cleanup);
     }
@@ -249,7 +299,11 @@ impl Pilot {
 
     pub fn state_json(&self) -> Value {
         let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-        m.view().to_json_with(&m.extra())
+        let mut x = m.extra();
+        if m.mode == Mode::Stagenet {
+            x.lez.admin = Some(operator_admin(&self.layout));
+        }
+        m.view().to_json_with(&x)
     }
 
     /// Change the model and report the change.
@@ -355,47 +409,51 @@ impl Pilot {
             Command::Start => self
                 .with_model(|m| {
                     if !m.alpha_ok {
-                        return Err("the alpha's programs are missing from the alpha folder".to_string());
+                        return Err(programs_refusal(&self.layout));
                     }
                     if let Some(e) = &m.state_error {
                         return Err(e.clone());
                     }
                     match m.phase {
                         Phase::Starting | Phase::Running => Err("the stack is already running".into()),
-                        Phase::Stopping => Err("the stack is stopping; start it again once it has stopped".into()),
-                        Phase::Stopped | Phase::Error => {
+                        // The startup sweep's `stopping` is no stop of the
+                        // user's: the start is accepted and waits behind
+                        // the sweep (Y01 F1, R3-D1).
+                        Phase::Stopping if !m.sweeping => Err("the stack is stopping; start it again once it has stopped".into()),
+                        Phase::Stopped | Phase::Error | Phase::Stopping => {
                             m.phase = Phase::Starting;
                             m.detail = "Starting…".into();
-                            Ok(m.mode)
+                            m.start_gen += 1;
+                            Ok((m.mode, m.start_gen))
                         }
                     }
                 })
-                .map(|mode| {
-                    self.send(Job::Start(mode));
+                .map(|(mode, gen)| {
+                    self.send(Job::Start(mode, gen));
                     json!({})
                 }),
             Command::Stop => {
                 let stop = self.with_model(|m| match m.phase {
-                    Phase::Stopped | Phase::Stopping => false,
+                    Phase::Stopped | Phase::Stopping => None,
                     Phase::Error => {
                         m.phase = Phase::Stopped;
                         m.detail = STOPPED.into();
-                        false
+                        None
                     }
                     Phase::Starting | Phase::Running => {
                         m.phase = Phase::Stopping;
                         m.detail = "Stopping…".into();
-                        true
+                        Some(m.start_gen)
                     }
                 });
-                if stop {
+                if let Some(gen) = stop {
                     self.cancel_start.store(true, Ordering::SeqCst);
                     if let Some(run) = self.current_run() {
                         // A start in progress sees this at its next step.
                         run.stop.store(true, Ordering::SeqCst);
                         run.wake();
                     }
-                    self.send(Job::Stop);
+                    self.send(Job::Stop(gen));
                 }
                 Ok(json!({}))
             }
@@ -485,7 +543,7 @@ impl Pilot {
             m.mode = mode;
             m.missing = missing;
             m.phase = Phase::Stopped;
-            m.detail = if m.alpha_ok { STOPPED.into() } else { "The alpha's programs are missing from the alpha folder.".into() };
+            m.detail = if m.alpha_ok { STOPPED.into() } else { programs_detail(&self.layout) };
             if let Some(e) = &state_error {
                 m.phase = Phase::Error;
                 m.detail = scrub(&format!("{e}."));
@@ -788,8 +846,8 @@ impl Pilot {
         for job in rx {
             match job {
                 Job::Cleanup => self.cleanup(),
-                Job::Start(mode) => self.start_stack(mode),
-                Job::Stop => self.stop_stack(None),
+                Job::Start(mode, gen) => self.start_stack(mode, gen),
+                Job::Stop(gen) => self.stop_stack_for(None, Some(gen)),
                 Job::Fail(why) => self.stop_stack(Some(why)),
                 Job::ResetDev(base) => self.reset_dev_work(base),
                 Job::Exit(done) => {
@@ -801,11 +859,16 @@ impl Pilot {
         }
     }
 
+    /// The first job: the data folder's lock, then the sweep of what a
+    /// crashed run left. A `start` accepted before or during the sweep keeps
+    /// its `starting` (the sweep's progress shows as its detail) and runs
+    /// next, since its job is queued behind this one (Y01 F1, R3-D1).
     fn cleanup(&self) {
         match stack::lock_data(&self.layout.lock_file(), Duration::from_secs(10)) {
             Ok(f) => *self._lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
             Err(e) => {
                 self.with_model(|m| {
+                    m.sweeping = false;
                     m.blocked = Some(e.clone());
                     m.phase = Phase::Error;
                     m.detail = format!("{e}.");
@@ -815,7 +878,7 @@ impl Pilot {
             }
         }
         for mode in [Mode::Dev, Mode::Stagenet] {
-            let progress = |s: &str| self.set_phase(Phase::Stopping, s);
+            let progress = |s: &str| self.sweep_progress(s);
             match stack::stop_stale(&self.layout, mode, &progress) {
                 Ok(true) => self.notice(Level::Warning, &format!("Stopped a {} stack that an earlier run left behind.", mode.name())),
                 Ok(false) => {}
@@ -824,19 +887,58 @@ impl Pilot {
         }
         let alpha_ok = self.layout.programs.all_present();
         self.with_model(|m| {
-            if m.phase == Phase::Stopping {
-                m.phase = Phase::Stopped;
-                m.detail = if alpha_ok { STOPPED.into() } else { "The alpha's programs are missing from the alpha folder.".into() };
+            m.sweeping = false;
+            match m.phase {
+                Phase::Stopping => {
+                    m.phase = Phase::Stopped;
+                    m.detail = if alpha_ok { STOPPED.into() } else { programs_detail(&self.layout) };
+                }
+                // The accepted start runs next.
+                Phase::Starting => m.detail = "Starting…".into(),
+                _ => {}
             }
         });
     }
 
-    fn start_stack(self: &Arc<Self>, mode: Mode) {
+    /// The startup sweep's progress: `stopping`, unless a start was
+    /// accepted, whose `starting` it never overwrites (Y01 F1: the sweep
+    /// used to turn it into `stopping`, then `stopped`, and the start was
+    /// dropped without a word).
+    fn sweep_progress(&self, s: &str) {
+        self.with_model(|m| {
+            if m.phase != Phase::Starting {
+                m.phase = Phase::Stopping;
+            }
+            m.detail = scrub(s);
+        });
+    }
+
+    fn start_stack(self: &Arc<Self>, mode: Mode, gen: u64) {
         let started = Instant::now();
         // Cleared before the phase is read: a stop that comes after the read
         // sets it again (the Stop command), one before it left the phase.
         self.cancel_start.store(false, Ordering::SeqCst);
-        if self.model.lock().unwrap_or_else(|e| e.into_inner()).phase != Phase::Starting {
+        // VR1-1: an exit that came before this job (or between the clear
+        // above and this read) wins: its cancel is kept and nothing starts.
+        if self.exiting.load(Ordering::SeqCst) {
+            self.cancel_start.store(true, Ordering::SeqCst);
+            crate::diag!("the queued start did not run: the pilot is exiting");
+            return;
+        }
+        let (phase, latest) = {
+            let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            (m.phase, m.start_gen)
+        };
+        if latest != gen {
+            // A later start was accepted: its own job, queued behind this
+            // one, does the start.
+            crate::diag!("start {gen} is followed by start {latest}, which runs instead");
+            return;
+        }
+        if phase != Phase::Starting {
+            // Only a stop (or the exit, or a data folder another pilot
+            // holds) takes `starting` away before this job runs.
+            crate::diag!("the queued start did not run: the stack is {} (a stop came first)", phase.name());
             return;
         }
         let alpha_ok = self.layout.programs.all_present();
@@ -849,7 +951,7 @@ impl Pilot {
             }
         });
         if !alpha_ok {
-            self.set_phase(Phase::Error, "The alpha's programs are missing from the alpha folder.");
+            self.set_phase(Phase::Error, &programs_detail(&self.layout));
             return;
         }
         let cancelled = || self.cancel_start.load(Ordering::SeqCst);
@@ -934,7 +1036,11 @@ impl Pilot {
                     stack::mine_to_maturity(&run, &progress)?;
                 }
                 Mode::Stagenet => {
-                    if let Err(e) = stack::start_wallet(&run, &setup, &progress) {
+                    // The install's own funder is created at the first
+                    // stagenet start (design D2); alpha mode keeps the alpha's.
+                    let funder = payment::funder::create_if_missing(&run, &setup, &progress)
+                        .and_then(|_| stack::start_wallet(&run, &setup, &progress));
+                    if let Err(e) = funder {
                         self.notice(Level::Warning, &format!("The funder wallet is not available ({e}); pay from another wallet instead."));
                         self.with_model(|m| m.funder = Some(Funder::default()));
                     }
@@ -997,6 +1103,14 @@ impl Pilot {
 
     /// Stop the running stack (if any). `failure` puts the phase to error.
     fn stop_stack(&self, failure: Option<String>) {
+        self.stop_stack_for(failure, None);
+    }
+
+    /// [`Pilot::stop_stack`] for a stop job: `after` is the number of the
+    /// last start accepted before that stop. A start accepted after it
+    /// keeps its `starting` (its job comes next), so the stop does not
+    /// drop it (R3-D1).
+    fn stop_stack_for(&self, failure: Option<String>, after: Option<u64>) {
         // The LEZ lanes first: nothing new starts, running tools are killed.
         if let Some(ctl) = self.lez.lock().unwrap_or_else(|e| e.into_inner()).take() {
             ctl.stop();
@@ -1042,7 +1156,8 @@ impl Pilot {
                     m.detail = scrub(e);
                 }
                 None => {
-                    if m.phase != Phase::Error || m.blocked.is_none() {
+                    let newer_start = m.phase == Phase::Starting && after.is_some_and(|g| g != m.start_gen);
+                    if !newer_start && (m.phase != Phase::Error || m.blocked.is_none()) {
                         m.phase = Phase::Stopped;
                         m.detail = STOPPED.into();
                     }
@@ -2369,17 +2484,13 @@ impl Pilot {
         }
     }
 
-    /// `lez_setup`: dev runs or resumes the dev setup; stagenet registers
-    /// the set, on request, with the sequencer `ok`.
+    /// `lez_setup`: runs or resumes the setup of the mode's own LEZ chain
+    /// (dev's, and since X02 the install's own stagenet chain; design D3).
     fn lez_setup(self: &Arc<Self>) -> Result<Value, String> {
         let ctl = self.lez_ctl()?;
-        let mode = ctl.cfg.mode;
         self.with_model(|m| {
             if m.lez.setup.phase == SetupPhase::Running {
                 return Err("LEZ setup is already running".to_string());
-            }
-            if mode == Mode::Stagenet && m.lez.sequencer != Sequencer::Ok {
-                return Err("the stagenet LEZ sequencer is not ok; LEZ setup needs it".to_string());
             }
             m.lez.setup = LezSetupView { phase: SetupPhase::Running, step: None, code_name: None, detail: "LEZ setup is starting".into() };
             Ok(())
@@ -2492,15 +2603,22 @@ impl Pilot {
         }
     }
 
-    /// `funder_details`: the funder's own address, stagenet only, in the
-    /// reply alone.
+    /// `funder_details`: the funder's own address (with its URI and QR) and
+    /// unlocked balance, in the reply alone. Stagenet only, and only for a
+    /// standard stagenet address (design D2, RS L4; `payment::funder::details`).
     fn funder_details(&self) -> Result<Value, String> {
-        if self.model.lock().unwrap_or_else(|e| e.into_inner()).mode != Mode::Stagenet {
-            return Err("funder_details is for stagenet only".into());
+        let (mode, unlocked) = {
+            let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+            (m.mode, m.funder.as_ref().and_then(|f| f.unlocked_atomic))
+        };
+        if mode != Mode::Stagenet {
+            return Err(payment::funder::STAGENET_ONLY.into());
         }
         let run = self.running_run()?;
-        let address = run.wallet_address.get().cloned().ok_or_else(|| "the funder wallet is not open".to_string())?;
-        Ok(json!({ "address": address }))
+        if run.mode != Mode::Stagenet {
+            return Err(payment::funder::STAGENET_ONLY.into());
+        }
+        payment::funder::details(run.mode, run.wallet_address.get().map(String::as_str), unlocked)
     }
 
     /// One lane event (`lanes::LaneEvent`), applied to the model.
@@ -3005,13 +3123,11 @@ impl Pilot {
         ctl
     }
 
-    /// The mode's LEZ sequencer once the stack runs (`APP` 2). Dev: a set-up
-    /// deployment's sequencer is started (`lez_standalone.py start`); a dev
-    /// setup that is not done runs or resumes now (its `init` starts the
-    /// sequencer). Stagenet: the deployment's sequencer is started only when
-    /// it is not running; one already running is the operator's and is left
-    /// alone. A failure leaves the Monero side running, with `lez.ready`
-    /// false.
+    /// The mode's LEZ sequencer once the stack runs (`APP` 2). Both modes
+    /// (the install's own chains, design D3): a set-up deployment's sequencer
+    /// is started (the standalone module's `start`); a setup that is not done
+    /// runs or resumes now (its `init` starts the sequencer). A failure leaves
+    /// the Monero side running, with `lez.ready` false.
     fn start_lez_sequencer(self: &Arc<Self>, run: &Arc<Run>, ctl: &Arc<LezCtl>) {
         match run.mode {
             Mode::Dev => {
@@ -3033,16 +3149,24 @@ impl Pilot {
                 }
             }
             Mode::Stagenet => {
-                if ctl.cfg.dep_dir.join("deployment.json").exists() {
+                // The install's own chain (design D3, Q2, RS L7): as dev's.
+                let secrets = ctl.cfg.dep_dir.parent().map(|p| p.join("secrets").join("stagenet")).unwrap_or_default();
+                let (init, _, _) = lez_setup::file_readback(&ctl.cfg.dep_dir, &secrets);
+                if init == InitState::Complete {
                     match stack::start_stagenet_sequencer(&self.layout, &run.md) {
                         Ok(seq) => {
-                            let ours = seq.ours;
                             run.set_sequencer(Some(seq));
-                            self.with_model(|m| m.lez.started_here = ours);
+                            self.with_model(|m| m.lez.started_here = true);
                         }
                         Err(e) => {
-                            self.notice(Level::Warning, &format!("The stagenet LEZ sequencer is not available ({e}); LEZ is not ready."))
+                            self.notice(Level::Warning, &format!("The stagenet LEZ sequencer did not start ({e}); LEZ is not ready."))
                         }
+                    }
+                }
+                let progress = ctl.cfg.store.setup_progress(Mode::Stagenet).unwrap_or_default();
+                if !SetupStep::ALL.iter().all(|s| progress.has(*s)) {
+                    if let Err(e) = self.lez_setup() {
+                        self.notice(Level::Warning, &format!("The stagenet LEZ setup did not start: {e}."));
                     }
                 }
             }
@@ -3118,9 +3242,38 @@ impl LezTarget {
             Mode::Dev => {
                 LezTarget { deployment: "dev".into(), root: Some(md.root.join("lez")), dep_dir: stack::dev_lez_deployment_dir(md) }
             }
-            Mode::Stagenet => LezTarget { deployment: "stagenet".into(), root: None, dep_dir: stack::stagenet_lez_deployment_dir(layout) },
+            Mode::Stagenet => {
+                LezTarget { deployment: "stagenet".into(), root: Some(md.lez_dir()), dep_dir: stack::stagenet_lez_deployment_dir(layout) }
+            }
         }
     }
+}
+
+/// Stagenet's `lez.admin` (R3-D5): the operator's commands for the
+/// install's own deployment run as the pilot runs its own admin commands.
+/// `prefix` is `env -i`, the variables the pilot passes the tool
+/// (`lez::ADMIN_ENV`, from its own environment) and the tool's absolute
+/// path; `args` names the deployment, its root and the app id. A command is
+/// `prefix subcommand args options`, every part shell-quoted, and it runs
+/// from any folder whatever the terminal's environment holds.
+pub fn operator_admin(layout: &Layout) -> crate::state::LezAdmin {
+    use crate::state::sh_quote;
+    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned();
+    let md = layout.mode(Mode::Stagenet);
+    let target = LezTarget::of(layout, &md);
+    let mut prefix = vec!["env".to_string(), "-i".to_string()];
+    for (k, v) in ToolEnv::from_process(Tool::Admin).vars() {
+        prefix.push(sh_quote(&format!("{k}={v}")));
+    }
+    prefix.push(sh_quote(&abs(&layout.programs.release.join(Tool::Admin.program_name()))));
+    let mut args = vec!["--deployment".to_string(), sh_quote(&target.deployment)];
+    if let Some(r) = &target.root {
+        args.push("--root".into());
+        args.push(sh_quote(&abs(r)));
+    }
+    args.push("--app-id".into());
+    args.push(sh_quote(lez::APP_ID));
+    crate::state::LezAdmin { prefix: prefix.join(" "), args: args.join(" ") }
 }
 
 /// What steps 2 to 4 of the create order need.
@@ -3304,8 +3457,8 @@ pub fn order_bootstrap(c: &Coordinator, lane: &coordinator::Lane, a: &Agr, t: Du
 
 fn running_detail(mode: Mode) -> &'static str {
     match mode {
-        Mode::Dev => "Running: a private regtest chain, five observers and the coordinator on this Mac.",
-        Mode::Stagenet => "Running: five observers on public stagenet nodes and the coordinator, on this Mac.",
+        Mode::Dev => "Running: a private regtest chain, five observers and the coordinator on this computer.",
+        Mode::Stagenet => "Running: five observers on public stagenet nodes and the coordinator, on this computer.",
     }
 }
 
@@ -3657,8 +3810,8 @@ exit $code
         assert_eq!((t.deployment.as_str(), t.root.as_deref()), ("dev", Some(Path::new("/d/dev/lez"))));
         assert_eq!(t.dep_dir, Path::new("/d/dev/lez/dev"));
         let t = LezTarget::of(&layout, &layout.mode(Mode::Stagenet));
-        assert_eq!((t.deployment.as_str(), t.root.as_deref()), ("stagenet", None));
-        assert_eq!(t.dep_dir, Path::new("/a/run/lez/stagenet"));
+        assert_eq!((t.deployment.as_str(), t.root.as_deref()), ("stagenet", Some(Path::new("/d/stagenet/lez"))));
+        assert_eq!(t.dep_dir, Path::new("/d/stagenet/lez/stagenet"));
     }
 }
 
@@ -4349,6 +4502,32 @@ exit "$code"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// X03 (design D2, RS L4): the funder card is never offered in dev. Dev's
+    /// state has no funder, even one left in the model, and `funder_details`
+    /// is refused there whatever the run holds; in stagenet it needs a
+    /// running stack.
+    #[test]
+    fn the_funder_is_never_offered_in_dev() {
+        let dir = std::env::temp_dir().join(format!("xmr-x03-dev-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let pilot = Pilot::new(Layout::new(dir.join("data"), dir.join("alpha")));
+        let stagenet = "5AzcQbQ2PnceVArcbKZCXeLM3NUdndCcM8fA2HLXWHumHhhzSDGMXMi7fTraRku2HBBVegC7ZV1UzGpbGfvCTy1TC4r7vuy";
+        pilot.with_model(|m| {
+            m.phase = Phase::Running;
+            m.funder = Some(Funder { unlocked_atomic: Some(XMR), address: Some(stagenet.into()), ok_to_pay: true });
+        });
+        assert_eq!(pilot.state_json()["stack"]["funder"], Value::Null);
+        assert_eq!(pilot.handle_added(&AddedCommand::FunderDetails).unwrap_err(), payment::funder::STAGENET_ONLY);
+        // Stagenet shows the card in state (no address there) and answers
+        // funder_details only with a running stack.
+        pilot.with_model(|m| m.mode = Mode::Stagenet);
+        let st = pilot.state_json();
+        assert_eq!(st["stack"]["funder"]["unlocked_xmr"], "1.000000000000");
+        assert!(st["stack"]["funder"].get("address").is_none());
+        assert_eq!(pilot.handle_added(&AddedCommand::FunderDetails).unwrap_err(), "the stack is not running; start it first");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// fix-pilot, review-pilot M1: a rerun is follow-only (not gated) only
     /// while the relayer's own tx-log will follow the same hash.
     #[test]
@@ -4409,6 +4588,319 @@ exit "$code"
         assert_eq!((m.phase, m.lez.sequencer, m.lez.height, m.lez.ready()), (Phase::Stopped, Sequencer::Down, None, false));
         drop(m);
         assert_eq!(pilot.state_json()["lez"]["sequencer"], json!("down"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod f02_tests {
+    //! F02: Y01 F1 (R3-D1), a `start` accepted before or during the startup
+    //! sweep (the `Cleanup` job) is never dropped by it; and stagenet's
+    //! `lez.admin` (R3-D5).
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// Kills the stand-in's group and reaps it, also when an assert fails.
+    struct Reap(Option<std::process::Child>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                if let Ok(g) = libc::pid_t::try_from(c.id()) {
+                    // SAFETY: killpg has no memory preconditions.
+                    unsafe { libc::killpg(g, libc::SIGKILL) };
+                }
+                let _ = c.wait();
+            }
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("xmr-f02-sweep-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(p.join("data")).unwrap();
+        std::fs::create_dir_all(p.join("alpha")).unwrap();
+        std::fs::canonicalize(&p).unwrap()
+    }
+
+    fn start(p: &Arc<Pilot>) -> Result<Value, String> {
+        p.handle(&Request { id: "1".into(), command: Command::Start })
+    }
+
+    /// Y01's race, made exact: the start is accepted while the sweep is
+    /// queued, and the sweep then finds a stale dev stack (a coordinator
+    /// command an earlier run left, here a shell loop naming the dev
+    /// coordinator folder). Before the fix the sweep turned `starting` into
+    /// `stopping`, then `stopped`, and the queued start returned without a
+    /// word. Needs `ps` (sandbox off), as the other sweep tests.
+    #[test]
+    fn a_start_accepted_before_the_startup_sweep_is_not_dropped_by_it() {
+        let dir = scratch("before");
+        let layout = Layout::new(dir.join("data"), dir.join("alpha"));
+        let coord = layout.mode(Mode::Dev).coordinator_dir();
+        std::fs::create_dir_all(&coord).unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "while :; do sleep 1; done", "stale", "--data"])
+            .arg(&coord)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut guard = Reap(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::ps_all().iter().any(|e| e.pid == pid && crate::procs::has_arg_pair(&e.args, "--data", &coord)) {
+            assert!(Instant::now() < deadline, "the stand-in does not show in ps");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let pilot = Pilot::new(layout);
+        pilot.with_model(|m| m.alpha_ok = true);
+        assert_eq!(start(&pilot), Ok(json!({})));
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Starting);
+        // The startup sweep, as the stack worker runs it first.
+        pilot.cleanup();
+        // It stopped the stale command with its group...
+        let gone = guard.0.as_mut().unwrap().try_wait().unwrap().is_some() || {
+            thread::sleep(Duration::from_millis(500));
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_some()
+        };
+        assert!(gone, "the sweep did not stop the stale command");
+        // ...and the accepted start is still `starting`, so its queued job
+        // runs (`start_stack` goes on only from `starting`).
+        let m = pilot.model.lock().unwrap();
+        assert_eq!((m.phase, m.detail.as_str()), (Phase::Starting, "Starting…"));
+        drop(m);
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3-D5: stagenet's state carries `lez.admin`; dev's has none. The
+    /// composed command splits, in `sh`, into exactly the words the pilot's
+    /// own admin run uses: `env -i`, the passed variables, the tool, the
+    /// subcommand, the deployment, its root (with a space) and the app id.
+    #[test]
+    fn stagenet_state_has_the_operators_command_parts_and_dev_has_none() {
+        let dir = scratch("admin");
+        let data = dir.join("data dir");
+        std::fs::create_dir_all(&data).unwrap();
+        let alpha = dir.join("alpha");
+        let layout = Layout::with_programs(data.clone(), alpha.clone(), crate::layout::Programs::in_alpha(&alpha));
+        let pilot = Pilot::new(layout);
+        assert!(pilot.state_json()["lez"].get("admin").is_none(), "dev sends no lez.admin");
+        pilot.with_model(|m| m.mode = Mode::Stagenet);
+        let st = pilot.state_json();
+        let admin = &st["lez"]["admin"];
+        let (prefix, args) = (admin["prefix"].as_str().unwrap(), admin["args"].as_str().unwrap());
+        let tool = alpha.join("target/release/xmr-lez-admin");
+        assert!(prefix.starts_with("env -i ") && prefix.ends_with(&crate::state::sh_quote(&tool.to_string_lossy())), "{prefix}");
+        let root = data.join("stagenet/lez");
+        assert_eq!(args, format!("--deployment stagenet --root {} --app-id xmr-attestation-pilot-alpha", crate::state::sh_quote(&root.to_string_lossy())));
+        let command = format!("{prefix} consumer-pause {args} --reason \"SUSPECT_REORG 0123456789abcdef\"");
+        let out = std::process::Command::new("/bin/sh").arg("-c").arg(format!("set -- {command}; printf '%s\\n' \"$@\"")).output().unwrap();
+        let words: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+        let mut want = vec!["env".to_string(), "-i".into()];
+        want.extend(ToolEnv::from_process(Tool::Admin).vars().iter().map(|(k, v)| format!("{k}={v}")));
+        want.extend([tool.to_string_lossy().into_owned(), "consumer-pause".into(), "--deployment".into(), "stagenet".into(), "--root".into()]);
+        want.extend([root.to_string_lossy().into_owned(), "--app-id".into(), "xmr-attestation-pilot-alpha".into(), "--reason".into(), "SUSPECT_REORG 0123456789abcdef".into()]);
+        assert_eq!(words, want);
+        assert!(want.iter().all(|w| !w.starts_with("XMR_")), "no XMR_ variable reaches the tool");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R3-D5 live: the pause and unpause commands composed from stagenet's
+    /// `lez.admin` run verbatim through `sh -c`, from `/` and with an empty
+    /// environment but `PATH`, against a scratch app-stagenet deployment
+    /// that `xmr-lez-admin` set up at `$XMR_F02_LIVE_DATA/stagenet/lez`
+    /// (resources `$XMR_F02_LIVE_RES`). The prefix carries this process's
+    /// `PATH`, `HOME` and `TMPDIR`, as the pilot's own admin runs do.
+    #[test]
+    #[ignore = "needs a set-up app-stagenet deployment (XMR_F02_LIVE_DATA, XMR_F02_LIVE_RES) and the sandbox off"]
+    fn live_the_operators_pause_and_unpause_run_as_shown() {
+        let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_else(|| panic!("{k} is required")));
+        let layout = Layout::in_resources(var("XMR_F02_LIVE_DATA"), var("XMR_F02_LIVE_RES"));
+        let admin = operator_admin(&layout);
+        println!("PREFIX {}\nARGS {}", admin.prefix, admin.args);
+        let steps = [("consumer-pause", " --reason \"SUSPECT_REORG 0123456789abcdef\"", true), ("consumer-unpause", "", false)];
+        for (sub, rest, paused) in steps {
+            let command = format!("{} {sub} {}{rest}", admin.prefix, admin.args);
+            println!("COMMAND {command}");
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(&command)
+                .current_dir("/")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            println!("EXIT {:?}\nSTDOUT {}\nSTDERR {}", out.status.code(), stdout.trim(), String::from_utf8_lossy(&out.stderr).trim());
+            assert!(out.status.success(), "{sub} failed");
+            let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+            assert_eq!(v["paused"], json!(paused), "{sub}: {v}");
+            assert_eq!(v["cfg"]["paused"], json!(paused), "{sub}: CFG read back");
+        }
+    }
+
+    /// R3-D1, the job queue's order: start, stop, start, where the first
+    /// start's job had not run yet (it waits behind the sweep, or it was
+    /// being cancelled). The jobs then run as start 1, stop, start 2:
+    /// start 1's job must not start (start 2 does), and the stop must not
+    /// take start 2's `starting` away, or start 2 would be dropped.
+    #[test]
+    fn start_stop_start_ends_with_the_second_start_queued_to_run() {
+        let dir = scratch("gen");
+        let pilot = Pilot::new(Layout::new(dir.join("data"), dir.join("alpha")));
+        pilot.with_model(|m| m.alpha_ok = true);
+        let stop = |p: &Arc<Pilot>| p.handle(&Request { id: "2".into(), command: Command::Stop });
+        assert_eq!(start(&pilot), Ok(json!({})));
+        assert_eq!(stop(&pilot), Ok(json!({})));
+        // The sweep ends (an empty data folder: nothing to stop), so the
+        // stop's `stopping` becomes `stopped`, and a start is accepted.
+        pilot.cleanup();
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Stopped);
+        assert_eq!(start(&pilot), Ok(json!({})));
+        assert_eq!(pilot.model.lock().unwrap().start_gen, 2);
+        // The queued jobs, in order.
+        pilot.start_stack(Mode::Dev, 1);
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Starting, "start 1's job did nothing");
+        pilot.stop_stack_for(None, Some(1));
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Starting, "the stop left start 2 alone");
+        // A stop after start 2 is a stop of start 2.
+        pilot.with_model(|m| m.phase = Phase::Stopping);
+        pilot.stop_stack_for(None, Some(2));
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Stopped);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// While the sweep shows `stopping`, a start is accepted (and the
+    /// sweep's progress keeps it `starting`); a user's stop still refuses
+    /// one, as before.
+    #[test]
+    fn a_start_during_the_startup_sweep_is_accepted_and_a_users_stop_still_refuses_one() {
+        let dir = scratch("during");
+        let pilot = Pilot::new(Layout::new(dir.join("data"), dir.join("alpha")));
+        pilot.with_model(|m| {
+            m.alpha_ok = true;
+            m.sweeping = true;
+        });
+        pilot.sweep_progress("Stopping a dev stack that an earlier run left behind…");
+        assert_eq!(pilot.model.lock().unwrap().phase, Phase::Stopping);
+        assert_eq!(start(&pilot), Ok(json!({})));
+        pilot.sweep_progress("Stopping a stagenet stack that an earlier run left behind…");
+        {
+            let m = pilot.model.lock().unwrap();
+            assert_eq!(m.phase, Phase::Starting, "the sweep's progress keeps the start");
+            assert!(m.detail.starts_with("Stopping a stagenet stack"), "{}", m.detail);
+        }
+        // A second start is refused as for any start in progress.
+        assert_eq!(start(&pilot), Err("the stack is already running".into()));
+        // A user's stop (no sweep): `stopping` still refuses a start.
+        pilot.with_model(|m| {
+            m.sweeping = false;
+            m.phase = Phase::Stopping;
+        });
+        assert_eq!(start(&pilot), Err("the stack is stopping; start it again once it has stopped".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR1-1: the user quits (the backend's `shutdown`, or stdin ends) while
+    /// a start accepted during the startup sweep waits behind it. `exit()`
+    /// sets `cancel_start` and queues `Exit` behind that start; the start's
+    /// job must then not run. Before the fix it cleared the exit's cancel
+    /// and went on with the start (with an empty alpha folder it reached
+    /// the programs check; with real programs it would have started the
+    /// stack while the pilot exits). No worker thread, no port, no `ps`.
+    #[test]
+    fn vr1_a_start_queued_behind_the_sweep_does_not_run_after_the_exit() {
+        let dir = scratch("vr1-exit");
+        let pilot = Pilot::new(Layout::new(dir.join("data"), dir.join("alpha")));
+        pilot.with_model(|m| {
+            m.alpha_ok = true;
+            m.sweeping = true;
+        });
+        // The sweep found a stale stack: `stopping`; a start is accepted.
+        pilot.sweep_progress("Stopping a dev stack that an earlier run left behind…");
+        assert_eq!(start(&pilot), Ok(json!({})));
+        // `exit()` up to its `Job::Exit` (queued behind the start's job).
+        pilot.exiting.store(true, Ordering::SeqCst);
+        pilot.cancel_start.store(true, Ordering::SeqCst);
+        // The worker: the sweep ends, then the queued start, then the exit.
+        pilot.with_model(|m| m.sweeping = false);
+        pilot.start_stack(Mode::Dev, 1);
+        let (phase, detail) = {
+            let m = pilot.model.lock().unwrap();
+            (m.phase, m.detail.clone())
+        };
+        assert!(
+            pilot.cancel_start.load(Ordering::SeqCst),
+            "the queued start cleared the exit's cancel and ran on: phase {phase:?}, detail {detail:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// VR1-1 with the real stack worker and `exit()`: a stale dev command
+    /// (ignoring SIGTERM, so the sweep needs about a second for it) keeps
+    /// the startup sweep busy; a start is accepted during the sweep (R3-D1),
+    /// then the pilot exits (`shutdown`). The worker then runs the sweep's
+    /// end, the queued start, and only then the exit. The start must not
+    /// run: `start_stack` writes `alpha_ok` from the programs (false here),
+    /// so a flipped `alpha_ok` shows that it did. Needs `ps` (sandbox off);
+    /// no port.
+    #[test]
+    fn vr1_exit_during_the_sweep_with_a_start_queued_does_not_run_the_start() {
+        let dir = scratch("vr1-worker");
+        let layout = Layout::new(dir.join("data"), dir.join("alpha"));
+        let coord = layout.mode(Mode::Dev).coordinator_dir();
+        std::fs::create_dir_all(&coord).unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; while :; do sleep 0.1; done", "stale", "--data"])
+            .arg(&coord)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let _guard = Reap(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !crate::procs::ps_all().iter().any(|e| e.pid == pid && crate::procs::has_arg_pair(&e.args, "--data", &coord)) {
+            assert!(Instant::now() < deadline, "the stand-in does not show in ps");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let pilot = Pilot::new(layout);
+        pilot.with_model(|m| m.alpha_ok = true);
+        let (out, _writer) = crate::outbox::Outbox::start(Box::new(std::io::sink()), || json!({}), || {});
+        pilot.start(out);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pilot.model.lock().unwrap().phase != Phase::Stopping {
+            assert!(Instant::now() < deadline, "the sweep did not show stopping");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(start(&pilot), Ok(json!({})), "R3-D1: accepted during the sweep");
+        let t = Instant::now();
+        pilot.exit();
+        let m = pilot.model.lock().unwrap();
+        let (phase, alpha_ok) = (m.phase, m.alpha_ok);
+        drop(m);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(alpha_ok, "the queued start ran after exit() (alpha_ok rewritten; phase now {phase:?}; exit took {:.1} s)", t.elapsed().as_secs_f64());
+    }
+
+    /// VD-11: the installed app's missing or unsafe programs are named and
+    /// the user is told to reinstall; a developer's alpha folder keeps its
+    /// own text. Both the detail and the start's refusal.
+    #[test]
+    fn vd11_the_installed_app_says_to_reinstall_not_the_alpha_folder() {
+        let dir = scratch("vd11");
+        let res = dir.join("res");
+        std::fs::create_dir_all(&res).unwrap();
+        let layout = Layout::with_programs(dir.join("data"), res.clone(), crate::layout::Programs::in_resources(&res));
+        let pilot = Pilot::new(layout);
+        let detail = pilot.model.lock().unwrap().detail.clone();
+        assert!(detail.starts_with("Some of the app's own programs are missing or unsafe ("), "{detail}");
+        assert!(detail.contains("monerod") && detail.ends_with("; reinstall XMR Attestation (Alpha)."), "{detail}");
+        assert!(!detail.contains("alpha folder"), "{detail}");
+        let e = start(&pilot).unwrap_err();
+        assert!(e.starts_with("some of the app's own programs are missing or unsafe (") && e.ends_with("reinstall XMR Attestation (Alpha)"), "{e}");
+        let alpha = Pilot::new(Layout::new(dir.join("data2"), dir.join("alpha")));
+        assert_eq!(alpha.model.lock().unwrap().detail, "The alpha's programs are missing from the alpha folder.");
+        assert_eq!(start(&alpha), Err("the alpha's programs are missing from the alpha folder".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

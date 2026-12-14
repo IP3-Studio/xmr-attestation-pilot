@@ -15,6 +15,9 @@ members = [
     "crates/xmr-lez-client",
     "crates/xmr-lez-relayer",
     "crates/xmr-lez-admin",
+    # Phase G (design 3.6, D11): lez_standalone.py in Rust, with LEZ's
+    # local.json embedded.
+    "crates/xmr-lez-standalone",
 ]
 
 [workspace.package]

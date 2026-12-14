@@ -2,7 +2,7 @@ pragma ComponentBehavior: Bound
 
 import QtQuick
 
-// The payment link as a QR code, drawn from the pilot's matrix (reveal_payment's
+// A monero: link as a QR code (the payment link, or the funder's address), drawn from the pilot's matrix (reveal_payment's
 // qr.rows) with one Rectangle per dark run: no Canvas, no image provider and
 // no network, which a plugin view in Basecamp does not get.
 //
@@ -16,6 +16,9 @@ Rectangle {
     property var code: null
     // The most the code may take; it shrinks with the page.
     property real maximumSide: 240
+    // What a screen reader says: the payment link by default; the funder card
+    // names its address.
+    property string label: qsTr("QR code of the payment link")
 
     readonly property int size: code ? code.size : 0
     readonly property int quiet: 4
@@ -30,7 +33,7 @@ Rectangle {
     visible: size > 0
 
     Accessible.role: Accessible.Graphic
-    Accessible.name: qsTr("QR code of the payment link")
+    Accessible.name: qr.label
 
     Repeater {
         model: qr.code ? qr.code.runs : []

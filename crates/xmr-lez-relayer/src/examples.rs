@@ -54,6 +54,7 @@ fn print_examples() {
         min_threshold: 3,
         max_amount_atomic: 10_000_000_000_000,
         allowed_sets: vec![w.registry.observer_set_id()],
+        attest_program: P,
     });
     w.chain.put_record(C, pda::agr_seed(APP_ID, &AGREEMENT), &AgrRecord(Agreement {
         app_id: APP_ID.into(),
@@ -71,7 +72,7 @@ fn print_examples() {
     }));
     show("plan consume", &run(Command::Plan { op: PlanOp::Consume, package: pkg.clone(), action_reference: None }));
     let tx2 = [0x6b; 32];
-    let cmsg = ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: action };
+    let cmsg = ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: action, attest_program: P };
     let used = UsedRecord { statement_hash: hash, action_reference: action, consumed_at_lez_height: 44 };
     let act = ActRecord { app_id: APP_ID.into(), agreement_id: AGREEMENT, action_reference: action, beneficiary: [0xbf; 32], statement_hash: hash, completed_at_lez_height: 44 };
     w.wallet.push(&dry_run_text(None, 400_000), "", 0).push(&sent_text(&tx2), "", 0);

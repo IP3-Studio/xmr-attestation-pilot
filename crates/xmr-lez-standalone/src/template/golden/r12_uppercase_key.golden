@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r12_uppercase_key (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18856", "--genesis-key", "00346980052D24464B9669F2BD0CDEC4D441C3FF3B358FFCC9477A5247A096F84C", "--genesis-balance", "5"]
+== exit 1
+== stdout
+== stderr
+error: --genesis-key: expected a public account's initial key, the 66 lowercase hex digits `wallet account new public` prints after 'With initial key' (00, then 64 more)
+== tree
+== end

@@ -148,9 +148,7 @@ void PilotBridge::launch()
     auto* process = new QProcess();
     m_process = process;
     process->setProgram(m_options.paths.pilotBin);
-    process->setArguments({ QStringLiteral("serve"),
-                            QStringLiteral("--data"), m_options.dataDir,
-                            QStringLiteral("--alpha"), m_options.paths.alphaDir });
+    process->setArguments(pilotArguments(m_options.dataDir, m_options.paths));
     // Basecamp's working directory is wherever it was started from; the
     // pilot's is its own data folder.
     process->setWorkingDirectory(m_options.dataDir);
@@ -278,13 +276,13 @@ void PilotBridge::handleLine(const QByteArray& bytes)
                  qPrintable(line.problem), int(bytes.size()));
         if (!m_helloSeen)
             block(QStringLiteral("xmr-pilot did not start with its hello line, so this app cannot talk to it. "
-                                 "Rebuild xmr-pilot from the same alpha folder."));
+                                 "Reinstall XMR Attestation (Alpha); in a developer checkout, rebuild xmr-pilot and this app together."));
         return;
     }
     if (!m_helloSeen) {
         if (line.kind != PilotLine::Kind::Hello) {
             block(QStringLiteral("xmr-pilot did not start with its hello line, so this app cannot talk to it. "
-                                 "Rebuild xmr-pilot from the same alpha folder."));
+                                 "Reinstall XMR Attestation (Alpha); in a developer checkout, rebuild xmr-pilot and this app together."));
             return;
         }
         // The one log line of the hello: the standalone run checks the
@@ -294,12 +292,16 @@ void PilotBridge::handleLine(const QByteArray& bytes)
               line.fake ? ", fake" : "");
         if (line.protocol != kProtocol) {
             block(QStringLiteral("xmr-pilot speaks protocol %1 and this app speaks protocol %2. "
-                                 "Rebuild xmr-pilot and this app from the same alpha folder.")
+                                 "Reinstall XMR Attestation (Alpha); in a developer checkout, rebuild xmr-pilot and this app together.")
                       .arg(line.protocol).arg(kProtocol));
             return;
         }
         m_helloSeen = true;
         m_fake = line.fake;
+        // A new pilot holds no shown certificate: an earlier one's answer
+        // would be refused (pins.rs keeps them in its memory only).
+        clearNodePins();
+        m_requestedMode.clear();
         m_helloTimer.stop();
         m_phase = Phase::Running;
         const bool restarted = m_crashes > 0;
@@ -316,11 +318,26 @@ void PilotBridge::handleLine(const QByteArray& bytes)
         qWarning("xmr_attestation_alpha: ignored a second hello from xmr-pilot");
         return;
     case PilotLine::Kind::State:
-        setState(withFake(line.state));
+        takeState(line.state);
         return;
     case PilotLine::Kind::Notice:
         Q_EMIT notice(line.level, redactPaths(line.text, m_options.homeDir));
         return;
+    case PilotLine::Kind::NodePinMismatch: {
+        // R3-D3: kept for the view until the user answers. One question per
+        // mode, the newest (VR2-1): the pilot stops a start at its first
+        // mismatch and answers only what its latest start asked, so an older
+        // question (another node, an earlier start) is stale.
+        qInfo("xmr_attestation_alpha: xmr-pilot refused the certificate of the %s node %s (%s); asking the user",
+              qPrintable(line.pin.mode), qPrintable(line.pin.node), qPrintable(line.pin.host));
+        dropModeNodePins(line.pin.mode);
+        // Five nodes; a misbehaving pilot cannot grow the list without end.
+        if (m_nodePins.size() >= 16)
+            m_nodePins.removeFirst();
+        m_nodePins.append(line.pin);
+        publishState();
+        return;
+    }
     case PilotLine::Kind::Children:
         // Kept for the unload deadline; never forwarded to the view.
         m_childGroups = line.pgids;
@@ -355,7 +372,14 @@ void PilotBridge::handleReply(const PilotLine& line)
     // funder_details' carry a Monero address.
     if (pending.cmd == QLatin1String("status")) {
         if (!line.result.isEmpty())
-            setState(withFake(line.result));
+            takeState(line.result);
+    } else if (pending.cmd == QLatin1String("accept_node_pin")) {
+        // R3-D3: recorded by the pilot; its next start pins it. The node
+        // travels in the pending entry's agreementId (acceptNodePin).
+        dropNodePin(pending.agreementId);
+        Q_EMIT notice(QStringLiteral("info"),
+                      QStringLiteral("The new certificate of the stagenet node %1 is trusted now. "
+                                     "Start the stack again: the next start pins it.").arg(pending.agreementId));
     } else if (pending.cmd == QLatin1String("reveal_payment")
                || pending.cmd == QLatin1String("funder_details")) {
         // Straight to the view's open panel: never stored here, never logged.
@@ -372,6 +396,18 @@ void PilotBridge::command(const QString& cmd, const QJsonObject& fields, const Q
         refuse(cmd, agreementId, QStringLiteral("xmr-pilot is not running, so nothing was sent."));
         return;
     }
+    // VR2-1: a start asks every node again, so the questions of the mode it
+    // starts are moot; a mismatch of this start comes back as a new one. The
+    // mode is the pilot's, or the one a set_mode sent before it asks for.
+    if (cmd == QLatin1String("set_mode")) {
+        m_requestedMode = fields.value(QLatin1String("mode")).toString();
+    } else if (cmd == QLatin1String("start")) {
+        bool changed = dropModeNodePins(m_pilotState.value(QLatin1String("mode")).toString());
+        if (!m_requestedMode.isEmpty())
+            changed = dropModeNodePins(m_requestedMode) || changed;
+        if (changed)
+            publishState();
+    }
     const QString id = nextId();
     m_pending.insert(id, Pending { cmd, agreementId });
     m_process->write(encodeCommand(id, cmd, fields));
@@ -387,8 +423,33 @@ void PilotBridge::command(const QString& cmd, const QJsonObject& fields, const Q
     });
 }
 
+void PilotBridge::acceptNodePin(const QString& node, const QString& fingerprint)
+{
+    // Only exactly a certificate the pilot showed (R3-D3); the pilot checks
+    // the same again (pins.rs accept).
+    bool shown = false;
+    for (const NodePin& pin : m_nodePins) {
+        if (pin.node == node && pin.got == fingerprint)
+            shown = true;
+    }
+    if (!isNodeName(node) || !isFingerprint(fingerprint) || !shown) {
+        Q_EMIT notice(QStringLiteral("error"),
+                      QStringLiteral("That is not a node certificate the app is asking about, so nothing was sent. "
+                                     "Start the stack again to see the node's certificate."));
+        return;
+    }
+    qInfo("xmr_attestation_alpha: the user trusts the new certificate of the node %s", qPrintable(node));
+    command(QStringLiteral("accept_node_pin"),
+            { { QStringLiteral("node"), node }, { QStringLiteral("fingerprint"), fingerprint } }, node);
+}
+
 void PilotBridge::refuse(const QString& cmd, const QString& agreementId, const QString& text)
 {
+    // An unanswered or refused accept_node_pin (the pilot stopped, forgot
+    // the certificate, or saw another): the question goes; the next start
+    // shows the certificate again if it still differs.
+    if (cmd == QLatin1String("accept_node_pin"))
+        dropNodePin(agreementId);
     if (cmd == QLatin1String("status") || cmd == QLatin1String("shutdown"))
         return;
     if (cmd == QLatin1String("reveal_payment") || cmd == QLatin1String("funder_details")) {
@@ -466,6 +527,11 @@ void PilotBridge::processGone()
     m_crashReason.clear();
     setRunning(false);
     // No supervisor, no state: a stale "running" stack must not stay on screen.
+    // Its shown certificates went with it (pins.rs keeps them in memory).
+    m_havePilotState = false;
+    m_pilotState = QJsonObject();
+    m_nodePins.clear();
+    m_requestedMode.clear();
     setState(QString());
     failPending(QStringLiteral("xmr-pilot stopped before it answered."));
 }
@@ -495,6 +561,9 @@ void PilotBridge::block(const QString& why)
     m_recheckTimer.stop();
     m_stableTimer.stop();
     setRunning(false);
+    m_havePilotState = false;
+    m_pilotState = QJsonObject();
+    m_nodePins.clear();
     setState(QString());
     failPending(why);
     setError(why);
@@ -706,6 +775,62 @@ QString PilotBridge::withFake(const QJsonObject& state) const
     QJsonObject copy = state;
     copy.insert(QStringLiteral("fake"), true);
     return compact(copy);
+}
+
+void PilotBridge::takeState(const QJsonObject& state)
+{
+    m_pilotState = state;
+    m_havePilotState = true;
+    // A running stack of a mode passed every node's check at its start: its
+    // mode's questions are moot (the pilot pins before any node is used).
+    const QString mode = state.value(QLatin1String("mode")).toString();
+    const QString phase = state.value(QLatin1String("stack")).toObject().value(QLatin1String("phase")).toString();
+    if (phase == QLatin1String("running"))
+        dropModeNodePins(mode);
+    // The pilot's state now names the mode a set_mode asked for.
+    if (mode == m_requestedMode)
+        m_requestedMode.clear();
+    publishState();
+}
+
+bool PilotBridge::dropModeNodePins(const QString& mode)
+{
+    bool dropped = false;
+    for (int i = m_nodePins.size() - 1; i >= 0; --i) {
+        if (m_nodePins.at(i).mode == mode) {
+            m_nodePins.removeAt(i);
+            dropped = true;
+        }
+    }
+    return dropped;
+}
+
+void PilotBridge::publishState()
+{
+    if (!m_havePilotState)
+        return;
+    setState(withNodePins(withFake(m_pilotState), m_nodePins));
+}
+
+void PilotBridge::dropNodePin(const QString& node)
+{
+    bool dropped = false;
+    for (int i = m_nodePins.size() - 1; i >= 0; --i) {
+        if (m_nodePins.at(i).node == node) {
+            m_nodePins.removeAt(i);
+            dropped = true;
+        }
+    }
+    if (dropped)
+        publishState();
+}
+
+void PilotBridge::clearNodePins()
+{
+    if (m_nodePins.isEmpty())
+        return;
+    m_nodePins.clear();
+    publishState();
 }
 
 QString PilotBridge::nextId()

@@ -3,3 +3,5 @@
 import "./alpha-tests.mjs";
 import "./lez-view-tests.mjs";
 import "./disclaimer-tests.mjs";
+import "./phase-g-view-tests.mjs";
+import "./round3-view-tests.mjs";

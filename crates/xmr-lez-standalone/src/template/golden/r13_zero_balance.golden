@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r13_zero_balance (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18856", "--genesis-key", "00346980052d24464b9669f2bd0cdec4d441c3ff3b358ffcc9477a5247a096f84c", "--genesis-balance", "0"]
+== exit 1
+== stdout
+== stderr
+error: --genesis-balance: expected 1 to 18446744073709551615 (a genesis supply is a u64 bridge deposit)
+== tree
+== end

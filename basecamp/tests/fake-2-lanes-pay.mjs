@@ -10,10 +10,14 @@
 // environment of nix run itself:
 //
 //   export LOGOS_BASECAMP=github:logos-co/logos-basecamp/0.4.0 \
-//     XMR_ALPHA_DIR=<folder of exit-1 stand-ins> \
-//     XMR_PILOT_BIN=<alpha>/basecamp/fake-pilot/xmr-pilot-fake \
-//     XMR_FAKE_CONTROL=<scratch>/control.json
+//     XMR_PILOT_BIN=<repo>/basecamp/fake-pilot/xmr-pilot-fake \
+//     XMR_FAKE_CONTROL=<scratch>/control.json \
+//     QML_INSPECTOR_PORT=<a free port of your block>
+//   unset XMR_ALPHA_DIR XMR_PILOT_PROGRAMS XMR_LEZ_BIN_DIR
 //   nix run .#ui-tests -- --user-dir <scratch>/ud --width 1600 --height 900
+//
+// 0.2.0 (phase G, U01): stagenet's first Start sets up the install's own
+// chain (the fake walks the 8 steps), then SEQUENCER OK as before.
 //
 // The file skips itself unless state says "fake": true. It needs a fresh
 // profile (the harness gives each file one) and a control file that is absent
@@ -360,7 +364,7 @@ fakeTest("0.25 (default): the lane through Consume, green only on readback; two 
   const acc = await text(app, `${A}.accepted`);
   expect(await shown(app, `${A}.prechecked`) && await shown(app, `${A}.accepted`), "both lines shown");
   expect((await idOf(app, `${A}.prechecked`)) !== (await idOf(app, `${A}.accepted`)), "one item for both lines");
-  expect(pre.startsWith("Pre-checked here: 3 observer approvals verified on this Mac"), `pre-checked line: ${pre}`);
+  expect(pre.startsWith("Pre-checked here: 3 observer approvals verified on this computer"), `pre-checked line: ${pre}`);
   expect(/^Accepted by LEZ in block \d+/.test(acc), `accepted line: ${acc}`);
   expect(!pre.includes("Accepted by LEZ") && !acc.includes("Pre-checked"), "the lines are mixed");
   console.log("    line 1:", pre);

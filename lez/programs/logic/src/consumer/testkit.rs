@@ -17,12 +17,17 @@ use xmr_lez_wire::{AttestMsg, ConsumerMsg, Record};
 use crate::common::{self, ConsumerParams, ExitCode, Outcome};
 use crate::sim::{fixture, pda_actor, Receipt, Sim, SimError, Tx};
 
-/// P's address as compiled into C (design 2.5).
+/// P's address: the one the fixtures' `SetConfig` stores in `CFG` and the
+/// fixtures' `Consume` names (ABI v2, B1). It is also P's header account, so
+/// P's admin grant is `Actor(P, P)`.
 pub const P: [u8; 32] = [0x50; 32];
-/// C's address.
+/// C's address, which is also C's header account: C's admin (A1).
 pub const C: [u8; 32] = [0x43; 32];
 /// Another program, e.g. a second instance of P that C must not trust.
 pub const OTHER: [u8; 32] = [0x99; 32];
+/// The deployment's admin account. It was the admin compiled into the v1
+/// programs; in ABI v2 it only pays for admin transactions, and its grant
+/// `Actor(ADMIN, C)` is refused (`NotAdmin`). Kept for those refusals.
 pub const ADMIN: [u8; 32] = [0xAD; 32];
 /// Somebody who is not the admin.
 pub const MALLORY: [u8; 32] = [0x66; 32];
@@ -37,7 +42,7 @@ pub const AMOUNT: u64 = 1_000_000_000_000;
 pub const CAP: u64 = 10_000_000_000_000;
 pub const NOT_AFTER: u64 = 100;
 
-pub const PARAMS: ConsumerParams = ConsumerParams { admin: ADMIN, attest_program: P, policy: Policy::StageA };
+pub const PARAMS: ConsumerParams = ConsumerParams { policy: Policy::StageA };
 
 /// C's handler with [`PARAMS`].
 pub fn c(input: &ReceiveInput) -> Outcome {
@@ -101,9 +106,9 @@ pub fn agreement(statement: &Statement, created_at: u64) -> Agreement {
     }
 }
 
-/// `CFG` for [`APP_ID`]: minimum 3, cap 10 XMR, [`SET`] allowed.
+/// `CFG` for [`APP_ID`]: minimum 3, cap 10 XMR, [`SET`] allowed, bound to [`P`].
 pub fn cfg(paused: bool) -> CfgRecord {
-    CfgRecord { app_id: APP_ID.to_string(), paused, min_threshold: 3, max_amount_atomic: CAP, allowed_sets: vec![SET] }
+    CfgRecord { app_id: APP_ID.to_string(), paused, min_threshold: 3, max_amount_atomic: CAP, allowed_sets: vec![SET], attest_program: P }
 }
 
 /// P's `VP` for `statement`, 3-of-n, published at `published_at`.
@@ -121,7 +126,7 @@ pub fn vp(statement: &Statement, published_at: u64) -> VpRecord {
     }
 }
 
-/// `USED-pending` as C6 stages it.
+/// `USED-pending` as C6 stages it for a `Consume` that names [`P`].
 pub fn pending(statement: &Statement) -> UsedPending {
     UsedPending {
         stage: USED_STAGE_CONFIG,
@@ -131,6 +136,7 @@ pub fn pending(statement: &Statement) -> UsedPending {
         min_threshold: 0,
         created_at_lez_height: 0,
         beneficiary: [0; 32],
+        attest_program: P,
     }
 }
 
@@ -149,10 +155,15 @@ pub fn act_actor(s: &Statement) -> Actor {
     pda_actor(&C, &pda::act_seed(&s.app_id, &s.agreement_id))
 }
 pub fn vp_actor(s: &Statement) -> Actor {
-    pda_actor(&P, &pda::vp_seed(&s.app_id, &s.agreement_id))
+    vp_actor_of(&P, s)
 }
+/// `program`'s `VP` actor for the statement's keys.
+pub fn vp_actor_of(program: &[u8; 32], s: &Statement) -> Actor {
+    pda_actor(program, &pda::vp_seed(&s.app_id, &s.agreement_id))
+}
+/// C's admin grant in ABI v2 (A1): C's own header, `Actor(C, C)`.
 pub fn admin_grant() -> Actor {
-    Actor::new(AccountId::new(ADMIN), AccountId::new(C))
+    Actor::new(AccountId::new(C), AccountId::new(C))
 }
 
 /// A delivery to C.
@@ -169,8 +180,14 @@ pub fn admin_input(receiver: Actor, pre_state: Vec<u8>, message: Vec<u8>) -> Rec
 
 // --------------------------------------------------------------- messages
 
+/// `Consume` naming [`P`].
 pub fn consume_msg(statement: &Statement, action_reference: [u8; 32]) -> Vec<u8> {
-    ConsumerMsg::Consume { statement: bytes(statement), action_reference }.encode()
+    consume_msg_with(statement, action_reference, P)
+}
+
+/// `Consume` naming `attest_program` (B1).
+pub fn consume_msg_with(statement: &Statement, action_reference: [u8; 32], attest_program: [u8; 32]) -> Vec<u8> {
+    ConsumerMsg::Consume { statement: bytes(statement), action_reference, attest_program }.encode()
 }
 
 pub fn create_msg(a: &Agreement) -> Vec<u8> {
@@ -190,8 +207,20 @@ pub fn create_msg(a: &Agreement) -> Vec<u8> {
     .encode()
 }
 
+/// `SetConfig` naming [`P`].
 pub fn set_config_msg(app_id: &str, min_threshold: u8, max_amount_atomic: u64, allowed_sets: Vec<[u8; 32]>) -> Vec<u8> {
-    ConsumerMsg::SetConfig { app_id: app_id.to_string(), min_threshold, max_amount_atomic, allowed_sets }.encode()
+    set_config_msg_with(app_id, min_threshold, max_amount_atomic, allowed_sets, P)
+}
+
+/// `SetConfig` naming `attest_program` (B1).
+pub fn set_config_msg_with(
+    app_id: &str,
+    min_threshold: u8,
+    max_amount_atomic: u64,
+    allowed_sets: Vec<[u8; 32]>,
+    attest_program: [u8; 32],
+) -> Vec<u8> {
+    ConsumerMsg::SetConfig { app_id: app_id.to_string(), min_threshold, max_amount_atomic, allowed_sets, attest_program }.encode()
 }
 
 pub fn set_paused_msg(app_id: &str, paused: bool) -> Vec<u8> {
@@ -207,11 +236,17 @@ pub fn block_msg(app_id: &str, agreement_id: [u8; 32]) -> Vec<u8> {
 /// `Consume`: root `pda:<used_seed>`; `pda:<cfg_seed>`, `pda:<agr_seed>`,
 /// `pda:<P>/<vp_seed>@<P>`, `pda:<act_seed>`, the clock; nobody signs.
 pub fn consume_tx(statement: &Statement, action_reference: [u8; 32]) -> Tx {
+    consume_tx_with(statement, action_reference, P)
+}
+
+/// The same, naming `attest_program` in the message and declaring
+/// `pda:<attest_program>/<vp_seed>@<attest_program>` (B1).
+pub fn consume_tx_with(statement: &Statement, action_reference: [u8; 32], attest_program: [u8; 32]) -> Tx {
     let (app, id) = (statement.app_id.as_str(), &statement.agreement_id);
-    Tx::root_pda(&C, &pda::used_seed(app, id), consume_msg(statement, action_reference))
+    Tx::root_pda(&C, &pda::used_seed(app, id), consume_msg_with(statement, action_reference, attest_program))
         .pda(&C, &pda::cfg_seed(app))
         .pda(&C, &pda::agr_seed(app, id))
-        .pda(&P, &pda::vp_seed(app, id))
+        .pda(&attest_program, &pda::vp_seed(app, id))
         .pda(&C, &pda::act_seed(app, id))
         .clock()
 }
@@ -221,23 +256,36 @@ pub fn consume(statement: &Statement) -> Tx {
     consume_tx(statement, pda::action_reference(&statement.agreement_id))
 }
 
-/// `SetConfig` / `SetPaused`: root `pda:<cfg_seed>`, `<ADMIN>@<C>:sign`.
+/// `SetConfig` / `SetPaused`: root `pda:<cfg_seed>`, `<C>@<C>:sign` (C's
+/// header signs, A1; the admin account pays, which the simulator ignores).
 pub fn set_config_tx(app_id: &str, min_threshold: u8, max_amount_atomic: u64, allowed_sets: Vec<[u8; 32]>) -> Tx {
-    Tx::root_pda(&C, &pda::cfg_seed(app_id), set_config_msg(app_id, min_threshold, max_amount_atomic, allowed_sets)).admin(&ADMIN, &C)
+    set_config_tx_with(app_id, min_threshold, max_amount_atomic, allowed_sets, P)
+}
+
+/// `SetConfig` naming `attest_program` (B1).
+pub fn set_config_tx_with(
+    app_id: &str,
+    min_threshold: u8,
+    max_amount_atomic: u64,
+    allowed_sets: Vec<[u8; 32]>,
+    attest_program: [u8; 32],
+) -> Tx {
+    let msg = set_config_msg_with(app_id, min_threshold, max_amount_atomic, allowed_sets, attest_program);
+    Tx::root_pda(&C, &pda::cfg_seed(app_id), msg).admin(&C, &C)
 }
 
 pub fn set_paused_tx(app_id: &str, paused: bool) -> Tx {
-    Tx::root_pda(&C, &pda::cfg_seed(app_id), set_paused_msg(app_id, paused)).admin(&ADMIN, &C)
+    Tx::root_pda(&C, &pda::cfg_seed(app_id), set_paused_msg(app_id, paused)).admin(&C, &C)
 }
 
-/// `CreateAgreement`: root `pda:<agr_seed>`, the clock, `<ADMIN>@<C>:sign`.
+/// `CreateAgreement`: root `pda:<agr_seed>`, the clock, `<C>@<C>:sign`.
 pub fn create_tx(a: &Agreement) -> Tx {
-    Tx::root_pda(&C, &pda::agr_seed(&a.app_id, &a.agreement_id), create_msg(a)).clock().admin(&ADMIN, &C)
+    Tx::root_pda(&C, &pda::agr_seed(&a.app_id, &a.agreement_id), create_msg(a)).clock().admin(&C, &C)
 }
 
-/// `BlockAgreement`: root `pda:<used_seed>`, `<ADMIN>@<C>:sign`.
+/// `BlockAgreement`: root `pda:<used_seed>`, `<C>@<C>:sign`.
 pub fn block_tx(app_id: &str, agreement_id: [u8; 32]) -> Tx {
-    Tx::root_pda(&C, &pda::used_seed(app_id, &agreement_id), block_msg(app_id, agreement_id)).admin(&ADMIN, &C)
+    Tx::root_pda(&C, &pda::used_seed(app_id, &agreement_id), block_msg(app_id, agreement_id)).admin(&C, &C)
 }
 
 /// The same transaction signed by someone else in place of the admin.

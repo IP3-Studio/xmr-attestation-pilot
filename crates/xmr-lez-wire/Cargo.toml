@@ -1,7 +1,7 @@
 [package]
 name = "xmr-lez-wire"
 version = "0.1.0"
-description = "Seeds, PDAs, Borsh records and messages, exit codes and LEZ ids for the XMR attestation pilot's LEZ programs (spec/LEZ-PROGRAMS-v1-alpha.md sections 2-4)"
+description = "Seeds, PDAs, Borsh records and messages, exit codes and LEZ ids for the XMR attestation pilot's LEZ programs (spec/LEZ-PROGRAMS-v1-alpha.md sections 2-4, v2 layouts)"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

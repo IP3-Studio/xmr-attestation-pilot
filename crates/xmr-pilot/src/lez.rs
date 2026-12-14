@@ -65,15 +65,52 @@ pub fn block_interval(mode: Mode) -> Duration {
     }
 }
 
-/// A relayer or admin command's limit: `(wait_blocks + 10) × block interval
-/// + 60 s`.
+/// A relayer or admin command's limit with the mode's own block interval:
+/// `(wait_blocks + 10) × block interval + 60 s`.
 pub fn tool_timeout(mode: Mode) -> Duration {
-    let blocks = u64::from(wait_blocks(mode).unwrap_or(DEFAULT_WAIT_BLOCKS)) + 10;
-    block_interval(mode) * u32::try_from(blocks).unwrap_or(u32::MAX) + Duration::from_secs(60)
+    tool_timeout_at(wait_blocks(mode), block_interval(mode))
 }
 
-/// `xmr-lez-admin build-programs` gets 20 minutes.
-pub const BUILD_PROGRAMS_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+/// A command's limit on a chain whose blocks come every `interval`:
+/// `(wait_blocks + 10) × interval + 60 s`, the tools' default wait (60
+/// blocks) when `wait_blocks` is `None`. Review-feasibility L3 (X02): LEZ
+/// setup takes the interval from the deployment itself
+/// ([`block_interval_of`]), so a 15 s chain never runs on dev's 2 s limits.
+pub fn tool_timeout_at(wait_blocks: Option<u32>, interval: Duration) -> Duration {
+    let blocks = wait_blocks.unwrap_or(DEFAULT_WAIT_BLOCKS).saturating_add(10);
+    interval.saturating_mul(blocks).saturating_add(Duration::from_secs(60))
+}
+
+/// The longest block interval the pilot accepts from a deployment file.
+pub const MAX_BLOCK_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// `--block-interval`'s form as `deployment.json` records it: digits and a
+/// unit, `ms`, `s` or `m` (`"2s"`, `"15s"`, `"500ms"`); between 1 ms and
+/// [`MAX_BLOCK_INTERVAL`]. Anything else is `None`.
+pub fn parse_interval(text: &str) -> Option<Duration> {
+    let split = text.find(|c: char| !c.is_ascii_digit())?;
+    let (digits, unit) = text.split_at(split);
+    if digits.is_empty() || digits.len() > 9 {
+        return None;
+    }
+    let n: u64 = digits.parse().ok()?;
+    let d = match unit {
+        "ms" => Duration::from_millis(n),
+        "s" => Duration::from_secs(n),
+        "m" => Duration::from_secs(n.checked_mul(60)?),
+        _ => return None,
+    };
+    (d >= Duration::from_millis(1) && d <= MAX_BLOCK_INTERVAL).then_some(d)
+}
+
+/// The block interval a LEZ deployment recorded at `init`
+/// (`<dep_dir>/deployment.json`, `"block_interval"`); `None` when the file,
+/// the field or its form cannot be read.
+pub fn block_interval_of(dep_dir: &Path) -> Option<Duration> {
+    let text = fs::read_to_string(dep_dir.join("deployment.json")).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    parse_interval(v["block_interval"].as_str()?)
+}
 
 /// How often an exit-1 `error` run is tried in all before the step gives up
 /// (`APP` section 4: "at most 3 times").
@@ -180,9 +217,13 @@ pub enum Tool {
 /// The relayer's environment: `PATH`, `HOME` (its wallet driver reads it)
 /// and `TMPDIR`.
 pub const RELAYER_ENV: [&str; 3] = ["PATH", "HOME", "TMPDIR"];
-/// The admin tool's: those, `CARGO_HOME` for `build-programs`, and its own
-/// `XMR_ALPHA_DIR` and `LEZ_BIN_DIR`.
-pub const ADMIN_ENV: [&str; 6] = ["PATH", "HOME", "TMPDIR", "CARGO_HOME", "XMR_ALPHA_DIR", "LEZ_BIN_DIR"];
+/// The admin tool's: the same three (X02, design 2.3, 3.6 and 5.1 section
+/// 2). With `install-programs` there is no guest build, so no
+/// `CARGO_HOME`; the pilot's chains are app kinds with `--root`, so no
+/// `XMR_ALPHA_DIR`; and each chain runs from the binaries `init
+/// --copy-binaries` recorded, so no `LEZ_BIN_DIR` that could point a
+/// command elsewhere (D12).
+pub const ADMIN_ENV: [&str; 3] = ["PATH", "HOME", "TMPDIR"];
 
 impl Tool {
     pub fn program_name(self) -> &'static str {
@@ -1295,7 +1336,7 @@ mod tests {
             }
             if *file == "stagenet-publish-published.json" {
                 assert_eq!(step.fee, dec(&j["fee"]["fee_base"]));
-                assert_eq!(step.shown_as, "accepted by LEZ (one sequencer on this Mac), block 43");
+                assert_eq!(step.shown_as, "accepted by LEZ (one sequencer on this computer), block 43");
             }
             if file.contains("AlreadyPublished") {
                 assert!(d.pause_trigger && d.alert.is_some(), "{file}");
@@ -1438,7 +1479,7 @@ mod tests {
         let d = apply_status(&mut lez, &reply, Some(&vp_hash));
         assert!(!d.kept && !d.foreign_record && d.alert.is_none());
         assert_eq!((lez.publish.stage, lez.publish.block, lez.publish.can_send), (LezStage::Published, Some(43), false));
-        assert_eq!(lez.publish.shown_as, "accepted by LEZ (one sequencer on this Mac), block 43");
+        assert_eq!(lez.publish.shown_as, "accepted by LEZ (one sequencer on this computer), block 43");
         assert_eq!(lez.consume.stage, LezStage::NotSubmitted);
         assert_eq!(lez.read_at_height, dec(&j["height"]));
 
@@ -1525,6 +1566,25 @@ mod tests {
     fn timeouts_and_command_lines() {
         assert_eq!(tool_timeout(Mode::Dev), Duration::from_secs(70 * 2 + 60));
         assert_eq!(tool_timeout(Mode::Stagenet), Duration::from_secs(30 * 15 + 60));
+        // X02, review-feasibility L3: from the deployment's own interval.
+        assert_eq!(tool_timeout_at(None, Duration::from_secs(15)), Duration::from_secs(70 * 15 + 60));
+        assert_eq!(tool_timeout_at(None, Duration::from_secs(2)), Duration::from_secs(70 * 2 + 60));
+        assert_eq!(tool_timeout_at(Some(20), Duration::from_millis(500)), Duration::from_secs(15 + 60));
+        // Saturates instead of overflowing.
+        assert!(tool_timeout_at(Some(u32::MAX), MAX_BLOCK_INTERVAL) > Duration::from_secs(u64::from(u32::MAX)));
+        for (text, want) in [("2s", Some(2_000)), ("15s", Some(15_000)), ("500ms", Some(500)), ("1m", Some(60_000)), ("3600s", Some(3_600_000))] {
+            assert_eq!(parse_interval(text).map(|d| d.as_millis()), want, "{text}");
+        }
+        for bad in ["", "s", "15", "15 s", "-2s", "2h", "0s", "0ms", "3601s", "61m", "1.5s", "1234567890s", "2S"] {
+            assert_eq!(parse_interval(bad), None, "{bad}");
+        }
+        let d = scratch("interval");
+        assert_eq!(block_interval_of(&d), None, "no file");
+        fs::write(d.join("deployment.json"), r#"{"block_interval": "15s"}"#).unwrap();
+        assert_eq!(block_interval_of(&d), Some(Duration::from_secs(15)));
+        fs::write(d.join("deployment.json"), r#"{"block_interval": 15}"#).unwrap();
+        assert_eq!(block_interval_of(&d), None, "not the recorded form");
+        let _ = fs::remove_dir_all(&d);
         let a = relayer_publish_args(Path::new("/d e/run/lez/stagenet"), Path::new("/c/a.json"), Mode::Stagenet);
         let s: Vec<String> = a.iter().map(|x| x.to_string_lossy().into_owned()).collect();
         assert_eq!(s, ["--deployment", "/d e/run/lez/stagenet", "--wait-blocks", "20", "publish", "--package", "/c/a.json"]);
@@ -1628,9 +1688,12 @@ mod tests {
         c2.stderr_log = None;
         assert_eq!(run(&c2).unwrap().exit, Some(0));
         // Setting a variable the tool may not get is refused.
-        let mut env = ToolEnv::new(Tool::Admin, [("PATH", "/usr/bin")]);
-        assert!(env.set("CARGO_HOME", "/c").is_ok());
-        assert!(env.set("XMR_FAKE_PILOT", "1").is_err());
+        let mut env = ToolEnv::new(Tool::Admin, [("PATH", "/usr/bin"), ("CARGO_HOME", "/c"), ("XMR_ALPHA_DIR", "/a"), ("LEZ_BIN_DIR", "/l")]);
+        assert_eq!(env.vars().keys().map(String::as_str).collect::<Vec<_>>(), ["PATH"], "X02: the admin tool gets no cargo, alpha or bin folder");
+        assert!(env.set("HOME", "/h").is_ok());
+        for k in ["CARGO_HOME", "XMR_ALPHA_DIR", "LEZ_BIN_DIR", "XMR_FAKE_PILOT"] {
+            assert!(env.set(k, "1").is_err(), "{k}");
+        }
         env.path_first(Path::new("/cargo/bin"));
         assert_eq!(env.vars()["PATH"], "/cargo/bin:/usr/bin");
         let _ = fs::remove_dir_all(&dir);

@@ -10,8 +10,9 @@ mod params {
     include!(concat!(env!("OUT_DIR"), "/params.rs"));
 }
 
-const PARAMS: ConsumerParams =
-    ConsumerParams { admin: params::ADMIN, attest_program: params::ATTEST_PROGRAM, policy: params::POLICY };
+// ABI v2: the policy only; C's admin is its own header account (A1), and
+// P's address comes from each app's `CFG` (B1).
+const PARAMS: ConsumerParams = ConsumerParams { policy: params::POLICY };
 
 fn handle(input: &ReceiveInput) -> Response {
     // Keeps the parameter mark in the binary (guest/build.rs; review-programs M-1).

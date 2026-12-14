@@ -2,6 +2,7 @@
 ATT-001, ATT-003, ATT-005, ATT-010, ATT-011, CON-001, CON-002, CON-003, CON-004."""
 import math
 import os
+import re
 
 from . import common as cm
 from . import ref
@@ -33,25 +34,56 @@ def _consume_ok(ctx, rec, pk, what="consume"):
 
 # ------------------------------------------------------------------ DEP-1, DEP-5
 
+EXPECTED_IMAGES_RS = os.path.join(ref.ALPHA, "crates", "xmr-lez-admin", "src", "expected_images.rs")
+PUBLISHED_IDS = ["7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain", "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh"]
+
+
+def expected_image_ids(policy):
+    """{attest, consumer: image id} from expected_images.rs (the only trusted source, P05), read as text."""
+    text = open(EXPECTED_IMAGES_RS).read()
+    out = {}
+    for prog, name in (("attest", "XMR_ATTEST"), ("consumer", "XMR_CONSUMER")):
+        const = f"{policy.upper().replace('-', '_')}_{name}"
+        m = re.search(r"pub const " + const + r": ExpectedImage = ExpectedImage \{[^}]*?image_id: \"([0-9a-f]{64})\"", text, re.S)
+        out[prog] = m.group(1) if m else None
+    return out
+
+
 def dep_1(ctx, rec):
     s = ctx.setup
     init, build, deploy = s["init"], s["build"], s["deploy"]
     rec.check("genesis supply to the admin (A12)", "30000000000000", init.get("genesis_supply", {}).get("balance"))
     rec.check("blocks produced after setup", True, ctx.height() > s["init_height"], heights=[s["init_height"], ctx.height()])
+    rec.check("deployment.json programs_abi", "v2", ctx.dep.get("programs_abi"))
+    bp = build.get("programs") or {}
+    rec.check("install-programs: source prebuilt, ABI v2", ["prebuilt", "v2"], [bp.get("source"), bp.get("programs_abi")])
+    policy = ctx.dep.get("policy") or init.get("policy")
+    want_ids = expected_image_ids(policy)
+    rec.note("expected_image_ids", {"policy": policy, **want_ids})
     headers = {"attest": init["accounts"]["attest_header"], "consumer": init["accounts"]["consumer_header"]}
-    rec.check("C compiled with P's header id", headers["attest"], build.get("attest_program"))
+    # B1 (v2): C is not compiled with P; CFG names P once, written by consumer-config after it read P's header.
+    cfg = ctx.record(ctx.C, cm.cfg_seed(ctx.app_id)) or {}
+    rec.check("CFG tag 0x27 (v2)", 0x27, cfg.get("tag"))
+    rec.check("CFG.attest_program = P's header id (B1)", headers["attest"], cfg.get("attest_program"))
     for prog in ("attest", "consumer"):
         b, d = build["programs"][prog], deploy["programs"][prog]
         want = math.ceil(int(b["user_elf_bytes"]) / SEGMENT_BYTES)
-        rec.check(f"{prog}: build segment_count", want, b["segments"])
+        rec.check(f"{prog}: installed segment_count", want, b["segments"])
         rec.check(f"{prog}: deployed to exactly segment_count segment accounts", want, len(d["segments"]))
         rec.check(f"{prog}: header id as precomputed at init", headers[prog], d["header_account"])
         hdr = ctx.header(headers[prog])
         rec.note(f"{prog}_header_readback", hdr)
         rec.check(f"{prog}: header immutable (independent readback)", True, (hdr or {}).get("immutable"))
-        rec.check(f"{prog}: header image id = built image id", b["image_id"], (hdr or {}).get("image_id"))
+        rec.check(f"{prog}: installed image id = expected_images.rs ({policy})", want_ids[prog], b["image_id"])
+        rec.check(f"{prog}: header image id = expected_images.rs ({policy})", want_ids[prog], (hdr or {}).get("image_id"))
         rec.check(f"{prog}: header first segment", d["segments"][0], (hdr or {}).get("program_first_segment"))
         rec.check(f"{prog}: tool's readback immutable", True, d.get("header", {}).get("immutable"))
+    recs = (s.get("show_before_unpause") or {}).get("records") or {}
+    shown = recs.get("headers") or {}
+    rec.check("show: headers verified", True, shown.get("verified"), headers=shown)
+    rec.check("show: expected image ids = expected_images.rs", want_ids, shown.get("expected_image_ids"))
+    rec.check("show: CFG's P is this deployment's P", [headers["attest"], True],
+              [(recs.get("cfg_attest_program") or {}).get("attest_program"), (recs.get("cfg_attest_program") or {}).get("is_this_deployments_p")])
     for prog, pid, sd in (("attest", ctx.P, cm.app_seed(ctx.app_id)), ("consumer", ctx.C, cm.cfg_seed(ctx.app_id))):
         dr = ctx.dry_run(Call(pid, cm.msg_read(), cm.seed_arg(sd), []), label=f"dry run root Read ({prog})")
         rec.note(f"{prog}_root_read", dr)
@@ -59,21 +91,33 @@ def dep_1(ctx, rec):
 
 
 def dep_5(ctx, rec):
+    """The sweep at init. On the Nix LEZ (patch 0001) the published test accounts are absent: both read
+    0 and nonce 0, nothing is imported or sent (A03). On LEZ as released: swept to a residue below a fee."""
     sweep = ctx.setup["init"].get("published_test_accounts_sweep") or {}
     rec.check("sweep complete", True, sweep.get("complete"))
     dep_sweep = ctx.dep.get("published_test_accounts_sweep") or {}
     residues = dep_sweep.get("residues") or {}
-    ids = ["7VDm7YRPvimbZgCzuFqCGf6RwPsTV3XY5W9DzT71oain", "6AtC7ekAeMXh9QgiBoUnsb69SVEnCy9DMhCy4nmJDbkh"]
-    rec.check("deployment.json holds both residues", sorted(ids), sorted(residues))
+    rec.check("deployment.json holds both residues", sorted(PUBLISHED_IDS), sorted(residues))
+    rec.check("sweep lists both accounts", sorted(PUBLISHED_IDS), sorted(a.get("account_id") for a in sweep.get("accounts", [])))
     for a in sweep.get("accounts", []):
         aid = a["account_id"]
-        fees = [int(t["fee"]["fee_base"]) for t in a.get("transfers", []) if t.get("fee")] or [int(a.get("fees") or 0)]
         bal = ctx.balance(aid)
+        nonce = ctx.nonce(aid)
         rec.check(f"{aid[:6]}: balance (RPC) = recorded residue", int(residues.get(aid, -1)), bal)
-        rec.check(f"{aid[:6]}: balance below one transfer's fee", True, bal < min(fees), balance=bal, fee=min(fees))
-        rec.check(f"{aid[:6]}: one-unit dry run refused for want of funds (admin's check)", True,
-                  "Can not pay" in (a.get("unable_to_pay") or "") or "below" in (a.get("unable_to_pay") or ""),
-                  detail=a.get("unable_to_pay"))
+        if a.get("pre_genesis_funded") is False:
+            rec.check(f"{aid[:6]}: unfunded (patch 0001): balance 0, nonce 0 before and now", [0, 0, 0, 0],
+                      [int(a.get("balance_before", -1)), int(a.get("nonce_before", -1)), bal, nonce])
+            rec.check(f"{aid[:6]}: nothing to sweep, no transfer", [True, []],
+                      ["nothing to sweep" in (a.get("unable_to_pay") or ""), a.get("transfers")], detail=a.get("unable_to_pay"))
+        else:
+            fees = [int(t["fee"]["fee_base"]) for t in a.get("transfers", []) if t.get("fee")] or [int(a.get("fees") or 0)]
+            rec.check(f"{aid[:6]}: balance below one transfer's fee", True, bal < min(fees), balance=bal, fee=min(fees))
+            rec.check(f"{aid[:6]}: one-unit dry run refused for want of funds (admin's check)", True,
+                      "Can not pay" in (a.get("unable_to_pay") or "") or "below" in (a.get("unable_to_pay") or ""),
+                      detail=a.get("unable_to_pay"))
+    rise = int(sweep.get("admin_balance_after", -1)) - int(sweep.get("admin_balance_before", 0))
+    swept = sum(int(a.get("swept_to_admin") or 0) for a in sweep.get("accounts", []))
+    rec.check("admin rise = swept sum (RS M2)", swept, rise)
     rec.check("temporary sweep wallet home gone", False, os.path.exists(os.path.join(ctx.secrets, "sweep-wallet")))
     rec.check("temporary sweep first-run file gone", False, os.path.exists(os.path.join(ctx.secrets, "sweep-wallet.first-run.txt")))
 

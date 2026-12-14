@@ -390,8 +390,11 @@ fn cfg_record() {
         min_threshold: 3,
         max_amount_atomic: 10_000_000_000_000,
         allowed_sets: vec![seq(0x60)],
+        attest_program: seq(0),
     };
     let bytes = check_record(&r);
+    // attest_program is the last 32 bytes.
+    assert_eq!(&bytes[bytes.len() - 32..], &seq(0));
     let paused_at = 1 + 4 + ALPHA.len();
     assert_eq!(bytes[paused_at], 1);
     assert_eq!(CfgRecord::decode(&set_byte(&bytes, paused_at, 2)), Err(WireError::Malformed), "bool 2");
@@ -429,8 +432,10 @@ fn used_and_act_records() {
         min_threshold: 0,
         created_at_lez_height: 0,
         beneficiary: [0; 32],
+        attest_program: seq(0),
     };
     let bytes = check_record(&p);
+    assert_eq!(&bytes[bytes.len() - 32..], &seq(0));
     for stage in [0u8, 5, 255] {
         assert_eq!(UsedPending::decode(&set_byte(&bytes, 1, stage)), Err(WireError::Limit), "stage {stage}");
     }
@@ -484,7 +489,88 @@ fn tags_are_distinct_and_pending_sets_right() {
     assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), all.len());
     assert!(!all.contains(&0) && !all.contains(&xmr_lez_wire::codec::INVALID));
     assert_eq!(ATTEST_PENDING_TAGS, [0x10]);
-    assert_eq!(CONSUMER_PENDING_TAGS, [0x21, 0x23]);
+    assert_eq!(CONSUMER_PENDING_TAGS, [0x21, TAG_USED_PENDING]);
+    // v2 tags (B1); v1's CFG 0x20 and USED-pending 0x23 are retired.
+    assert_eq!((TAG_CFG, TAG_USED_PENDING), (0x27, 0x28));
+    for retired in [0x20u8, 0x23] {
+        assert!(!all.contains(&retired), "v1 tag {retired:#04x} reused");
+    }
+}
+
+/// The v1 layouts (tag v1-alpha, 4e6c29a), built by hand: tag 0x20 / 0x23 and
+/// no attest_program. Neither decodes as any v2 record, and v1 `Consume` and
+/// `SetConfig` bytes do not decode as v2 messages.
+#[test]
+fn v1_records_and_messages_do_not_decode() {
+    fn borsh_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    // v1 CFG body: app_id, paused, min_threshold, max_amount_atomic, allowed_sets.
+    let mut v1_cfg_body = Vec::new();
+    borsh_str(&mut v1_cfg_body, ALPHA);
+    v1_cfg_body.extend_from_slice(&[1, 3]);
+    v1_cfg_body.extend_from_slice(&10_000_000_000_000u64.to_le_bytes());
+    v1_cfg_body.extend_from_slice(&1u32.to_le_bytes());
+    v1_cfg_body.extend_from_slice(&seq(0x60));
+    let v1_cfg = [&[0x20u8][..], &v1_cfg_body].concat();
+    assert_eq!(v1_cfg.len(), 78, "v1 CFG size");
+    // v1 USED-pending body: stage, statement, statement_hash, action_reference,
+    // min_threshold, created_at_lez_height, beneficiary.
+    let stmt = statement(ALPHA).encode().unwrap();
+    let mut v1_used_body = vec![USED_STAGE_CONFIG];
+    v1_used_body.extend_from_slice(&(stmt.len() as u32).to_le_bytes());
+    v1_used_body.extend_from_slice(&stmt);
+    v1_used_body.extend_from_slice(&[0x5A; 32]);
+    v1_used_body.extend_from_slice(&[0xAC; 32]);
+    v1_used_body.push(0);
+    v1_used_body.extend_from_slice(&0u64.to_le_bytes());
+    v1_used_body.extend_from_slice(&[0; 32]);
+    let v1_used = [&[0x23u8][..], &v1_used_body].concat();
+    assert_eq!(v1_used.len(), 375, "v1 USED-pending size");
+
+    // v1 tags are not v2 tags.
+    assert_eq!(CfgRecord::decode(&v1_cfg), Err(WireError::BadTag));
+    assert_eq!(UsedPending::decode(&v1_used), Err(WireError::BadTag));
+    assert_eq!(CfgRecord::decode(&v1_used), Err(WireError::BadTag));
+    assert_eq!(UsedPending::decode(&v1_cfg), Err(WireError::BadTag));
+    // A v1 body under a v2 tag is short by 32 bytes: Malformed, never a value.
+    assert_eq!(CfgRecord::decode(&[&[TAG_CFG][..], &v1_cfg_body].concat()), Err(WireError::Malformed));
+    assert_eq!(UsedPending::decode(&[&[TAG_USED_PENDING][..], &v1_used_body].concat()), Err(WireError::Malformed));
+    // And no other v2 record takes either v1 record.
+    assert_eq!(AgrPending::decode(&v1_cfg), Err(WireError::BadTag));
+    assert_eq!(AgrRecord::decode(&v1_used), Err(WireError::BadTag));
+    assert_eq!(UsedRecord::decode(&v1_used), Err(WireError::BadTag));
+    assert_eq!(ActRecord::decode(&v1_used), Err(WireError::BadTag));
+    assert_eq!(UsedBlocked::decode(&v1_used), Err(WireError::BadTag));
+    // A v2 record's body under a v1 tag does not decode as v2 either.
+    let v2 = CfgRecord {
+        app_id: ALPHA.into(),
+        paused: true,
+        min_threshold: 3,
+        max_amount_atomic: 10_000_000_000_000,
+        allowed_sets: vec![seq(0x60)],
+        attest_program: seq(0),
+    }
+    .encode();
+    assert_eq!(&v2[1..v2.len() - 32], &v1_cfg_body[..], "v2 CFG = v1 body + attest_program");
+    assert_eq!(CfgRecord::decode(&set_byte(&v2, 0, 0x20)), Err(WireError::BadTag));
+
+    // v1 messages: Consume (variant 1: statement, action_reference) and
+    // SetConfig (variant 3: app_id, min_threshold, max_amount_atomic, sets).
+    let mut v1_consume = vec![1u8];
+    v1_consume.extend_from_slice(&(stmt.len() as u32).to_le_bytes());
+    v1_consume.extend_from_slice(&stmt);
+    v1_consume.extend_from_slice(&[0xAC; 32]);
+    assert_eq!(v1_consume.len(), 301, "v1 Consume size");
+    assert_eq!(ConsumerMsg::decode(&v1_consume), Err(WireError::Malformed));
+    let mut v1_set_config = vec![3u8];
+    borsh_str(&mut v1_set_config, ALPHA);
+    v1_set_config.push(3);
+    v1_set_config.extend_from_slice(&10_000_000_000_000u64.to_le_bytes());
+    v1_set_config.extend_from_slice(&1u32.to_le_bytes());
+    v1_set_config.extend_from_slice(&seq(0x60));
+    assert_eq!(ConsumerMsg::decode(&v1_set_config), Err(WireError::Malformed));
 }
 
 // ------------------------------------------------------------------ messages
@@ -595,11 +681,12 @@ fn attest_messages() {
 fn consumer_messages() {
     let stmt = statement(ALPHA).encode().unwrap();
     assert_eq!(consumer(&ConsumerMsg::Read), vec![0]);
-    let bytes = consumer(&ConsumerMsg::Consume { statement: stmt.clone(), action_reference: [0xAC; 32] });
+    let bytes = consumer(&ConsumerMsg::Consume { statement: stmt.clone(), action_reference: [0xAC; 32], attest_program: seq(0) });
     let mut want = vec![1u8];
     want.extend_from_slice(&(stmt.len() as u32).to_le_bytes());
     want.extend_from_slice(&stmt);
     want.extend_from_slice(&[0xAC; 32]);
+    want.extend_from_slice(&seq(0));
     assert_eq!(bytes, want);
     let bytes = consumer(&ConsumerMsg::Complete {
         app_id: ALPHA.into(),
@@ -610,12 +697,22 @@ fn consumer_messages() {
         completed_at_lez_height: 9,
     });
     assert_eq!(ConsumerMsg::decode(&set_byte(&bytes, 5, 0xFF)), Err(WireError::Malformed), "bad UTF-8");
-    consumer(&ConsumerMsg::SetConfig {
+    let bytes = consumer(&ConsumerMsg::SetConfig {
         app_id: ALPHA.into(),
         min_threshold: 3,
         max_amount_atomic: 10_000_000_000_000,
         allowed_sets: vec![seq(0x60)],
+        attest_program: seq(0),
     });
+    let mut want = vec![3u8];
+    want.extend_from_slice(&(ALPHA.len() as u32).to_le_bytes());
+    want.extend_from_slice(ALPHA.as_bytes());
+    want.push(3);
+    want.extend_from_slice(&10_000_000_000_000u64.to_le_bytes());
+    want.extend_from_slice(&1u32.to_le_bytes());
+    want.extend_from_slice(&seq(0x60));
+    want.extend_from_slice(&seq(0));
+    assert_eq!(bytes, want);
     let bytes = consumer(&ConsumerMsg::SetPaused { app_id: ALPHA.into(), paused: false });
     let paused_at = 1 + 4 + ALPHA.len();
     assert_eq!(ConsumerMsg::decode(&set_byte(&bytes, paused_at, 2)), Err(WireError::Malformed), "bool 2");
@@ -639,7 +736,13 @@ fn consumer_messages() {
     assert_eq!(&bytes[1..], &body[1..body.len() - 8]);
     consumer(&ConsumerMsg::BlockAgreement { app_id: ALPHA.into(), agreement_id: seq(0xA0) });
     // Five allowed sets decode: the limit is C's check (BadConfig).
-    let five = ConsumerMsg::SetConfig { app_id: ALPHA.into(), min_threshold: 3, max_amount_atomic: 1, allowed_sets: vec![[0; 32]; 5] };
+    let five = ConsumerMsg::SetConfig {
+        app_id: ALPHA.into(),
+        min_threshold: 3,
+        max_amount_atomic: 1,
+        allowed_sets: vec![[0; 32]; 5],
+        attest_program: [0; 32],
+    };
     assert_eq!(ConsumerMsg::decode(&five.encode()), Ok(five));
 }
 
@@ -683,7 +786,7 @@ fn clock_and_state_reply() {
 #[test]
 fn exit_code_table_total_and_injective() {
     let all = ExitCode::ALL;
-    assert_eq!(all.len(), 62);
+    assert_eq!(all.len(), 63);
     let codes: BTreeSet<u8> = all.iter().map(|c| c.code()).collect();
     let names: BTreeSet<&str> = all.iter().map(|c| c.name()).collect();
     assert_eq!(codes.len(), all.len(), "codes are distinct");
@@ -716,6 +819,9 @@ fn exit_code_table_total_and_injective() {
     // Spot checks against design 4.1.
     assert_eq!(xmr_lez_wire::exit::code::BAD_MESSAGE, 1);
     assert_eq!(ExitCode::AgreementBlocked.code(), 82);
+    assert_eq!(ExitCode::AttestProgramMismatch.code(), 83);
+    assert_eq!(xmr_lez_wire::exit::code::ATTEST_PROGRAM_MISMATCH, 83);
+    assert_eq!(name_of(83), Some("AttestProgramMismatch"));
     assert_eq!(ExitCode::ApprovalCapExceeded.code(), 55);
     assert_eq!(ExitCode::UnknownApp.code(), 64);
     assert_eq!(ExitCode::BadConfig.code(), 81);
@@ -788,11 +894,19 @@ fn sizes_of_design_2_2_and_3_3() {
     assert_eq!(OutRecord { statement_hash: [0; 32], vp_account: [0; 32] }.encode().len(), 65, "OUT");
 
     let cfg = |a: &str, n: usize| {
-        CfgRecord { app_id: a.into(), paused: true, min_threshold: 3, max_amount_atomic: 1, allowed_sets: vec![[0; 32]; n] }
-            .encode()
-            .len()
+        CfgRecord {
+            app_id: a.into(),
+            paused: true,
+            min_threshold: 3,
+            max_amount_atomic: 1,
+            allowed_sets: vec![[0; 32]; n],
+            attest_program: [0; 32],
+        }
+        .encode()
+        .len()
     };
-    assert_eq!((cfg(ALPHA, 1), cfg(&big_app, 4)), (78, 275), "CFG");
+    // v2 (B1): v1's 78 and 275 plus 32.
+    assert_eq!((cfg(ALPHA, 1), cfg(&big_app, 4)), (110, 307), "CFG");
 
     let agr_p = |a: &str| AgrPending(agreement(a)).encode().len();
     let agr = |a: &str| AgrRecord(agreement(a)).encode().len();
@@ -808,11 +922,13 @@ fn sizes_of_design_2_2_and_3_3() {
             min_threshold: 0,
             created_at_lez_height: 0,
             beneficiary: [0; 32],
+            attest_program: [0; 32],
         }
         .encode()
         .len()
     };
-    assert_eq!((usedp(&stmt), usedp(&big_stmt)), (375, 476), "USED pending");
+    // v2 (B1): v1's 375 and 476 plus 32.
+    assert_eq!((usedp(&stmt), usedp(&big_stmt)), (407, 508), "USED pending");
     assert_eq!(
         UsedRecord { statement_hash: [0; 32], action_reference: [0; 32], consumed_at_lez_height: 0 }.encode().len(),
         73,
@@ -839,8 +955,11 @@ fn sizes_of_design_2_2_and_3_3() {
     assert_eq!(publish(&stmt, alpha_approvals(3)), 507);
     assert_eq!(publish(&stmt, alpha_approvals(5)), 663);
     assert_eq!(publish(&big_stmt, approvals(5, 64)), 1_034);
-    let consume = |s: &[u8]| ConsumerMsg::Consume { statement: s.to_vec(), action_reference: [0; 32] }.encode().len();
-    assert_eq!((consume(&stmt), consume(&big_stmt)), (301, 402));
+    let consume = |s: &[u8]| {
+        ConsumerMsg::Consume { statement: s.to_vec(), action_reference: [0; 32], attest_program: [0; 32] }.encode().len()
+    };
+    // v2 (B1): v1's 301 and 402 plus 32.
+    assert_eq!((consume(&stmt), consume(&big_stmt)), (333, 434));
     let reg16 = registry(16, 9, 64).encode();
     assert_eq!(AttestMsg::RegisterSet { registry: reg16.clone() }.encode().len(), 1_569);
     // 3.3 calls that RegisterSet the largest message that decodes. P's own

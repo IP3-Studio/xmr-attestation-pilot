@@ -1,17 +1,25 @@
-# The alpha's Basecamp app, v1-alpha
+# The alpha's Basecamp app, v1-alpha, and the installable 0.2.0
 
-Status: draft 3, 11 December 2026; corrected 12 December by fix-pilot (the changelog's "Corrections" lists each). It applies the accepted findings of the two reviews of draft 2 (`build-reports/phase-e-2026-12-11/plan.md` lists each finding, accepted or rejected, with its reason). Draft 2 replaced draft 1 (9 December), which showed the LEZ steps as not built. LEZ now exists: phase D built the attestation program P, the consumer program C, the relayer and the admin tool, and deployed them on stagenet on 11 December (`LEZ-PROGRAMS-v1-alpha.md` revision 3, below `LEZ`; `alpha/run/lez/README.md`). It builds on `OBSERVER-v1-alpha.md` revision 3 (below `OBSERVER`) and on the coordinator's `lez_agreement_required` option (`crates/xmr-coordinator/src/main.rs`). Section 9 records this draft's decisions, each with its reason and the alternatives; the changelog lists what changed. Paths below are relative to the alpha folder unless they start with `<data>`.
+**Draft 4 (12 December 2026, phase G, task D01): the installable package 0.2.0.** It carries every change of section 5.1 of the phase G design (`build-reports/phase-g-installable-2026-12-12/design.md` draft 2, below `DESIGN`, with the review findings its draft 2 accepted, and spike S0's result). Where a draft 3 statement below and a **0.2.0** marked statement differ, the 0.2.0 statement governs; draft 3's text for the alpha folder and the alpha's own stagenet deployment is kept only where it still describes the developer path. The v1-alpha text as published is the tag `v1-alpha`. The file keeps its name so that links stay valid. The changelog's "Draft 4" lists each change.
+
+**Draft 4, brought in line with the final build (13 December 2026, task D02).** Each fact below that the phase G build settled was checked against its build report and the code: the ring database and the node certificates (sections 3 and 4), the LEZ build's WAL bound and the removal of rapidsnark (sections 2, 7 and 9), and the measured macOS sizes (section 10). The changelog's "Draft 4, D02" lists each change.
+
+**Draft 4, round 3 (13 December 2026, task D03).** Brought in line with the round-3 fixes, each checked against its build report or the code: a start during the startup sweep and the sequencer's spawn record (section 2), `XMR_PILOT_RESOURCES` (sections 3 and 5), the view's answer to a changed node certificate, the image ids and `lez.admin` in state, and `install-programs` (sections 4-6), "this computer" (sections 6 and 7), the info log cap and dev's measured growth (section 7), and the new tests (section 8). The changelog's "Draft 4, D03" lists each change.
+
+Draft 3 status: draft 3, 11 December 2026; corrected 12 December by fix-pilot (the changelog's "Corrections" lists each). It applies the accepted findings of the two reviews of draft 2 (`build-reports/phase-e-2026-12-11/plan.md` lists each finding, accepted or rejected, with its reason). Draft 2 replaced draft 1 (9 December), which showed the LEZ steps as not built. LEZ now exists: phase D built the attestation program P, the consumer program C, the relayer and the admin tool, and deployed them on stagenet on 11 December (`LEZ-PROGRAMS-v1-alpha.md` revision 3, below `LEZ`; `alpha/run/lez/README.md`). It builds on `OBSERVER-v1-alpha.md` revision 3 (below `OBSERVER`) and on the coordinator's `lez_agreement_required` option (`crates/xmr-coordinator/src/main.rs`). Section 9 records this draft's decisions, each with its reason and the alternatives; the changelog lists what changed. Paths below are relative to the alpha folder unless they start with `<data>`.
 
 ## 1. What the app is
 
 `xmr_attestation_alpha` ("XMR Attestation (Alpha)") is a Basecamp 0.4.0 `ui_qml` app with a module backend (`"backend": "module"`), built with logos-module-builder c1572d8 (the builder Basecamp 0.4.0 pins). It is separate from the mock, which stays installed as `xmr_attestation_pilot`.
 
-The app lets one operator run the whole flow of an agreement on this Mac and watch it: start five observers, the coordinator and a LEZ sequencer; create an agreement, on LEZ first and only then at the observers; pay it; watch each observer check the payment; see the 3-of-5 attestation package verified here ("pre-checked here"); publish it on LEZ; and consume it, which writes C's valueless "workflow completed" record. Only a record read back from LEZ counts as LEZ success ("accepted by LEZ").
+The app lets one operator run the whole flow of an agreement on this computer and watch it: start five observers, the coordinator and a LEZ sequencer; create an agreement, on LEZ first and only then at the observers; pay it; watch each observer check the payment; see the 3-of-5 attestation package verified here ("pre-checked here"); publish it on LEZ; and consume it, which writes C's valueless "workflow completed" record. Only a record read back from LEZ counts as LEZ success ("accepted by LEZ").
 
 Two modes:
 
 - **Dev:** a local regtest chain and the app's own dev LEZ deployment. No coins are needed, and the whole flow, publish and consume included, runs in minutes.
 - **Stagenet:** public stagenet nodes, the alpha's funder wallet and the alpha's stagenet LEZ deployment (`run/lez/stagenet`).
+
+**0.2.0.** The app is installed from the thehat catalogue as one signed package, `xmr_attestation_alpha` 0.2.0, and every program it runs is in the package (section 3, D1). It needs no alpha folder, toolchain or Python. Each mode gets its own LEZ chain in `<data>`: stagenet no longer uses the alpha's stagenet deployment but the install's own local chain (kind `app-stagenet`, D3), and its own funder wallet in `<data>/stagenet/funder` (D2). Stagenet's Monero side still uses the public stagenet nodes. The alpha's `run/lez/stagenet` deployment is never reached by an install (section 9, D3; `LEZ` 2.5).
 
 Every screen states the alpha's limits (section 7).
 
@@ -25,9 +33,9 @@ Basecamp (UI process)
        │ stdin/stdout, one JSON object per line (section 4)
        └─ xmr-pilot (Rust supervisor, one process; links xmr-lez-client for reads)
             ├─ dev:      monerod --regtest, payer monero-wallet-rpc, 5 × xmr-observer serve,
-            │            the dev LEZ sequencer (sequencer_service, started by lez_standalone.py)
+            │            the dev LEZ sequencer (sequencer_service, started by the Rust standalone module)
             ├─ stagenet: funder monero-wallet-rpc, 5 × xmr-observer serve (public nodes, pinned TLS),
-            │            the stagenet LEZ sequencer, only when it was not running already
+            │            the install's own stagenet LEZ sequencer (0.2.0; draft 3: the alpha's, if not running)
             ├─ xmr-coordinator   (CLI, one process per command)
             ├─ xmr-lez-admin     (CLI, one process per command; runs LEZ's wallet in the admin's wallet home)
             └─ xmr-lez-relayer   (CLI, one process per command; runs LEZ's wallet in the relayer's wallet home)
@@ -38,19 +46,40 @@ Basecamp (UI process)
 - **Reads and writes on LEZ.** The pilot reads LEZ in process with `xmr-lez-client`: the identity check of `LEZ` 8.1, the height, `APP`, `CFG`, `SET` and the relayer's balance. Reads need no key. Everything that sends a LEZ transaction, and every per-agreement status, runs a CLI: the relayer for `publish`, `consume` and `status`, the admin tool for setup, `create-agreement` and `consumer-pause`. So the app runs exactly the commands phase D tested, and the pilot never opens a LEZ wallet home itself.
 - **Two LEZ lanes per deployment.** The admin lane runs `xmr-lez-admin` commands, the relayer lane runs `xmr-lez-relayer publish` and `consume`; each runs one command at a time, in the order asked, and the tools also lock each wallet home (`LEZ` 7.1). `xmr-lez-relayer status` (it takes no lock) and the in-process reads run outside both lanes. A `consumer-pause` goes to the head of the admin lane and never waits behind a relayer run. Identical queued commands are merged.
 - **Gate at execution.** Every publish or consume run is checked again just before it starts, whether the operator asked for it, it is an exit-3 rerun, or a `dropped` resend: the pilot GETs `/v1/agreements/{id}` from all five observers (this also runs their recheck, `OBSERVER` 4.5) and re-reads `CFG` in process. It runs only if all five answered, none marks the agreement SUSPECT_REORG or reports `Equivocation`, and (for consume) `CFG.paused` is false. An observer that does not answer holds the run, with the reason shown. A rerun that only follows an already logged hash sends nothing and is not held; it counts as one only while the deployment's `tx-log.jsonl` still has `submitted` or `included` with the step's hash as its latest entry for that op and agreement, the entry the relayer itself resumes from (R9, K6). Otherwise (a `dropped` logged before a kill or an exit-1 `error`) the relayer may send, so the rerun is gated.
-- **Timeouts.** A relayer or admin command gets `(wait_blocks + 10) × block interval + 60 s` (dev blocks are 2 s, stagenet blocks 15 s); the pilot passes `--wait-blocks 20` on stagenet and the default (60) in dev. `build-programs` gets 20 minutes. On timeout the pilot kills the tool's process group. A transaction already sent stays in the deployment's `tx-log.jsonl`, and the next run of the same command follows its hash (`LEZ` 7.3 R9 and K6); nothing is sent twice blindly. A tool exit caused only by a busy wallet-home lock is retried and does not count as a try.
-- **Children's input, output and environment.** Every child gets stdin `/dev/null`. Its stdout is piped and parsed and never logged (for `xmr-coordinator address` it is the agreement address). Its stderr goes to a 0600 log under `<data>/<mode>/secrets/logs/`, or is dropped; nothing is inherited, so no child writes on the protocol channel. Every child runs with a cleared environment plus only the variables it needs (`PATH`, `HOME`, `TMPDIR`, `CARGO_HOME` for the admin tool's builds, and the tool's own). Error replies and the pilot's own stderr are built only from the pilot's own sentences and code names, never from a tool's text.
-- **Lifetime.** `xmr-pilot` stops everything it started when it receives `shutdown`, and also when its stdin reaches end of file (the backend died; macOS has no parent-death signal). Long-running children run in their own process group. Observers are stopped with `POST /v1/shutdown` (an observer has no SIGTERM handler, so SIGTERM would orphan its wallet RPC); monerod with `stop_daemon`; wallet RPCs with `stop_wallet`. A stack left by a crash is found and stopped on the next start (observers by their `observer.lock` and API, wallet RPCs by the observers' own stale-process rule, monerod by its RPC port and data dir).
-- **The LEZ sequencers.** Each is started with `python3 -I lez/standalone/lez_standalone.py --bin-dir <LEZ bin> start --home <home>` and stopped with `… stop --home <home>` (SIGTERM to the process the home vouches for, `LEZ` 8.1 item 3).
+- **Timeouts.** A relayer or admin command gets `(wait_blocks + 10) × block interval + 60 s` (dev blocks are 2 s, stagenet blocks 15 s); the pilot passes `--wait-blocks 20` on stagenet and the default (60) in dev. **0.2.0:** every step timeout, setup's included, derives from the deployment's own block interval (RS/RF L3); `build-programs` and its 20-minute timeout are gone, because no guest is built at run time (`install-programs` replaces it). On timeout the pilot kills the tool's process group. A transaction already sent stays in the deployment's `tx-log.jsonl`, and the next run of the same command follows its hash (`LEZ` 7.3 R9 and K6); nothing is sent twice blindly. A tool exit caused only by a busy wallet-home lock is retried and does not count as a try.
+- **Children's input, output and environment.** Every child gets stdin `/dev/null`. Its stdout is piped and parsed and never logged (for `xmr-coordinator address` it is the agreement address). Its stderr goes to a 0600 log under `<data>/<mode>/secrets/logs/`, or is dropped; nothing is inherited, so no child writes on the protocol channel. Every child runs with a cleared environment plus only the variables it needs (`PATH`, `HOME`, `TMPDIR` and the tool's own; **0.2.0:** no child gets `CARGO_HOME`, since nothing is built at run time). Error replies and the pilot's own stderr are built only from the pilot's own sentences and code names, never from a tool's text.
+- **Lifetime.** `xmr-pilot` stops everything it started when it receives `shutdown`, and also when its stdin reaches end of file (the backend died; macOS has no parent-death signal). **0.2.0 on Linux:** every child also gets `PR_SET_PDEATHSIG`, so it dies with the pilot (RS M4). Long-running children run in their own process group. Observers are stopped with `POST /v1/shutdown` (an observer has no SIGTERM handler, so SIGTERM would orphan its wallet RPC); monerod with `stop_daemon`; wallet RPCs with `stop_wallet`. A stack left by a crash is found and stopped on the next start (observers by their `observer.lock` and API, wallet RPCs by the observers' own stale-process rule, monerod by its RPC port and data dir).
+- **The LEZ sequencers.** Draft 3: each is started with `python3 -I lez/standalone/lez_standalone.py --bin-dir <LEZ bin> start --home <home>` and stopped with `… stop --home <home>` (SIGTERM to the process the home vouches for, `LEZ` 8.1 item 3). **0.2.0:** the pilot and the admin tool start, check and stop the sequencer through the Rust standalone module (`crates/xmr-lez-standalone`: `setup`, `start`, `health`, `status`, `stop`, `wallet-config`), with the same rules and no `python3` (D11). The sequencer runs the binaries copied into its deployment at `init` (`<data>/<mode>/lez/bin`, D12). Both modes' sequencers are the install's own: the pilot starts the mode's sequencer with the stack and stops it on `stop`, `shutdown` and the end of stdin, as dev does below (RS L7).
   - Dev: `start` starts the dev sequencer; `stop`, `shutdown` and the end of stdin stop it. One left by a crash is found through its home's `sequencer.pid` and stopped on the next start.
-  - Stagenet: `start` starts the deployment's sequencer only when `lez_standalone.py status` says it is not running, and records its pid and process start time in `stagenet/pilot-state.json`. `stop` and `shutdown` stop it only if the pilot started it (also after a crash: the recorded pid, vouched for, with the same start time). A sequencer that was already running, the operator's own, is used and left running.
+  - Stagenet, draft 3 (the alpha's deployment; not in 0.2.0): `start` starts the deployment's sequencer only when `lez_standalone.py status` says it is not running, and records its pid and process start time in `stagenet/pilot-state.json`. `stop` and `shutdown` stop it only if the pilot started it (also after a crash: the recorded pid, vouched for, with the same start time). A sequencer that was already running, the operator's own, is used and left running.
   - Vouching matches the home as one exact argument of the sequencer's command line (the form `lez_standalone.py start` builds), never by splitting the command line on whitespace, so homes with spaces work (`<data>` is under "Application Support").
 - **In-process reads are bracketed** by the identity check of `LEZ` 8.1, before and after, with the same pid. A read whose bracket fails is discarded and sets `lez.sequencer` to `unknown`.
 - **Shutdown fits one 6 s budget.** On `shutdown` or end of stdin the pilot first kills the process groups of running LEZ CLIs (their sends resume from `tx-log.jsonl`), then stops everything else in parallel, the dev sequencer included (`lez_standalone.py stop --timeout 3`), and sends SIGKILL to every child group still alive at 6.5 s. A wallet RPC with a transfer in flight is stopped only after its payment intent is marked uncertain (section 4).
 - **The backend knows the children.** The pilot reports the process group ids of its long-running children in a `children` event (section 4; not secret): monerod, the observers (from their spawn, before they are ready), the sequencer it owns, and every LEZ CLI while it runs (setup's `build-programs` runs up to 20 minutes). The backend's `aboutToUnload` sends `shutdown`, waits up to 8 seconds (Basecamp allows 10), then kills the supervisor's process group and every reported group.
-- **The next start sweeps** what a crash left: observers by their `observer.lock` and API, wallet RPCs by the observers' own stale-process rule, monerod by its RPC port and data dir, the dev sequencer by its `sequencer.pid` (vouched), and LEZ CLIs and their `wallet` children by their `--deployment` or `--root` argument under `<data>` and ppid 1, or by the run's record of each CLI (pid and start time, in `<data>/<mode>/lez-clis/`, written while it runs). Stagenet's CLIs name `run/lez/stagenet` or `stagenet`, not `<data>`, so only the record finds them.
+- **The next start sweeps** what a crash left: observers by their `observer.lock` and API, wallet RPCs by the observers' own stale-process rule, monerod by its RPC port and data dir, the dev sequencer by its `sequencer.pid` (vouched), and LEZ CLIs and their `wallet` children by their `--deployment` or `--root` argument under `<data>` and ppid 1, or by the run's record of each CLI (pid and start time, in `<data>/<mode>/lez-clis/`, written while it runs). Stagenet's CLIs name `run/lez/stagenet` or `stagenet`, not `<data>`, so only the record finds them. **0.2.0:** orphans are found by run records (pid and start time) only, never by `ppid == 1`, because on Linux systemd's user manager adopts orphans (RS M4); wallet RPCs get run records too. On Linux, process inspection reads `/proc` instead of `/bin/ps` and `lsof`, and the sequencer identity check fails closed when an fd, uid or inode cannot be read (RS M3; `LEZ` 8.1). A sequencer record whose home is not under `<data>` is ignored (RS L6).
+- **0.2.0: a start during the startup sweep (Y01 F1).** A `start` the pilot accepted is never dropped. While the startup sweep runs, a `start` is accepted, also when the sweep shows `stopping`; the sweep's progress then only shows as the detail, the phase stays `starting` ("Starting…"), and the start runs when the sweep ends. A user's `stop` still refuses a `start` while it runs. Each accepted start has a number: a queued start runs only if it is the latest one accepted, and a stop leaves a start accepted after it alone, so start, stop, start ends running. A queued start that does not run (after a stop, the exit, or a data folder held by another pilot) is logged.
+- **0.2.0: the sequencer's spawn record (W02 F2).** Every start of a sequencer, by the pilot or by the bundled admin tool's `init`, goes through `xmr_lez_standalone::run::start`, which writes `<home>/sequencer.spawned.json` (0600) right after the spawn: `{"pid", "start", "pgid", "uid"}`, read with system calls (`proc_pidinfo` on macOS, `/proc/<pid>/stat` and the boot id on Linux), never `ps`. If the record cannot be written, the start kills its child and fails. On a stop, a failed `init` (before its one retry and after a final failure) or a failed start, the pilot stops the process the home vouches for; when nothing vouches for it (for example when `/bin/ps` is denied), it stops the recorded process, but only while that pid still has the recorded start time, process group and owner, and the owner is this user (SIGTERM, a 0.2 s poll with the same check, then SIGKILL). A record that no longer matches is dropped and its pid is never signalled. A process that is neither vouched for nor recorded is never touched. Alpha mode's `lez_standalone.py` writes no record.
 
 ## 3. Where things live
+
+**Programs, 0.2.0 (bundled; D1, D9, D10).** Every program ships in the package, flat in the plugin's own folder, `plugins/xmr_attestation_alpha/` beside `xmr_attestation_alpha_backend_plugin.dylib` (`.so` on Linux), which an install from the catalogue creates and an upgrade replaces as a whole:
+
+- `xmr-pilot`, `xmr-observer`, `xmr-coordinator`, `xmr-lez-relayer`, `xmr-lez-admin` (built in Nix from `crates/`, Rust 1.94.1);
+- `monerod`, `monero-wallet-rpc` and `LICENSE.monero` (the official v0.18.5.5 binaries on every platform, their sha256s checked against the signed `hashes.txt`, D13);
+- `sequencer_service`, `wallet` and LEZ's licence (LEZ v0.4.1 `3478211`, the in-process build, built in Nix with LEZ's published test accounts left unfunded a RocksDB WAL cap (a 64 MiB setting, so a WAL under 80 MB) and no rapidsnark, D14; `LEZ` 8.1);
+- `programs/{development,stage-a}/{xmr_attest,xmr_consumer}.bin` and `programs/MANIFEST.json` (the prebuilt v2 guests, D16; `LEZ` 2.5);
+- `THIRD-PARTY-NOTICES.txt`.
+
+How they are found:
+
+- **The backend** looks for the pilot as `XMR_PILOT_BIN`, else `$XMR_PILOT_PROGRAMS/xmr-pilot`, else `$XMR_ALPHA_DIR/target/release/xmr-pilot` (only when `XMR_ALPHA_DIR` is set), else `modulePath()/xmr-pilot` (the SDK's "directory the module's plugin file lives in"; fallback `dladdr` on a symbol of the plugin). The compiled-in default alpha folder is gone. It starts `xmr-pilot serve --data <data> --resources <plugin folder>`.
+- **The pilot**, given `--resources DIR`: every program is `DIR/<name>`, the Monero folder and the LEZ bin folder are `DIR`, and the guests are `DIR/programs/<policy>`. The macOS-only Monero folder name is gone, and launchd's `PATH` is used only on macOS. It passes `--resources` (not `--alpha`) to the admin tool, and `--bin-dir DIR --copy-binaries` to its `init`.
+- **Each chain runs on its own copy** of `sequencer_service` and `wallet` in `<data>/<mode>/lez/bin`, with their sha256s in `deployment.json`, so an upgrade, which replaces the plugin folder, never changes a chain's binaries (D12). The pilot carries a compiled-in list of accepted LEZ builds (sha256, platform, version) and refuses a chain whose copied binaries are not on it (RS L2).
+- **Run-time mode check (RS L8).** Before the first spawn of a session, the pilot requires each bundled program to be a regular file owned by the user with no `g+w` or `o+w`; otherwise it reports it in `missing`.
+- **No toolchain.** `cargo`, rzup, `build.sh`, `.cargo-home`, `python3` and the alpha folder are no longer needed or listed in `missing`; `missing` names package files, relative to the plugin folder.
+- **Developer overrides (D5, RS M5).** `XMR_ALPHA_DIR`, `XMR_PILOT_PROGRAMS`, `XMR_PILOT_BIN` and `XMR_LEZ_BIN_DIR` keep working, so tests and a development tree still run. **Round 3:** `XMR_PILOT_RESOURCES` names a folder, for example a built package's extracted variant, used in place of the plugin folder: the backend looks for the pilot there (after `XMR_PILOT_BIN`, `XMR_PILOT_PROGRAMS` and `XMR_ALPHA_DIR`, before the plugin folder) and passes it as `--resources`. The real UI test runs the built package's programs this way, without a shim; it adds no power, since `XMR_PILOT_BIN` can already run any program. Any of them set makes the backend add `"override": true` and the variables' names (never their values) to `stateJson`, and the view shows the override badge (section 6). With every `XMR_*` unset the pilot's hello says `"resources": "bundled"`.
+
+Draft 3 (the developer path through the alpha folder; superseded for installs):
 
 **Programs.** All are in the alpha folder on this Mac (`XMR_ALPHA_DIR`, default `~/logos-standalone/XMR_Attestation_Pilot_Basecamp_Bundle/alpha`). They are not bundled into the `.lgx` (alpha, one Mac).
 
@@ -60,7 +89,7 @@ Basecamp (UI process)
 - LEZ's `sequencer_service` and `wallet` (the in-process build, `LEZ` 8.1). Stagenet uses its deployment's own `bin_dir` (`run/lez/bin`). Dev's `init` takes `XMR_LEZ_BIN_DIR`, default `run/lez/bin`, which it only reads, and records it as its `bin_dir`; tests always pass their own. Before each sequencer start the pilot checks both binaries against the sha256s the deployment recorded at `init` (`binaries_sha256` in its `deployment.json`).
 - Dev setup only: `lez/programs/build.sh`, which needs the RISC Zero toolchain (`PLAN` "What only you can do", item 1), `.cargo-home` and `cargo`. An app started from the Dock has launchd's `PATH`, without `~/.cargo/bin`. So, when dev starts, the pilot resolves `cargo` (`$CARGO`, else `~/.cargo/bin/cargo`) and the two `~/.risc0` paths build.sh checks, lists any that are missing in `missing`, and runs the admin tool with that `cargo`'s folder first on `PATH`.
 
-The backend checks that `xmr-pilot` exists. The pilot checks the rest when it starts a mode and names what is missing, relative to the alpha folder (`alpha_dir_ok: false`, `missing`). The view shows an error card naming the folder it looked in as `~/…` when it is under the home folder, and otherwise only as "the folder `XMR_ALPHA_DIR` names" (never a path outside the home folder).
+The backend checks that `xmr-pilot` exists. The pilot checks the rest when it starts a mode and names what is missing, relative to the alpha folder (`alpha_dir_ok: false`, `missing`). The view shows an error card naming the folder it looked in as `~/…` when it is under the home folder, and otherwise only as "the folder `XMR_ALPHA_DIR` names" (never a path outside the home folder). **0.2.0:** relative to the plugin folder for bundled programs; the error card names the app's package ("reinstall XMR Attestation (Alpha)") instead of "Build the alpha there", and names an override's folder as before; for `XMR_PILOT_RESOURCES` it says to point it at a built package's variant folder or unset it, naming the folder as `~/…` or as "the folder XMR_PILOT_RESOURCES names".
 
 **The view's files** are `basecamp/src/qml/` (`metadata.json` `"view": "qml/Main.qml"`); the build packages the whole folder, and the salvage probe passed with it at three widths.
 
@@ -74,16 +103,34 @@ The backend checks that `xmr-pilot` exists. The pilot checks the rest when it st
     setup.json                    the observer set (under "deployment"), API pins, the port base
     chain/  payer/  secrets/      monerod --regtest data, the payer wallet, its password and log
     observers/observer-N/         each observer's data folder
-    coordinator/                  coordinator.json ("lez_agreement_required": true) and agreements/
+    coordinator/                  coordinator.json ("lez_agreement_required": true) and agreements/; 0.2.0: wallet-rpc.json (the ring database below)
     lez/                          the dev LEZ deployment's root (admin tool kind app-dev, section 9 (a))
       registered-sets.jsonl       this root's own set ledger
       dev/                        deployment.json, tx-log.jsonl, agreements.jsonl, evidence/, programs/
-      secrets/dev/                sequencer/ (the dev LEZ chain), admin-wallet/, relayer-wallet/, *.first-run.txt
+      secrets/dev/                sequencer/ (the dev LEZ chain; 0.2.0: also sequencer.spawned.json, section 2), admin-wallet/, relayer-wallet/, *.first-run.txt
+      bin/                        0.2.0: the copied sequencer_service and wallet (D12)
+    secrets/ringdb/               0.2.0: every wallet RPC's --shared-ringdb-dir (RS L1)
   stagenet/                       0700
     pilot-state.json, setup.json, secrets/, observers/, coordinator/   (as dev, without chain, payer and lez)
+    funder/                       0.2.0: the install's funder wallet (D2)
+    node-pins-accepted.json       0.2.0: node certificates the user accepted (section 4, "Node certificates")
+    secrets/                      0.2.0: also holds the funder's random password, 0600
+    secrets/ringdb/               0.2.0: as dev
+    lez/                          0.2.0: the install's own stagenet LEZ deployment's root (kind app-stagenet, D3)
+      registered-sets.jsonl, stagenet/, secrets/stagenet/, bin/   (as dev's lez/)
 ```
 
-**Outside `<data>` the app writes only:**
+**0.2.0: nothing is written outside `<data>` (D4).** The app writes nothing in the plugin folder, because an upgrade replaces it (catalogue F17), and nothing elsewhere: the funder wallet, the stagenet LEZ deployment and the wallet RPCs' ring database all live under `<data>`, and no build root or cargo cache exists. Every key stays in `<data>`: the observer keys, the coordinator's agreement wallets, the payer and funder wallets with their passwords, the LEZ admin wallet (the admin, P-header and C-header keys), the relayer wallet and the sequencer homes. **After an uninstall `<data>`, its keys and any stagenet coins in its wallets stay** (RS L7); the README says where `<data>` is. The headless end-to-end test (section 8, T6) fails if any file appears outside `--data`.
+
+**0.2.0: the ring database (RS L1).** Every `monero-wallet-rpc` the app starts in a mode gets `--shared-ringdb-dir <data>/<mode>/secrets/ringdb` (mode 0700). That covers the payer (dev) or the funder (stagenet), the five observers' and the coordinator's. So up to seven wallet RPCs share one LMDB folder, which is what Monero's shared ring database is for, and none uses `~/.shared-ringdb`.
+- The pilot starts the payer and the funder itself (`WalletRpc::start_with`).
+- It passes the folder to each observer as `xmr-observer serve --data <data>/<mode>/observers/observer-N --ringdb-dir <data>/<mode>/secrets/ringdb`.
+- It passes the folder to the coordinator in `<data>/<mode>/coordinator/wallet-rpc.json`, `{"shared_ringdb_dir": "<absolute path>"}`. The file is mode 0600 and written at every start. The coordinator refuses a file that is not exactly one absolute string under that key, before anything starts.
+- An observer or coordinator started by hand without them uses `wallets/ringdb` inside its own data folder.
+
+On stagenet, wallet2 adds its own `stagenet/` subfolder, so the files sit in `<data>/stagenet/secrets/ringdb/stagenet/`. A live run with all seven wallet RPCs is T6's.
+
+**Draft 3 (the alpha's developer path): outside `<data>` the app writes only:**
 
 - stagenet: the funder wallet `run/wallets/funder`. Its wallet RPC is started with `--wallet-dir run/wallets` and opens the wallet with `open_wallet` (not `--wallet-file`: `xmr-monero` has no such start, and wallet-rpc v0.18 refuses `--wallet-file` beside `--wallet-dir` and would need the password at start). Its runtime files (RPC login, TLS key and certificate) are in `<data>/stagenet/secrets/funder-rpc/`, not in `run/wallets` (`xmr-monero`'s `WalletRpc::start_in` with a runtime folder; without one the files stay in the wallet folder, so the observers are unchanged). It stays open while the stagenet stack runs, to show the balance, so its cache file is rewritten at each store;
 - stagenet LEZ, only through the admin tool, the relayer and the sequencer: `run/lez/stagenet/` (`tx-log.jsonl`, `agreements.jsonl`, `evidence/`), the wallet homes and the sequencer home under `run/lez/secrets/stagenet/`, and one line of the ledger `run/lez/registered-sets.jsonl` at stagenet LEZ setup;
@@ -91,7 +138,7 @@ The backend checks that `xmr-pilot` exists. The pilot checks the rest when it st
 
 State never holds an absolute path (section 4), so none of these paths reach the view.
 
-**Ports.** Every port of a run comes from one port base B: `XMR_PILOT_PORT_BASE` in the pilot's environment, default 18700. The backend passes on only `XMR_ALPHA_DIR`, `XMR_PILOT_PORT_BASE`, `XMR_LEZ_BIN_DIR`, `XMR_PILOT_PROGRAMS`, `XMR_PILOT_BIN` and `XMR_FAKE_*`; no other `XMR_*` variable. A pilot named by `XMR_PILOT_BIN` that says `"fake": true` in its hello is shown as fake (section 6).
+**Ports.** Every port of a run comes from one port base B: `XMR_PILOT_PORT_BASE` in the pilot's environment, default 18700. The backend passes on only `XMR_ALPHA_DIR`, `XMR_PILOT_PORT_BASE`, `XMR_LEZ_BIN_DIR`, `XMR_PILOT_PROGRAMS`, `XMR_PILOT_BIN`, `XMR_PILOT_RESOURCES` (round 3) and `XMR_FAKE_*`; no other `XMR_*` variable. A pilot named by `XMR_PILOT_BIN` that says `"fake": true` in its hello is shown as fake (section 6).
 
 | Port | Use |
 |---|---|
@@ -105,9 +152,11 @@ State never holds an absolute path (section 4), so none of these paths reach the
 | B+61 | stagenet coordinator wallet RPC |
 | B+71 to B+75 | stagenet observers' wallet RPCs |
 | B+81 to B+85 | stagenet observers' APIs |
+| B+90, B+91 | 0.2.0: the install's stagenet LEZ sequencer: RPC, ops (D3) |
 
 - With the default base, dev uses 18700-18759 and stagenet 18760-18799, as in draft 1. That is clear of the regtest harness (18500-18599), the stagenet scripts (18661-18688), the LEZ tools (18800-18899) and the funder tool (38188).
-- The stagenet LEZ sequencer is the deployment's own, 127.0.0.1:18840 and 18841 (`LEZ` 8.1). The base does not move it.
+- The stagenet LEZ sequencer is the deployment's own, 127.0.0.1:18840 and 18841 (`LEZ` 8.1). The base does not move it. **0.2.0:** the install's stagenet sequencer is on B+90 and B+91, so with the default base stagenet uses 18760-18799 and 18790-18791 lies inside it; 18840-18849 is never used by an install.
+- **0.2.0:** the pilot also takes the base as `serve --port-base B`, which takes the place of `XMR_PILOT_PORT_BASE` when given; the same checks apply.
 - B is a decimal from 1024 to 65436. The pilot refuses a base whose block, B to B+99, overlaps 18500-18599, 18661-18688, 18800-18899, 38188, 47900-47999 (the observers' socket tests), or Monero's default ports 18080-18083, 28080-28083 and 38080-38083.
 - Before a mode starts, the pilot probes every port of the mode's part of the block. A taken port refuses the start with the port's use ("port 18721, observer-1's API, is in use"); the pilot never stops a process it cannot prove its own. This also keeps a second app instance, or a second data folder on the same base, from starting a second stack on the same ports.
 - monerod runs with `--no-zmq`, `--p2p-bind-ip 127.0.0.1` and `--offline` (as the salvaged code does), so it listens only on B+0 and B+1.
@@ -117,9 +166,11 @@ State never holds an absolute path (section 4), so none of these paths reach the
 
 ## 4. Protocol between the backend and `xmr-pilot`
 
-`xmr-pilot serve --data <dir> --alpha <alpha dir>` reads commands on stdin and writes JSON lines on stdout; diagnostics go to stderr (no secrets, no addresses). Every line is one JSON object.
+`xmr-pilot serve --data <dir> --alpha <alpha dir>` (**0.2.0:** `xmr-pilot serve --data <dir> --resources <plugin folder> [--port-base B]`; `--alpha` stays as a developer override and the two are exclusive) reads commands on stdin and writes JSON lines on stdout; diagnostics go to stderr (no secrets, no addresses). Every line is one JSON object.
 
 **Hello.** First stdout line: `{"event":"hello","protocol":2,"version":"0.2.0","fake":false}`. The backend refuses any other protocol number. Draft 1's protocol was 1. The fake pilot says `"fake": true`, and the backend copies the flag into `stateJson` as `"fake": true`.
+
+**0.2.0 hello.** `{"event":"hello","protocol":2,"version":"0.2.0","fake":false,"package_version":"0.2.0","platform":"darwin-arm64","resources":"bundled"}`. `package_version` is the Basecamp package's version (`metadata.json`), `platform` the package variant's name (`darwin-arm64`, `linux-x86_64`, `linux-aarch64`), and `resources` is `bundled` when the programs are the package's own and `override` when a developer override chose them (D5). The protocol number stays 2: the new fields are additions.
 
 **Commands** (backend → pilot): `{"id":"<string>","cmd":"<name>",...}`. Every command gets exactly one reply: `{"id":"<same>","ok":true,"result":{...}}` or `{"id":"<same>","ok":false,"error":"<short sentence>"}`. Commands that start long work reply once the work is accepted, not when it ends; progress shows in state.
 
@@ -132,17 +183,28 @@ State never holds an absolute path (section 4), so none of these paths reach the
 | `create` | `amount_atomic`: decimal string | Creates an agreement in the create order below. Refused unless `lez.ready`. |
 | `pay` | `agreement_id` | Dev: the payer pays the exact amount. Stagenet: the funder pays it, if its unlocked balance covers it. Preconditions and the once-only rule: "Payments" below. |
 | `reveal_payment` | `agreement_id` | Stagenet only. Reply `result`: `{address, amount_xmr, amount_atomic, uri, qr: {size, rows: [string of "0"/"1"]}}`. Never part of state, never logged. Dev mode refuses: its addresses use mainnet prefixes. Preconditions: "Payments" below. |
-| `funder_details` | | Stagenet only. Reply `result`: `{address}`, the funder's own address, so the operator can fund it. Never part of state, never logged. |
+| `funder_details` | | Stagenet only. Reply `result`: `{address}`, the funder's own address, so the operator can fund it. Never part of state, never logged. **0.2.0:** `{address, balance}`, the install's own funder (D2); the address goes through the stagenet address parse and the command is refused in dev, where no funder exists (RS L4). |
 | `mine` | `blocks`: 1-100 | Dev only: mines to the payer. |
 | `set_auto_mine` | `on`: bool | Dev only (default on): while an agreement waits for its payment or confirmations, mine one block every 2 seconds. |
 | `check_observers` | | Asks every observer's health now (stagenet: includes the cross-check nodes). |
 | `close` | `agreement_id` | Closes the agreement at every observer (deletes their view keys and wallets). It changes nothing on LEZ. |
-| `lez_setup` | | Dev: runs or resumes the dev LEZ setup (normally part of the first `start`). Stagenet: registers this mode's observer set on the stagenet deployment, once, on the operator's request. Needs the stack running, and on stagenet `lez.sequencer` `ok`. |
+| `lez_setup` | | Dev: runs or resumes the dev LEZ setup (normally part of the first `start`). Stagenet: registers this mode's observer set on the stagenet deployment, once, on the operator's request. Needs the stack running, and on stagenet `lez.sequencer` `ok`. **0.2.0:** in both modes it runs or resumes the mode's own LEZ setup ("LEZ setup" below), which the first `start` of the mode runs by itself (Q2). |
 | `lez_publish` | `agreement_id` | Publishes the agreement's package. Only when `package.verified`, `lez.ready`, the publish stage's `can_send`, and the agreement has no SUSPECT_REORG or equivocation mark; checked again at execution (section 2). |
 | `lez_consume` | `agreement_id` | Consumes it: C's action. Only when the publish stage is `published` or `already_published` with the package's statement hash, the consume stage's `can_send`, consumption is not paused (`lez.consumer.paused` false), and no SUSPECT_REORG or equivocation mark; checked again at execution (section 2). |
 | `lez_status` | `agreement_id` (optional) | Reads LEZ now. With an id: that agreement (`xmr-lez-relayer --deployment <dir> status --app-id xmr-attestation-pilot-alpha --agreement-id <hex>`). Without: the deployment (identity, height, `APP`, `CFG`, `SET`, balances). Reply `result`: the `lez` object it refreshed, as in state. |
 | `reset_dev` | | Dev only, while the stack is stopped: deletes `<data>/dev` as a whole (chain, payer, observers, coordinator, the dev LEZ deployment and its ledger). The next `start` sets dev up again with new keys. First it runs the stale sweep (section 2) and `lez_standalone.py stop --home` for the dev sequencer; it refuses, deleting nothing, while any process tied to `<data>/dev` is alive (a vouched pid, a held lock) or anything listens on B to B+99, and names the problem. |
 | `shutdown` | | Stops the stack and exits. |
+| `accept_node_pin` | `node`: a node name; `fingerprint`: 64 hex | **0.2.0, stagenet:** the answer to a shown certificate mismatch ("Node certificates" below). Taken only when it names exactly the certificate the pilot showed for that node in this session. Reply `result`: `{node, fingerprint}`. |
+
+**0.2.0: node certificates (RS L5).** The pilot ships the SHA-256 fingerprints of the five stagenet nodes' TLS certificates, from the check of 9 December 2026 (`crates/xmr-pilot/src/pins.rs`). No certificate is pinned on first use.
+- **A new stagenet setup** fetches each node's certificate in turn, before the node is used, with `xmr-observer tls-fingerprint`, which only reads the certificate.
+  - A certificate equal to the shipped one, or to one the user accepted, is pinned silently.
+  - Any other certificate stops the setup at that node. The pilot emits `{"event":"node_pin_mismatch","mode":…,"node":…,"host":"H:P","expected":HEX|null,"got":HEX}` and a warning notice. It fetches no further node and writes no `setup.json`, so nothing is pinned.
+- **A loaded `setup.json`: at every stagenet start** each node's certificate is fetched again, all five at once, before any node is used (`pins::recheck`, VB2-1). The shipped certificate or one the user accepted is pinned silently, and `setup.json` is rewritten when a pin changed. Any other certificate stops the start with `node_pin_mismatch`, and nothing is written; its `expected` is the recorded pin, or the shipped value when the node still shows a recorded pin that is neither shipped nor accepted (a pin an earlier version took on first use). A node that cannot be reached keeps its recorded pin, so the start gains no new way to fail; as before, a recorded pin that is neither shipped nor accepted stops the start, with "Start again when the node can be reached."
+- **An accepted certificate** (`accept_node_pin`) is recorded in `<data>/stagenet/node-pins-accepted.json`, and the next start pins it.
+- Dev has no node pins.
+
+**The answer, in the view (R3-D3).** The backend parses `node_pin_mismatch` strictly (any bad field drops the event), keeps the waiting certificates (the newest per node, at most 16) and adds them to `stateJson` as `"node_pins": [{mode, node, host, expected, got}]` (section 5). The view then shows the warning "A stagenet node's certificate changed" (section 6): the node and its host, the pinned fingerprint and the new one, and that this may be a routine renewal or an attack. Only the user's explicit confirmation sends `accept_node_pin` with exactly the certificate the pilot showed; nothing is ever accepted automatically. The backend drops a question on the reply to its answer, when a stack of that mode runs, and when the pilot stops or says hello again (the pilot keeps the question in memory only). On an ok reply the backend's notice reads "The new certificate of the stagenet node N is trusted now. Start the stack again: the next start pins it." The fingerprint labelled "pinned" is the event's `expected`: the shipped one at a new setup, the recorded pin at a later start.
 
 **The create order (BASE-404).** Every coordinator the pilot configures has `"lez_agreement_required": true`. `create` runs these steps on the agreement's lane, in order:
 
@@ -189,8 +251,8 @@ So funding instructions appear only after the consumer agreement reads back from
 
 Dev, at the first `start`, after the observers' keys and set exist and before the observers start. Each step is `xmr-lez-admin <command> --deployment dev --root <data>/dev/lez …`:
 
-1. `init --kind app-dev --port B+40 --block-interval 2s --policy development --bin-dir <LEZ bin>`. It creates the admin and relayer accounts in their wallet homes, starts the sequencer, sweeps LEZ's published test accounts and funds the relayer with 10^12 (`LEZ` 8.2 step 1).
-2. `build-programs --build-root $TMPDIR/xmr-pilot-build-<instance>/src`: both guests, with this deployment's admin compiled in. About 30 s; the build root is new each time, so every build is cold (phase D measured 29.5 s cold). The pilot deletes the build root's parent afterwards.
+1. `init --kind app-dev --port B+40 --block-interval 2s --policy development --bin-dir <LEZ bin>`. It creates the admin and relayer accounts in their wallet homes, starts the sequencer, sweeps LEZ's published test accounts and funds the relayer with 10^12 (`LEZ` 8.2 step 1). **0.2.0:** `--bin-dir <resources> --copy-binaries`; `deployment.json` records `"programs_abi": "v2"` and `"lez_version": "0.4.1-3478211"`; the sweep refuses a beaten race (`InitIncomplete`, `LEZ` 8.2).
+2. Draft 3: `build-programs --build-root $TMPDIR/xmr-pilot-build-<instance>/src`: both guests, with this deployment's admin compiled in. About 30 s; the build root is new each time, so every build is cold (phase D measured 29.5 s cold). The pilot deletes the build root's parent afterwards. **0.2.0:** `install-programs --from <resources>/programs/development`. It checks each prebuilt `.bin` against `MANIFEST.json` (sha256) and against the image ids compiled into the admin tool, checks the v2 mark and its policy byte, and records the programs as `build-programs` did (`LEZ` 7.6). No compiler runs, and setup takes about 40 s from Start to ready (I; E2 measured 68.5 s with a 27-29 s guest build).
 3. `deploy --immutable`.
 4. `register-set --observers <data>/dev/setup.json`, then `allow-set --app-id xmr-attestation-pilot-alpha --set-id S`.
 5. `consumer-config --app-id xmr-attestation-pilot-alpha --allowed-set S --min-threshold 3 --max-amount 10000000000000`, then `consumer-unpause --app-id xmr-attestation-pilot-alpha --reason "dev setup"`.
@@ -200,13 +262,24 @@ Each step must read back (exit 0) before the next, and a step whose readback alr
 
 The dev coordinator's agreements carry `not_after_lez_height` 100,000,000, as on stagenet, and the dev observers' `max_not_after_lez_height` equals it.
 
-Stagenet, on `lez_setup` only, with `--deployment stagenet` (the tool's root is `run/lez`). Before step 1 the pilot checks that the observers file is `<data>/stagenet/setup.json`, that its network is stagenet and that its set epoch is 201; a step whose readback already holds is skipped.
+**Stagenet, 0.2.0 (D3, Q2).** At the first stagenet `start`, after the observers' keys and set exist, the pilot sets up the install's own stagenet LEZ chain with the same six steps as dev, each `xmr-lez-admin <command> --deployment stagenet --root <data>/stagenet/lez …`:
+
+1. `init --kind app-stagenet --port B+90 --block-interval 15s --policy stage-a --bin-dir <resources> --copy-binaries`;
+2. `install-programs --from <resources>/programs/stage-a`;
+3. `deploy --immutable`;
+4. `register-set --observers <data>/stagenet/setup.json`, then `allow-set`;
+5. `consumer-config` (as dev), then `consumer-unpause --reason "stagenet setup"`;
+6. `show`.
+
+The rules of dev's setup apply (readback before the next step, skipped steps, resume with `lez_setup`, the one `init` retry). On 15 s blocks it takes about 4 to 5 minutes, and the view says so; each step's timeout derives from the block interval (RF L3). The chain is local and costs no coins, so it needs no confirmation. The stagenet observer set of 0.2.0 is new, with set epoch 202: a 0.1.0 `setup.json` (epoch 201) is not reused (RS L6). The draft 3 text below, which registers the set on the alpha's stagenet deployment, describes the developer path of 0.1.0 only; 0.2.0 has no path to that deployment (Q3).
+
+Draft 3, stagenet, on `lez_setup` only, with `--deployment stagenet` (the tool's root is `run/lez`). Before step 1 the pilot checks that the observers file is `<data>/stagenet/setup.json`, that its network is stagenet and that its set epoch is 201; a step whose readback already holds is skipped.
 
 1. `register-set --observers <data>/stagenet/setup.json`. The tool writes the ledger line before it sends (`ledger`: `before_send` or `already_listed`). `SetRegisteredElsewhere` stops setup: this set is registered on another zone, and only a new `set_epoch`, which means new stagenet observers, gets past it.
 2. `allow-set --app-id xmr-attestation-pilot-alpha --set-id S`. Refused with `AllowListFull` once the app has four sets.
 3. `consumer-config --app-id xmr-attestation-pilot-alpha --expect-allowed-set <the list read>`, with `--allowed-set` for every set `CFG` allows now, in its order, then S (never S twice), and with `CFG`'s own `--min-threshold` and `--max-amount`. It adds S, changes nothing else and keeps the pause flag (`LEZ` 7.6). `--expect-allowed-set` is a compare-and-set: the admin tool re-reads `CFG` under its lock just before sending and refuses if the list differs, so an operator's emergency change in the meantime is never undone. On that refusal the pilot re-reads `CFG`, retries once, and raises an alert. (This option is new in the admin tool, section 9 (a).)
 
-On stagenet the pilot never runs `init`, `build-programs`, `deploy`, `fund`, `disallow-set`, `pause-app`, `unpause-app`, `consumer-unpause`, `block-agreement`, or anything with `--emergency`.
+On stagenet (draft 3, the alpha's deployment) the pilot never runs `init`, `build-programs`, `deploy`, `fund`, `disallow-set`, `pause-app`, `unpause-app`, `consumer-unpause`, `block-agreement`, or anything with `--emergency`.
 
 **Reorg and equivocation rule** (`LEZ` 8.3, `BASE-408`). The triggers are: an observer reports SUSPECT_REORG for an agreement that is not consumed; an observer replies `Equivocation`; or a publish ends `AlreadyPublished` (whose run writes `evidence/conflict-<id>.json`), or `status` finds another statement's `VP`, `USED` or `ACT` for a verified agreement. The last two are equivocation: two statements for one agreement, each with 3 of the set's 5 approvals, share an observer that signed both. They set the agreement's equivocation mark and pause with `EQUIVOCATION`. On a trigger the pilot:
 
@@ -216,15 +289,16 @@ On stagenet the pilot never runs `init`, `build-programs`, `deploy`, `fund`, `di
 4. retries only on exit 3, exit 1 `unknown` and exit 1 `error`. On exit 2, `reverted` included, it stops and raises a red alert;
 5. records "pause applied" once it reads back (`applied` or `already_applied`).
 
-It pauses once per agreement: a recorded request that may have left is never sent again after a restart, so an operator's later unpause stands. The record says "sent" on disk just before the first `consumer-pause` is spawned; a request recorded but never sent (the pilot stopped in between) is sent after the restart. The alert names the observer and its node. The app never unpauses consumption and never blocks an agreement. After review, the operator runs one of these in a terminal: `consumer-unpause` (a false alarm), or `block-agreement` and then `consumer-unpause` (a confirmed reorg). For equivocation the view shows `LEZ` 8.3's sequence: pause, `disallow-set --emergency`, `consumer-config` without the set plus `--emergency`, unpause. Whether the pilot should pause by itself on a single observer's mark, or only alert, is `LEZ` 10.3 question 5, still open for the user; this draft takes the proposed answer (pause on one mark).
+It pauses once per agreement: a recorded request that may have left is never sent again after a restart, so an operator's later unpause stands. The record says "sent" on disk just before the first `consumer-pause` is spawned; a request recorded but never sent (the pilot stopped in between) is sent after the restart. The alert names the observer and its node. The app never unpauses consumption and never blocks an agreement. After review, the operator runs one of these in a terminal: `consumer-unpause` (a false alarm), or `block-agreement` and then `consumer-unpause` (a confirmed reorg). For equivocation the view shows `LEZ` 8.3's sequence: pause, `disallow-set --emergency`, `consumer-config` without the set plus `--emergency`, unpause. **0.2.0:** the install's own stagenet chain has exactly one set, and C's configuration needs at least one, so the view shows only `disallow-set --set-id <the set> --emergency` and says that consumption stays paused (section 6). Whether the pilot should pause by itself on a single observer's mark, or only alert, is `LEZ` 10.3 question 5, still open for the user; this draft takes the proposed answer (pause on one mark).
 
 **Events** (pilot → backend), unsolicited:
 
 - `{"event":"state","state":{...}}` whenever state changes (at most 4 per second).
 - `{"event":"notice","level":"info"|"warning"|"error","text":"..."}` for things the person should see once.
+- **0.2.0, stagenet:** `{"event":"node_pin_mismatch",...}` when a node shows a certificate that is neither shipped nor accepted (section 4, "Node certificates").
 - `{"event":"children","pgids":[123,456]}` whenever the set of long-running child process groups changes (section 2). The backend keeps the last list and does not forward it to the view.
 
-**State** (no secret, no address, no absolute path, no user name):
+**State** (no secret, no address, no absolute path, no user name; **0.2.0:** one exception, stagenet's `lez.admin` below):
 
 ```json
 {
@@ -250,9 +324,9 @@ It pauses once per agreement: a recorded request that may have left is never sen
     "height": "1234",
     "block_interval": "2s",
     "zone_id": "64 hex",
-    "programs": {"attest": "base58", "consumer": "base58"},
+    "programs": {"attest": "base58", "consumer": "base58", "attest_image": "64 hex or null", "consumer_image": "64 hex or null"},
     "accounts": {"admin": "base58", "relayer": "base58", "relayer_balance": "999991394776"},
-    "setup": {"phase": "not_started|running|done|failed", "step": "init|build-programs|deploy|register-set|allow-set|consumer-config|consumer-unpause|show|null",
+    "setup": {"phase": "not_started|running|done|failed", "step": "init|install-programs|deploy|register-set|allow-set|consumer-config|consumer-unpause|show|null",
               "code_name": "null or a name", "detail": "short sentence"},
     "set": {"observer_set_id": "64 hex", "registered": true, "allowed": true, "in_consumer": true,
             "ledger": "before_send|already_listed|null"},
@@ -275,10 +349,10 @@ It pauses once per agreement: a recorded request that may have left is never sen
         "read_at_height": "67",
         "agreement": {"stage": "not_submitted|applied|already_applied|…", "code": null, "code_name": null,
                       "block": "57", "created_at_lez_height": "57"},
-        "publish": {"stage": "published", "shown_as": "accepted by LEZ (one sequencer on this Mac), block 61",
+        "publish": {"stage": "published", "shown_as": "accepted by LEZ (one sequencer on this computer), block 61",
                     "code": null, "code_name": null, "tx": "64 hex", "block": "61", "depth": "4", "fee": "8662400",
                     "resends": 0, "can_send": false, "running": false},
-        "consume": {"stage": "consumed", "shown_as": "accepted by LEZ (one sequencer on this Mac), block 67",
+        "consume": {"stage": "consumed", "shown_as": "accepted by LEZ (one sequencer on this computer), block 67",
                     "code": null, "code_name": null, "tx": "64 hex", "block": "67", "depth": "1", "fee": "1542072",
                     "resends": 0, "can_send": false, "running": false,
                     "act": {"action_reference": "64 hex", "beneficiary": "base58", "statement_hash": "64 hex",
@@ -291,7 +365,11 @@ It pauses once per agreement: a recorded request that may have left is never sen
 
 - No Monero address appears in state. The funder's address comes only in a `funder_details` reply, agreement addresses only in a `reveal_payment` reply. Nothing on LEZ holds a Monero address.
 - `lez.sequencer` is the result of the identity check: `ok`; `down` (not running, nothing listens); `unknown` (something failed the check of `LEZ` 8.1). `started_here` says whether the pilot started it. While the stack is stopped the pilot reads nothing: `stop` sets `sequencer` to `down` (the dev sequencer stops with the stack), `height` to null and `started_here` to false, so `ready` is false until the next start's first read.
-- `port_base` is the run's base B (`XMR_PILOT_PORT_BASE`, else 18700), and `missing` names, relative to the alpha folder, what the current mode needs and does not find (dev adds `.cargo-home`, `cargo` and the RISC Zero files).
+- `port_base` is the run's base B (`XMR_PILOT_PORT_BASE`, else 18700), and `missing` names, relative to the alpha folder, what the current mode needs and does not find (dev adds `.cargo-home`, `cargo` and the RISC Zero files). **0.2.0:** `--port-base`, else `XMR_PILOT_PORT_BASE`, else 18700; `missing` names package files relative to the plugin folder and never a toolchain; `lez.setup.step` takes `install-programs` instead of `build-programs`; `lez.programs` gains the mode's trusted image ids, `{"attest": "base58", "consumer": "base58", "attest_image": "64 hex", "consumer_image": "64 hex"}`, compiled into the pilot and set once each program is deployed (R3-D8 below), which the view shows (RS H1); the funder's `balance` is in state on stagenet only.
+- **0.2.0, round 3:**
+  - **The step name (R3-D7).** Step 2 is `install-programs` in `lez.setup.step`, in `lez_setup.done` and `failed` in `pilot-state.json`, and in the protocol text. Every reader also accepts the old `build-programs` (data from 0.1.x and test runs), and the view shows both under one label.
+  - **The image ids (R3-D8).** `lez.programs.attest_image` and `consumer_image` are 64 lowercase hex, set once that program is deployed and `null` before. They are the mode's ids from `crates/xmr-lez-admin/src/expected_images.rs`, compiled into the pilot: `development` in dev, `stage-a` in stagenet (`LEZ` 2.5). The admin tool deploys no other image.
+  - **`lez.admin` (R3-D5), stagenet only:** `{"prefix": P, "args": A}`. P is `env -i`, the pilot's own `PATH`, `HOME` and `TMPDIR` (those it gives its admin runs), and the absolute path of the installed `xmr-lez-admin`; A is `--deployment stagenet --root <data>/stagenet/lez --app-id xmr-attestation-pilot-alpha`. Each word is shell-quoted (single quotes unless it holds only `A-Za-z0-9_-./:=@%+,`). A command is `P + " " + subcommand + " " + A + " " + its own options`, and it runs verbatim from any folder, whatever the terminal's environment holds. It carries absolute paths and the home folder, the one exception to the rule above. Dev sends none: Start dev over resets dev.
 - `pilot-state.json` is read fail-closed: a file that exists but cannot be read, is not a JSON object, has another `format`, or holds an agreement entry this build cannot parse is never taken as "no agreements" and never overwritten. The mode shows the error and does not start; an agreement adopted from the coordinator's record would otherwise lose its payment record and become payable again.
 - `lez.ready` is true only when the sequencer is `ok`, setup is `done`, and the mode's set is registered, allowed and in the consumer.
 - LEZ stages are the stages of `LEZ` 7.5; for `lez.agreement`, success is `applied` or `already_applied`. `shown_as` comes from the pilot's own copy of the 7.5 table, filled in with block numbers and code names. The pilot never copies a tool's free text (`detail`, `evidence`, a refusal message) into state or a notice: those can hold absolute paths. It keeps `code`, `code_name`, the stage, ids, hashes, blocks, depths and fees.
@@ -345,6 +423,7 @@ class XmrAttestationAlpha
     SLOT(void lezStatus(QString agreementId));
     SLOT(void resetDev());
     SLOT(void revealFunder());
+    SLOT(void acceptNodePin(QString node, QString fingerprint));
     SIGNAL(paymentDetails(QString agreementId, QString json));
     SIGNAL(notice(QString level, QString text));
 }
@@ -354,6 +433,8 @@ class XmrAttestationAlpha
 - `revealPayment` answers through `paymentDetails`, which the view shows only while that panel is open and never stores. `revealFunder` answers through `paymentDetails` with `agreementId` `"funder"`, shown the same way.
 - The backend logs the pilot's stderr with the home folder and every absolute path redacted, and never logs a reply's `result`.
 - `stateJson` is the supervisor's latest state, unchanged. LEZ state holds nothing secret, so no new `PROP` is needed.
+- **0.2.0:** still no new `PROP` (I). The only exception to "unchanged": when a developer override is set (section 3), the backend adds `"override": true` and `"overrides": [variable names]` to `stateJson`, last, so the pilot's state cannot clear them. The backend passes `--resources <plugin folder>` (or `XMR_PILOT_RESOURCES`, section 3) to the pilot.
+- **0.2.0, round 3 (R3-D3):** `acceptNodePin(node, fingerprint)` sends `{"cmd":"accept_node_pin","node":N,"fingerprint":HEX}` only for exactly a certificate the pilot showed; anything else gets an error notice and sends nothing. The waiting certificates travel in `stateJson` as `"node_pins"`, added last as the override flag is (section 4, "Node certificates"). Still no new `PROP`.
 
 ## 6. The view
 
@@ -362,26 +443,35 @@ One page, built from the mock's layout and components.
 **Header.** Badges:
 
 - the mode: `DEV · REGTEST` or `STAGENET`;
-- `ALPHA · ONE OPERATOR · ONE MAC`;
-- `LEZ: STANDALONE · ONE SEQUENCER · THIS MAC` (`xmrAlpha.lezBadge`), always this text;
+- `ALPHA · ONE OPERATOR · ONE MAC`; **0.2.0:** `ALPHA · ONE OPERATOR · ONE COMPUTER` (R3-D4: the app also ships for Linux);
+- `LEZ: STANDALONE · ONE SEQUENCER · THIS MAC` (`xmrAlpha.lezBadge`), always this text; **0.2.0:** `LEZ: STANDALONE · ONE SEQUENCER · THIS COMPUTER`;
 - `FAKE PILOT · NOTHING IS ON LEZ` (`xmrAlpha.fakeBadge`), in the error colour, whenever state says `"fake": true`;
+- **0.2.0:** `DEVELOPER OVERRIDE`, whenever state says `"override": true` (section 5), so a build that does not run the package's own programs is always visible (D5, RS M5);
 - the LEZ state (`xmrAlpha.lezStateBadge`), exactly one of, in this order of precedence:
   - `LEZ SETTING UP` while dev setup runs (`lez.setup.phase` `running`), above the sequencer states, because the sequencer is still starting;
   - `SEQUENCER UNKNOWN` for `unknown`, in the error colour;
   - `SEQUENCER STOPPED` for `down`;
   - `LEZ SETUP FAILED`;
-  - `SET NOT REGISTERED` on stagenet, until the set is registered, allowed and in the consumer;
+  - `SET NOT REGISTERED` on stagenet, until the set is registered, allowed and in the consumer (**0.2.0:** stagenet's setup registers it by itself, so `LEZ SETTING UP` or `LEZ SETUP FAILED` show instead);
   - `SEQUENCER OK` when `lez.ready`;
 - `CONSUMPTION PAUSED` (`xmrAlpha.lezPausedBadge`), in the error colour, whenever `lez.consumer.paused`.
 
 Then the limits notice (section 7), which cannot be dismissed.
 
-**Environment card.** As draft 1: mode switch (only while stopped), Start and Stop, the five observers (health, friendly reason, heights, open and signed counts, suspect marks), the chain height; dev: auto-mine switch and Mine 1 / Mine 10; stagenet: the funder's balance, "Show funder address" (`revealFunder`; the address with a copy button, only while shown), Check observers. It gains a LEZ part:
+**Environment card.** As draft 1: mode switch (only while stopped), Start and Stop, the five observers (health, friendly reason, heights, open and signed counts, suspect marks), the chain height; dev: auto-mine switch and Mine 1 / Mine 10; stagenet: the funder's balance, "Show funder address" (`revealFunder`; the address with a copy button, only while shown), Check observers. **0.2.0, the funder card (stagenet only, D2, RS L4):** the install's funder address with a QR code drawn with rectangles and a copy button (from `funder_details`, only while shown), its balance, and the line "stagenet coins only; they have no value". Fund it from a stagenet faucet or another stagenet wallet. The card does not exist in dev. It gains a LEZ part:
 
 - the sequencer state, height and block interval; the deployment (`dev` or `stagenet`); the zone id, P's and C's ids, and the admin's and relayer's account ids, each shortened (`abcd…wxyz`) with a copy button; the relayer's balance;
 - dev: the setup steps of section 4, the current one busy, a failed one red with its code name and "Try again" (`lez_setup`); "Start dev over" (`reset_dev`, only while stopped), behind a confirmation that lists what is deleted;
-- stagenet: whether this mode's set is registered, allowed and in the consumer. While any is missing: "Register on LEZ" (`lez_setup`), behind a confirmation that says it sends three admin transactions to the stagenet deployment, adds a line to the set ledger, cannot be undone, and uses one of at most four sets for the app;
+- stagenet: whether this mode's set is registered, allowed and in the consumer. While any is missing: "Register on LEZ" (`lez_setup`), behind a confirmation that says it sends three admin transactions to the stagenet deployment, adds a line to the set ledger, cannot be undone, and uses one of at most four sets for the app; **0.2.0:** instead, stagenet shows the setup steps as dev does, with "about 4-5 minutes" while they run and "Try again" on a failure; no "Start over" for stagenet (Q5);
+- **0.2.0:** P's and C's image ids (shortened, copy): the mode's trusted ids, compiled into the pilot (R3-D8, section 4) and shown once that program is deployed, so anyone can compare them with the ids in the release notes and `LEZ` 2.5 (RS H1). They are not read from the chain: the deployed images are checked by the admin tool, at `install-programs` and in `consumer-config`'s readback of the programs' headers (`LEZ` 7.6);
 - consumption paused: a red notice with the reason. On stagenet it also shows the terminal commands of section 4's reorg and equivocation rule (for an equivocation, `LEZ` 8.3's four-step sequence), as text to copy. In dev it says "Start dev over" clears it.
+  - **0.2.0, round 3 (R3-D5).** The commands are composed from state's `lez.admin` (section 4) and run verbatim in a terminal, but only while the stagenet stack runs: the admin tool refuses every command except `init` while the sequencer is down (`sequencer: down`; `LEZ` 7.6, 8.1), and the app starts and stops the stagenet sequencer with its stack (`LEZ` 8.3); with no `lez.admin`, and always in dev, no command is shown. The view takes `lez.admin` only as two printable lines of at most 4,096 characters each, with no control character and no Monero address, a prefix ending in `xmr-lez-admin` and args starting with an option. The paused notice says "The app never unpauses.", then "After review, run one of these in a terminal:", and shows one group per choice, each with its title, only command lines (no comment line, no placeholder) and its own copy button:
+    - an agreement's SUSPECT_REORG: "A false alarm, after review: resume consumption." (`consumer-unpause --reason "false alarm"`) and "A confirmed reorg: block that one agreement for good, then resume." (`block-agreement --agreement <id> --reason "confirmed reorg"`, then `consumer-unpause --reason "agreement blocked"`);
+    - paused by someone else: "After review: resume consumption." (`consumer-unpause --reason "after review"`);
+    - an equivocation: "Equivocation: stop this observer set from publishing. Consumption stays paused: it is this install's only set, and the consumer needs at least one (LEZ 8.3)." (`disallow-set --set-id <the set> --emergency`).
+  - When the app's own pause failed (stagenet), the notice says "Consume is held for every agreement. Run this in a terminal:" and shows the `consumer-pause … --reason "SUSPECT_REORG <16 hex>"` (or `EQUIVOCATION`) command.
+  - No text names an alpha folder.
+- **0.2.0, round 3: a node's certificate changed (R3-D3, stagenet).** A warning notice, "A stagenet node's certificate changed": "The stagenet node N (H:P) showed a certificate that is not the one pinned for it, so the stack did not start and nothing was pinned. This may be a routine renewal of the node's certificate, or an attack: someone between this computer and the node showing their own certificate. Trust the new one only if you are sure of the network you are on." Below it: "Node: N · H:P", "Pinned, SHA-256:" with the pinned fingerprint (the one shipped with the app, or one the user trusted earlier), and "New, shown by the node now, SHA-256:" with the new one, each in groups of four hex digits and selectable. "Trust the new certificate…" only opens a confirmation: "Trust the new certificate of N (H:P)? The app records it, and the next start pins it and uses the node with it. If it is an attacker's, whoever holds it can see and change what the observers that use this node read from it. Nothing is trusted until you confirm." "Trust it" is the only path to `acceptNodePin`; "Keep it refused" closes the confirmation and leaves the question. After the accept, the user starts the stack again.
 
 **New agreement.** Amount in XMR (converted to atomic units exactly; at most 10 XMR, the observers' limit and C's cap), Create. Create is enabled only while `lez.ready`; otherwise it says why: "LEZ is setting up", "register the observer set on LEZ first", "the sequencer is stopped", "sequencer: unknown".
 
@@ -408,7 +498,7 @@ Then the limits notice (section 7), which cannot be dismissed.
 - **SUSPECT_REORG or equivocation:** the red alert of draft 1, naming the observer and its node, plus "Publish and Consume are off for this agreement", and "consumption is paused for the app" once it is (or "the pause failed: run it from a terminal" for `marks.pause` `failed`).
 - A waiting state is shown as busy, never as failed.
 
-**What the view may show from LEZ:** public ids and numbers only: the zone id, program ids, account ids, set ids, agreement ids, statement hashes, tx hashes, blocks, depths, fees, balances, code names and the 7.5 texts. **What it never shows:** a key of any kind (initial keys included, though public), a recovery phrase, anything under a `secrets/` folder, a path, a tool's raw output or free text, or a Monero address on any LEZ surface.
+**What the view may show from LEZ:** public ids and numbers only: the zone id, program ids, image ids (0.2.0), account ids, set ids, agreement ids, statement hashes, tx hashes, blocks, depths, fees, balances, code names and the 7.5 texts. **What it never shows:** a key of any kind (initial keys included, though public), a recovery phrase, anything under a `secrets/` folder, a path, a tool's raw output or free text, or a Monero address on any LEZ surface. **0.2.0, the one exception (R3-D5):** stagenet's operator commands carry the install's absolute paths and home folder, because they must run verbatim; the UI tests' path scan leaves those command items out by name and counts them.
 
 **Sizes.** The page works at 1600×900, 768×1024 and 560×1100. At 560 px the LEZ details stack under the lane, ids stay shortened, `LogosPageHeader` shows `shortTitle`, and combo boxes open as bottom sheets.
 
@@ -420,12 +510,23 @@ The limits notice opens with the approved disclaimer, word for word, on its own 
 
 All five observers and the coordinator run on this Mac as one user: this shows the 3-of-5 mechanics, not independent observation. Secrets are files with owner-only permissions, not encrypted; that includes the LEZ admin, relayer and sequencer keys. On stagenet, observers trust their nodes' operators, and two cooperating operators cover three observers. In dev mode one local chain serves all observers, and the dev LEZ deployment is the app's own. Ten stagenet confirmations are not reorg-safe. Not a trustless bridge; test coins only. Reorg checks run only while the app runs.
 
+**0.2.0 (R3-D4):** the view says "All five observers and the coordinator run on this computer as one user: …", and is otherwise word for word; so do the LEZ texts below ("on this computer" in the first, "Nothing on this computer is private or proven." in the last). The agreement card's lines say "This computer's re-check of the package did not pass…" and "Pre-checked here: N observer approvals verified on this computer", and `metadata.json`'s description says "on this computer" twice.
+
+**0.2.0 adds** (shown on the app's catalogue page and in the README):
+
+- The download is about 375 MB (one file for all three platforms, about 225 MB installed), and Basecamp allows 10 minutes for it, so it needs about 6 Mbit/s. Installing holds about 0.7 GB in memory.
+- Each mode's first start adds about 190 MB to `<data>`: its own copy of LEZ's sequencer and wallet (138,536 KiB measured, K02) plus its chain; with the WAL at its bound and the capped info logs, up to about 0.3 GB per mode, about 0.5-0.6 GB for both, before growth.
+- The local LEZ chains and the regtest chain grow on disk while the app runs (`<data>/<mode>/lez`, `<data>/dev/chain`); the LEZ build in the package caps RocksDB's write-ahead log (R7). The setting is 64 MiB, and RocksDB flushes only after crossing it, so the stated bound is a WAL under 80 MB. The rest of the chain's database still grows with its blocks. RocksDB's info log is capped too, at 3 files of up to 8 MiB (patch 0003, `LEZ` 8.1). Measured over 40 minutes of idle dev on 2 s blocks (T11, K02, with the WAL cap and before the info log cap), `<data>` grew by about 13 MB per hour, about 4.5 MB of it the then uncapped info log, which now stops at about 24 MiB; the block interval is the user's product choice (R3-D10). "Start dev over" deletes dev; stagenet has no reset in 0.2.0 (Q5).
+- Stagenet mode connects out to the five public stagenet nodes, and to nothing else; dev mode uses no network. LEZ RPCs stay on loopback.
+- Uninstalling leaves `<data>`, with every key and any stagenet coins, in place.
+- Linux needs glibc 2.38 or later (Ubuntu 24.04+, Debian 13+, Fedora 39+), x86_64 or ARM64 (Q7).
+
 LEZ (`LEZ` 10.1, word for word):
 
 - "LEZ here is one standalone sequencer on this Mac. It runs the programs for real, but nobody else re-executes or proves them, and its operator could rewrite its database or, with the sequencer's own key, change the clock its height checks read. 'Accepted by LEZ' means accepted by this sequencer."
 - "LEZ checks that three registered observers signed this statement. It does not check Monero. Three colluding observers could attest a false payment."
 - "The approval count LEZ records is what the first publisher submitted, never less than the set's threshold; anyone can publish."
-- "One admin key on this Mac registers observer sets, allows them, pauses publication and consumption, creates agreements and can block one agreement for good. It is built into the programs: replacing it means a new deployment."
+- "One admin key on this Mac registers observer sets, allows them, pauses publication and consumption, creates agreements and can block one agreement for good. It is built into the programs: replacing it means a new deployment." **0.2.0 (`LEZ` 10.1, v2):** "One admin wallet on this computer registers observer sets, allows them, pauses publication and consumption, creates agreements and can block one agreement for good. The admin of each program is the program's own header account, whose key is in that wallet: replacing it means a new deployment."
 - "The statement's fields (agreement, amount, transaction id, deposit block) are public on LEZ."
 - "LEZ enforces that the consumer agreement existed before publication. That it existed before the payment address was handed out is enforced by these tools, which release the address only after the agreement reads back from LEZ, not by LEZ."
 - "The consumer's action is a valueless 'workflow completed' record. No token is minted and nothing can be redeemed."
@@ -463,6 +564,7 @@ Every test that binds a port, starts a sequencer or runs Basecamp runs outside t
   - knobs: `XMR_FAKE_LEZ=ok|down|unknown|setting_up|setup_failed|not_registered` (the deployment's state), `XMR_FAKE_LEZ_LEDGER=elsewhere` (stagenet `lez_setup` refused `SetRegisteredElsewhere`), `XMR_FAKE_LEZ_PAUSED=1`, `XMR_FAKE_MODE=dev|stagenet` (the mode it starts in);
   - **knobs at run time:** the UI framework starts Basecamp once per test file, with the environment of `nix run .#ui-tests`, so a test cannot set a knob. With `XMR_FAKE_CONTROL=<file>`, the fake re-reads that JSON file (the same knob names) every 250 ms, and a test changes the knobs by writing it;
   - its hello says `"fake": true`;
+  - **0.2.0, round 3:** `XMR_FAKE_NODE_PIN=<node>` (environment or control file) makes that node show a new certificate at a stagenet start: the fake sends `node_pin_mismatch` in `pins.rs`'s shape with its warning, goes to `error` and pins nothing. It takes `accept_node_pin` only for the certificate shown in this run, as strictly as `pins.rs`, records it in `<data>/stagenet/node-pins-accepted.json` (0600), and pins it silently at the next start. It sends `lez.admin` in stagenet only, the real image ids from `expected_images.rs`, and reads a saved `build-programs` step as `install-programs`;
   - like draft 1's fake, it writes nothing outside its data folder and the control file.
 - **Backend native tests** (`nix build .#backend-tests`): `pilot_protocol` (path resolution with `XMR_PILOT_BIN` and `XMR_PILOT_PROGRAMS`, the environment allow list, input validation, line parsing, the redaction) and the bridge's restart, timeout, `children` and shutdown-kill paths against the fake; and `fake-pilot/test_fake_pilot.py`.
 - **Dev end-to-end with LEZ** (`cargo test -p xmr-pilot -- --ignored`, sandbox off, `XMR_PILOT_PORT_BASE`, `XMR_LEZ_BIN_DIR` and `XMR_PILOT_PROGRAMS` from the task, a scratch data folder whose path contains a space). It drives `xmr-pilot serve` over stdin and stdout:
@@ -479,16 +581,33 @@ Every test that binds a port, starts a sequencer or runs Basecamp runs outside t
   - the lane for every scripted amount: green only for readback stages, never green under `unknown`, `blocked` red;
   - "Pre-checked here" and "Accepted by LEZ" as two lines; the consumed panel's text;
   - the stagenet "Register on LEZ" confirmation and the ledger refusal; the paused notice with its commands; "Start dev over";
-  - no text item in the view holds `/Users/` or `/private/`, and no LEZ surface holds a Monero address.
+  - no text item in the view holds `/Users/` or `/private/` (stagenet's operator command items, section 6, are left out by name and counted), and no LEZ surface holds a Monero address;
+  - **0.2.0, round 3:** a stagenet certificate case: the mismatch shown, a confirmation required, the accept sent, then a start that runs; the paused card's commands composed from `lez.admin`.
   
-  Then one run against the real pilot in dev mode through consume (`XMR_PILOT_BIN` unset, `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` from the task, a test base), with a `--user-dir` whose path contains a space if the framework honours it (otherwise the cargo end-to-end covers the space); and the tab close under `nix run .#ui-tests`: the pilot and every child gone within 10 s, nothing listening on the test block.
+  Then one run against the real pilot in dev mode through consume (`XMR_PILOT_BIN` unset, `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` from the task, a test base; **0.2.0, round 3:** only `XMR_PILOT_RESOURCES=<an extracted variant>` and a test base, so the variant's own `xmr-pilot` runs with `--resources` the variant and no shim), with a `--user-dir` whose path contains a space if the framework honours it (otherwise the cargo end-to-end covers the space); and the tab close under `nix run .#ui-tests`: the pilot and every child gone within 10 s, nothing listening on the test block.
 - **Standalone Basecamp run**: the release Basecamp 0.4.0 with `--module <install root> --user-dir $TMPDIR/…`, never the everyday profile, with a test port base and the real pilot (idle in dev mode: the release app has no inspector, so nothing presses Start). The everyday Basecamp's processes are listed (read only) before and after, and must be unchanged. It checks that:
   - the module loads, and the log has no "Failed to compile ui_qml view";
   - the pilot says hello with protocol 2 (the backend logs one line with the protocol number);
   - quitting Basecamp (SIGTERM; the release app has no inspector to close a tab) stops the pilot and every child within 10 s, and nothing is left listening on the test block or on any port a process of the run opened.
+- **0.2.0, the package tests (`DESIGN` 5.3; T1-T4 are `LEZ` 9).** Ports: a test port base from 19000 to 19900, never 18700-18799 or 18840-18849.
+
+| Id | What | Blocks |
+|---|---|---|
+| T5 | Static bundle check per platform, in Nix (no execution): the file list and exec bits, the manifest's sha256s and image ids, no `/Users/` string, no `g+w`/`o+w` (RS L8), the highest `GLIBC_` symbol at most 2.38 (RF M1), no rapidsnark symbols or libraries (since `LEZ` 8.1's patch, `sequencer_service` and `wallet` link none, and they carry no rapidsnark rpath), and the size gates (one platform `.lgx`: warning at 135 MB, failure at 150 MB; one variant uncompressed: 250 MB and 300 MB) | each asset |
+| T6 | Headless end-to-end per platform on the runner: the extracted pilot with `--resources`, an empty `--data`, a test base and dev mode, through setup, an agreement, pay, publish and consume (`scripts/ci/e2e.sh`). `HOME` has no `~/.cargo` or `~/.risc0`, `PATH` is `/usr/bin:/bin`, `/nix/store` is unreadable (macOS: a `sandbox-exec` deny profile; Linux: a container without `/nix`); it fails if any file appears outside `--data` (RS L1) | each asset |
+| T7 | Linux containers `ubuntu:24.04`, `debian:13`, `fedora` latest: each program's `--version`; a dev start; DEP-4 with a second uid (RS M3); SIGKILL under a subreaper, then restart (RS M4); the Linux variant installed with Linux `lgpm` and run from the installed folder (RF L4) | the Linux claim (Q7) |
+| T8 | On the publisher's Mac with the publisher's keys unreadable (RS H2): the draft release's three files merged and signed with a throwaway test key into a local catalogue; `lgpm --require-signatures` installs into a scratch `--user-dir`; the release Basecamp loads it with every `XMR_*` unset (`resources: bundled`); the dev flow runs through consume from the installed folder. Again after the publisher's signing, from the real catalogue | the release |
+| T9 | Upgrade over a running install: the data survives, the dev chain restarts on its copied binaries, the observers keep their keys. SIGKILL then uninstall; a synthetic 0.1.0 `<data>` (RS L6, L7) | the release |
+| T10 | Stagenet smoke, only with the publisher's OK (needs coins): own chain, public nodes, the funder created and funded, a small payment, publish and consume | the release note |
+| T11 | Disk soak: dev for at least 40 minutes, the growth of `<data>` against the stated bound, a WAL under 80 MB (the 64 MiB setting plus one write burst, R7), and the block count against the expected 2 s rate | the release |
+| T12 | Size gates in CI (section 9, D18) | each asset |
+| T13 | `release.sh --check` and an unsigned merge and verify; then the publisher's signed run | the publication |
+
+- **Round 3 adds:** a regression test for the start accepted before or during the startup sweep (it fails on the earlier engine); the record-based stop, which never signals a reused pid or another group; `lez.admin` split by `/bin/sh` into the expected words; the view's composed commands run verbatim by `sh`, `zsh` and `bash` from another folder against a stand-in tool in a path with a space and a quote; the backend's strict `node_pin_mismatch` parse and the confirm-only accept; the dev end-to-end test (`crates/xmr-pilot/tests/dev_e2e.rs`) run as the installed app runs, with `XMR_E2E_RESOURCES=<variant folder>`.
+- **Changed for 0.2.0:** the unit tests drop the `cargo` resolution and the `build-programs` timeout, and add the resources lookup, the hello fields, `install-programs` in dev setup, the stagenet own-chain setup with epoch 202, the funder (stagenet only), run-record sweeps and the Linux `/proc` paths; the backend native tests cover the D10 lookup order, `--resources` and the override flag; the fake pilot speaks the new hello and `funder_details` fields; the UI tests add the funder card, the override badge, `THIS COMPUTER` and the image ids.
 - **Phase F's first step is read only:** start in stagenet mode, check the sequencer's identity and the reads of `APP`, `CFG` and `SET`, then stop. Only after that, and with the user's go-ahead: `lez_setup` and a payment. No phase E test runs the real pilot in stagenet mode (section 3 refuses it on a test base or a temporary data folder).
 
-## 9. Decisions in drafts 2 and 3
+## 9. Decisions in drafts 2 to 4
 
 - **(a) Dev mode gets its own LEZ deployment.**
   - What: one per data folder, in `<data>/dev/lez`, kind `app-dev`, policy `development`, 2 s blocks, ports B+40 and B+41. Dev setup registers the dev observer set automatically, as section 4 says.
@@ -543,6 +662,28 @@ Added in draft 3, from the reviews:
   - Reason: agents and tests build only into their own `$TMPDIR` target folders; `alpha/target/release` is a copied snapshot (since R01, 12 December), so a test must name the build it tests.
   - Alternatives: a stub alpha folder of symlinks (more moving parts, and build.sh's own paths would need checking).
 
+Added in draft 4 (0.2.0, phase G). `DESIGN` gives each decision's alternatives and reasons at length; the rejected alternatives are listed here briefly.
+
+- **D1. What ships:** one package, `xmr_attestation_alpha` 0.2.0, type `ui_qml` with a module backend, with every program beside the plugin. Alternatives: an alpha folder on the user's machine (0.1.0); a separate LEZ package (still about 250-270 MB, RF L1).
+- **D2. A funder wallet per install** in `<data>/stagenet/funder`, created with `create_wallet`, password in a 0600 file. Alternative: only "Pay from another wallet" (loses the Pay button and the pay-once machinery, Q6).
+- **D3. The install's own stagenet LEZ chain,** kind `app-stagenet`, policy `stage-a`, 15 s blocks, B+90 and B+91, immutable deploys, set up automatically at the first stagenet start (Q2). Alternatives: the alpha's stagenet deployment (one machine only); a developer path to it (Q3: no, RS M5).
+- **D4. Everything under `<data>`;** nothing in the plugin folder; `<data>` stays after uninstall. Alternative: draft 3's writes in the alpha folder (no alpha folder exists on a user's machine).
+- **D5. The developer overrides stay,** visible as a badge; the compiled-in alpha folder goes. Alternative: compile them out of the release build (rejected: the UI tests drive the built module with `XMR_PILOT_BIN`).
+- **D6. LEZ admin A1 + B1:** each program's admin is its own header account; C learns P's address from its admin-written `CFG`; only the policy is compiled in (`LEZ` 2.5). Alternatives: `DESIGN` 2.1's table (A2-A5, B2-B4, a run-time policy, a published admin key).
+- **D7. Every v2 deploy is immutable,** for every kind. Alternative: mutable dev deploys (the header key could then replace code).
+- **D8. Two program ABIs, v1 frozen** at the tag `v1-alpha`; the tools carry only v2. Alternative: a feature flag (any edit to the shared crates changes the v1 images).
+- **D9. Programs flat at the top of the plugin's `lib/`,** guests in `lib/programs/`. Alternative: a Nix closure as in chess (ships nothing to a catalogue user).
+- **D10. The lookup order** of section 3 and `--resources`. Alternative: the compiled-in alpha folder.
+- **D11. No Python and no alpha files at run time:** the standalone sequencer driver in Rust, LEZ's `local.json` template embedded, the test public keys compiled into the admin tool. Alternative: ship the scripts and require Python 3 (NixOS has no `/usr/bin/python3`).
+- **D12. Each chain runs on its own copy of the LEZ binaries,** checked against a compiled-in list of accepted builds. Cost: about 142 MB per mode on macOS (`sequencer_service` 83.9 MB and `wallet` 58.0 MB in the Nix build without rapidsnark). Alternative: run from the plugin folder (an upgrade would change a running chain's binaries).
+- **D13. Official Monero v0.18.5.5 binaries on every platform,** fetched by sha256 checked against the clearsigned `hashes.txt`. Alternative: nixpkgs' `monero-cli` (Linux only, other versions).
+- **D14. LEZ built in Nix from LEZ's own flake,** in-process variant, without funded test accounts, with a WAL cap (64 MiB, so under 80 MB) and without rapidsnark (the vendored `rust-rapidsnark` is patched to link no native library, `LEZ` 8.1). Alternative: the official `lez_core` package (another version, a library, not these CLIs).
+- **D15. The five programs built in Nix from `crates/`,** Rust 1.94.1, with the Linux changes of section 2. Alternative: binaries from a developer's machine (local paths inside, macOS only).
+- **D16. Prebuilt v2 guests committed with a manifest;** checked by sha256, by image id against reviewed source, by a blocking macOS rebuild in CI, and by the chain's own read-back after deploy. Alternative: build guests in CI (needs rzup, which Nix lacks) or per install (a toolchain on every machine).
+- **D17. A root flake and CI workflows:** a read-only `ci.yml`, and a `release.yml` that builds the three platform files for a draft release with provenance, one upload job holding write rights. Alternative: build on the publisher's Mac (no Linux builds).
+- **D18. Size gates** in CI: one variant fails above 300 MB, one platform file above 150 MB, the merged file above 450 MB, merged uncompressed above 900 MB. Alternative: no gate (Basecamp's 10-minute download and 1 GiB decompression caps would fail in the field).
+- **D19. The signing hand-off:** CI stops at unsigned files on a draft release; the publisher checks them (T8, `check-candidate.sh`) and merges, signs and publishes with `release.sh`, unchanged. Alternative: signing in CI (puts the publisher key on a runner).
+
 ## 10. Research behind this design
 
 From 9 December 2026:
@@ -559,6 +700,15 @@ From 11 December 2026 (phase D's code, reports and evidence):
 - With `lez_agreement_required`, the coordinator's `create` omits the address and marks its record `"address_withheld": true`. Its `address` and `bootstrap` refuse until `lez-agreement.json` exists, and the coordinator checks only that file's shape (fix.md L13). The coordinator's refusal text names an absolute path, and so does the relayer's `evidence` field.
 - `xmr-lez-relayer status` shows only the latest `tx-log.jsonl` entry per op, so after a rerun the log shows `already_published`, not the send (stagenet `publish.md`).
 - Publish costs about 8.6 M fee units and consume about 1.5 M. The relayer starts with 10^12 (`LEZ` 6.2; the relayer README's live check).
+
+From 12 December 2026 (phase G; `DESIGN` and its sources `catalogue.md` and `app-deps.md`):
+
+- A catalogue entry is one `.lgx` per version holding all three platform variants. Basecamp downloads the whole file with a 600 s cap on the transfer, then installs only the host's variant (catalogue F16, F17). An upgrade replaces the plugin folder, and nothing in it is carried over (F17). File modes survive extraction (F18). Decompression is capped at 1 GiB (F19).
+- Only `$out/lib` and asset folders enter a package. The chess app bundles no executable: its Stockfish path points into a Nix store the user does not have (F4-F6, F11).
+- `modulePath()` is the folder of the plugin file, declared in the SDK beside `instancePersistencePath()` (`logos_module_context.h:105-107`).
+- nix-bundle-dir traces only the files at the top of `lib/` and leaves glibc, libstdc++ and libgcc_s to the host on Linux; the catalogue's other Linux apps already need glibc 2.38.
+- Measured on macOS: the nine programs are about 213 MB uncompressed (190 MB stripped) and about 122-125 MB compressed; the merged package for three platforms is estimated at about 375 MB.
+- Measured on macOS, 13 December 2026: a local build of the integrated tree, with the one-line fix of the build's file set (`vectors/`) that is now in the tree. The darwin-arm64 `.lgx` is 128.7 MB (128,698,067 B). Its variant is 221.9 MB uncompressed (221,906,640 B, 37 files). Both are under the warning gates of 135 MB and 250 MB. The Linux files and the merged file are measured in CI.
 
 ## Changelog
 
@@ -623,5 +773,55 @@ Corrections (fix-pilot, 12 December 2026; draft 3 stays the binding draft; `buil
 - **4, state:** the LEZ part after `stop`, `port_base` and `missing` (E1 Findings 1, 2 and 6); `pilot-state.json` read fail-closed (review-pilot H1).
 - **8:** the second `lez_publish` and `lez_consume` are refused by the pilot under section 4's `can_send`; `already_*` comes from the relayer's own rerun (E1's spec error 1).
 - **9:** the programs folder override's reason no longer says `alpha/target/release` does not exist (R01's spec error); app-dev's port, policy and homes are checked on every command, and its root never lies inside alpha (review-tools M1, L7).
+
+Draft 4 (12 December 2026, phase G task D01): the installable package 0.2.0, from `DESIGN` 5.1 as amended by its draft 2 (review findings RS and RF) and spike S0 (PASS: a header account works as its program's admin). Each item names its design decision.
+
+- **Header:** draft 4 status; 0.2.0 statements govern; v1-alpha text at the tag `v1-alpha`.
+- **1:** installed from the thehat catalogue with every program in the package; stagenet gets its own LEZ chain and funder per install (D1-D3).
+- **2:** the sequencer is driven by the Rust standalone module, no `python3` (D11); the stagenet sequencer is always the install's own and the app stops it (D3, RS L7); children lose `CARGO_HOME`; the `build-programs` timeout goes and step timeouts follow the block interval (RF L3); run-record sweeps and `PR_SET_PDEATHSIG` on Linux (RS M4); Linux `/proc` inspection failing closed (RS M3); foreign sequencer records ignored (RS L6).
+- **3:** "Programs" rewritten: bundled, found through `modulePath()` and `--resources`, overrides for developers with a badge (D5, D9, D10); no toolchain; LEZ binaries copied per chain and checked against an accepted list (D12, RS L2); run-time mode check (RS L8); the data tree gains `stagenet/lez/`, `stagenet/funder/`, `<mode>/lez/bin/` and `<mode>/secrets/ringdb/` (RS L1); outside `<data>` becomes nothing; `<data>` stays after uninstall (D4, RS L7); ports B+90 and B+91; `--port-base`; nothing written in the plugin folder.
+- **4:** `serve --resources`; hello gains `package_version`, `platform` and `resources`; `missing` names package files; dev step 2 becomes `install-programs`; the stagenet own-chain setup with epoch 202 replaces the registration on the alpha's deployment (D3, Q2, RS L6); `lez_setup` changes meaning on stagenet; `funder_details` gains the balance and is stagenet only (D2, RS L4); state gains the image ids.
+- **5:** no new `PROP`; the override flag travels in `stateJson`.
+- **6:** the error card names the package; the funder card; `THIS COMPUTER`; the override badge; the image ids; stagenet's setup steps.
+- **7:** download size and speed, disk growth, stagenet's outbound connections, uninstall, the Linux floor; the admin limit text for v2 (`LEZ` 10.1).
+- **8:** T5-T13.
+- **9:** D1-D19 with their alternatives.
+- **10:** the catalogue and bundling facts.
+
+Draft 4, D02 (13 December 2026, phase G task D02): in line with the final build reports and code. Measured test numbers (T6-T13) are left for the hand-off.
+
+- **Header:** the D02 note.
+- **2:** the LEZ binaries' WAL bound (a 64 MiB setting, a WAL under 80 MB) and no rapidsnark.
+- **3:**
+  - the data tree gains `coordinator/wallet-rpc.json` and `stagenet/node-pins-accepted.json`;
+  - a new paragraph says how each wallet RPC gets the ring database (`serve --ringdb-dir`, `wallet-rpc.json`), the fallbacks, and stagenet's `stagenet/` subfolder.
+- **4:**
+  - the command `accept_node_pin`;
+  - a new paragraph on node certificates: checked before first use, a match pins silently, and a mismatch emits `node_pin_mismatch` and pins nothing; loaded setups are checked too; the view's answer is still open;
+  - the `node_pin_mismatch` event.
+- **7:** the WAL bound.
+- **8:**
+  - T5: no rapidsnark libraries or rpath, and the size gate values;
+  - T11: the 80 MB bound and the block count.
+- **9:** D12's measured binary sizes; D14 without rapidsnark.
+- **10:** the measured darwin-arm64 sizes.
+
+Draft 4, D03 (13 December 2026, phase G round 3, task D03): in line with the round-3 reports F02, U02, N07, SF1 and the tests Y01, V01 and K02. Measured test numbers (T6-T13) stay for the hand-off, except dev's growth rate, which the README states (R3-D10).
+
+- **Header:** the D03 note.
+- **2:** a start accepted before or during the startup sweep runs after it (R3-D1); the sequencer's spawn record and the record-based stop (R3-D2).
+- **3:** `XMR_PILOT_RESOURCES` (lookup order, `--resources`, the error card, the forwarded list); the spawn record in the data tree.
+- **4:** the view's answer to a changed certificate replaces "not offered yet"; equivocation on the install's one set; state: `install-programs` with `build-programs` still read, the image ids (example and prose), `lez.admin` and its exception to the no-path rule.
+- **5:** `SLOT acceptNodePin`; `node_pins` in `stateJson`.
+- **6:** `ONE COMPUTER`; the operator command groups and their texts; the certificate notice and confirmation; the path exception for the operator commands.
+- **7:** "this computer" in the view's limits; the info log cap; dev's measured growth.
+- **8:** the fake's `XMR_FAKE_NODE_PIN`, `accept_node_pin`, `lez.admin` and real ids; the UI certificate case; the real UI run with `XMR_PILOT_RESOURCES`; round 3's new unit and node tests.
+- **4 (repair R3-2-D03):** the State example's publish and consume `shown_as` say "this computer", as the 0.2.0 pilot writes them (`crates/xmr-pilot/src/wording.rs`, R3-1-F02).
+- **Fix VF-D03 (13 December 2026, after the verification VJ):**
+  - **1:** "on this computer" (VD-10).
+  - **4:** node certificates are fetched and checked at every stagenet start, as VF-F02 implements (VD-6, VB2-1), and the "pinned" fingerprint is the recorded one after the first setup; `lez.programs`' image ids are the mode's trusted ids, compiled in (VD-3).
+  - **6:** the image ids are compiled in, not read back by `show`, and the admin tool checks the deployed images (VD-3); the operator commands work only while the stagenet stack runs (VD-8).
+  - **7:** the 0.2.0 list is on the catalogue page and in the README, not in the limits notice (VD-12); the disk each mode takes at its first start (VD-2).
+  - **8:** T8 and T13 name the publisher (VP-2).
 
 Disclaimer (12 December 2026; draft 3 stays the binding draft): **7:** the approved app disclaimer from `build-reports/phase-e-2026-12-11/PUBLISH-RULES.md` heads the limits notice and `metadata.json`'s description.

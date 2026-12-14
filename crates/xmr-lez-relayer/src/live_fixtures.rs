@@ -67,6 +67,11 @@ fn r7_finds_the_publish_in_a_real_transaction_and_in_its_block() {
     assert_eq!((r.fee.gas_exec, r.fee.gas_stor, r.fee.fee_base, r.fee.tip, r.fee.refund), (1_081_495, 1_305, 8_662_400, 0, 2_162_992));
 }
 
+/// The recorded `Consume` is ABI v1 (sent 11 December, before phase G). The
+/// v2 decoder still finds its statement here because the message is followed
+/// by more than 32 bytes in the transaction, read as `attest_program`; the
+/// hash check is what matters (a v1 message at the very end is not found, as
+/// `v2_consume_layout_names_p_and_declares_ps_vp` shows).
 #[test]
 fn k6_recognizes_the_consume_in_a_real_transaction() {
     let (_, hash) = published();

@@ -143,6 +143,8 @@ exit_codes! {
     BadConfig = 81, BAD_CONFIG;
     /// `USED` holds the admin's block (tag 0x26).
     AgreementBlocked = 82, AGREEMENT_BLOCKED;
+    /// `Consume` names a P other than `CFG.attest_program` (B1, stage 1).
+    AttestProgramMismatch = 83, ATTEST_PROGRAM_MISMATCH;
 }
 
 impl core::fmt::Display for ExitCode {

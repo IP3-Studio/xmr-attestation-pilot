@@ -5,6 +5,7 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QStringList>
 
 namespace xmr_alpha {
 class PilotBridge;
@@ -44,6 +45,9 @@ public:
     void lezStatus(QString agreementId) override;
     void resetDev() override;
     void revealFunder() override;
+    // R3-D3: the user's confirmed answer to a node certificate the pilot
+    // showed (state's "node_pins"); see PilotBridge::acceptNodePin.
+    void acceptNodePin(QString node, QString fingerprint) override;
 
 protected:
     void onContextReady() override;
@@ -56,6 +60,12 @@ private:
     // For a slot that takes an agreement id: refuses a malformed one, else
     // forwards `cmd` with {"agreement_id": id}.
     void forwardForAgreement(const QString& cmd, const QString& agreementId);
+    // The plugin's own folder: modulePath(), else the folder of the file
+    // dladdr names for this plugin; empty if neither is known.
+    QString pluginFolder() const;
 
     xmr_alpha::PilotBridge* m_bridge = nullptr;  // a child QObject
+    // The developer overrides in force (names only), copied into every
+    // stateJson as "override": true (design phase G, D5).
+    QStringList m_overrides;
 };

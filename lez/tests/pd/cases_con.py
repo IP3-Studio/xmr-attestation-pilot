@@ -376,7 +376,7 @@ def con_009(ctx, rec):
     rec.check("CFG unchanged by the refusal", cfg0, ctx.record(ctx.C, cm.cfg_seed(ctx.app_id)))
     forced = False
     try:
-        call = ctx.admin_call(ctx.C, cm.msg_set_config(ctx.app_id, 4, MAX_AMOUNT, [ctx.set_id]), cm.cfg_seed(ctx.app_id))
+        call = ctx.admin_call(ctx.C, cm.msg_set_config(ctx.app_id, 4, MAX_AMOUNT, [ctx.set_id], ctx.P), cm.cfg_seed(ctx.app_id))
         res = ctx.send(call, payer=ctx.admin_wallet(), label="send raw SetConfig (min_threshold 4)")
         forced = True
         rec.note("raw_set_config", res)

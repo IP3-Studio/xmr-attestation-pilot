@@ -37,6 +37,12 @@
 use serde_json::{json, Value};
 
 use crate::protocol::Mode;
+
+/// The install's stagenet funder wallet (design D2). The path is explicit
+/// because `tests/supervision.rs` includes this file with `#[path]`, which
+/// would otherwise look for the child beside the test.
+#[path = "payment/funder.rs"]
+pub mod funder;
 use crate::state::{LezAgreementStep, PayState, PayView, Stage};
 use crate::util::scrub;
 

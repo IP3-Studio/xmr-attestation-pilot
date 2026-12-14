@@ -1,4 +1,4 @@
-"""The context every case gets: one throwaway deployment on one standalone sequencer.
+"""The context every case gets: one app-stagenet deployment (programs ABI v2) on one standalone sequencer.
 
 `Ctx` runs the admin and relayer CLIs and parses their JSON, reads LEZ over JSON-RPC, makes
 wallet homes and funded payers, sends raw instructions or dry runs through LEZ's `wallet`,
@@ -203,13 +203,9 @@ class Ctx:
         return c
 
     def admin(self, cmd, *args, label=None, timeout=900) -> Cmd:
+        """The v2 admin tool. No --alpha and no XMR_ALPHA_DIR: an app-dev deployment lives at --root only."""
         argv = [os.path.join(self.tools_dir, "xmr-lez-admin"), cmd, "--deployment", self.name, "--root", self.root, *args]
-        env = dict(os.environ)
-        if self.build_root:
-            env["XMR_LEZ_BUILD_ROOT"] = self.build_root
-        if self.cargo_target:
-            env["CARGO_TARGET_DIR"] = self.cargo_target
-        env["CARGO_HOME"] = os.path.join(ALPHA, ".cargo-home")
+        env = {k: v for k, v in os.environ.items() if k not in ("XMR_ALPHA_DIR", "XMR_LEZ_BUILD_ROOT")}
         return self.run(argv, label or f"admin {cmd}", env=env, timeout=timeout)
 
     def relayer(self, cmd, *args, label=None, timeout=600) -> Cmd:
@@ -245,6 +241,10 @@ class Ctx:
 
     def balance(self, account_b58: str) -> int:
         return int(self.rpc("getAccountBalance", [account_b58]))
+
+    def nonce(self, account_b58: str) -> int:
+        r = self.rpc("getAccountsNonces", [[account_b58]])
+        return int(r[0]) if isinstance(r, list) else int(r)
 
     def view_state(self, account, program):
         """The actor state of `account` for `program` (bytes), or None when absent (2.4 item 4)."""
@@ -434,24 +434,26 @@ class Ctx:
                     [cm.seed_arg(cm.out_seed(xmr_network, txid, output_index)), cm.seed_arg(cm.app_seed(app_id)), cm.CLOCK_ARG])
 
     def consume_call(self, statement_bytes: bytes, action_ref: bytes = None, *, app_id=None, agreement_id=None,
-                     message: bytes = None) -> Call:
-        """A raw Consume (3.4); action_ref defaults to 2.3's hash for the agreement."""
+                     message: bytes = None, attest_program=None) -> Call:
+        """A raw Consume (3.4); action_ref defaults to 2.3's hash for the agreement; the message names
+        `attest_program` (default this deployment's P, ABI v2)."""
         if agreement_id is None:
             st = ref.ref.decode_statement(statement_bytes)
             app_id = app_id or st.app_id
             agreement_id = st.agreement_id
         app_id = app_id or self.app_id
         action_ref = action_ref if action_ref is not None else cm.action_reference(agreement_id)
-        msg = message if message is not None else cm.msg_consume(statement_bytes, action_ref)
+        msg = message if message is not None else cm.msg_consume(statement_bytes, action_ref, attest_program or self.P)
         return Call(self.C, msg, cm.seed_arg(cm.used_seed(app_id, agreement_id)),
                     [cm.seed_arg(cm.cfg_seed(app_id)), cm.seed_arg(cm.agr_seed(app_id, agreement_id)),
                      cm.foreign_pda_arg(self.P, cm.vp_seed(app_id, agreement_id)),
                      cm.seed_arg(cm.act_seed(app_id, agreement_id)), cm.CLOCK_ARG])
 
     def admin_call(self, program: str, message: bytes, to_seed: bytes, *, extra=(), signer=None) -> Call:
-        """A raw admin instruction (3.4): root pda:<to_seed>, `extra` actors, then `<signer>@<program>:sign`
-        (signer defaults to the admin; give the relayer's id for NotAdmin cases)."""
-        signer = signer or self.admin_id
+        """A raw admin instruction (3.4): root pda:<to_seed>, `extra` actors, then `<signer>@<program>:sign`.
+        ABI v2 (A1): the admin is the program's own header account, so signer defaults to `program`
+        (its key is in the admin's wallet home, which pays); give another id for NotAdmin cases."""
+        signer = signer or program
         return Call(program, message, cm.seed_arg(to_seed), list(extra) + [f"{signer}@{program}:sign"])
 
     # ------------------------------------------------------------ agreements and packages

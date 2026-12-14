@@ -28,6 +28,27 @@ pub const PROTOCOL: u64 = 2;
 /// the crate's `Cargo.toml` (still 0.1.0), because the spec fixes the hello
 /// line.
 pub const VERSION: &str = "0.2.0";
+/// The Basecamp package's version, in the hello line (design 5.1, `APP`
+/// section 4). The package build may set it with `XMR_PACKAGE_VERSION` at
+/// compile time (from `basecamp/metadata.json`); else 0.2.0, the first
+/// installable package (design D1).
+pub const PACKAGE_VERSION: &str = match option_env!("XMR_PACKAGE_VERSION") {
+    Some(v) => v,
+    None => "0.2.0",
+};
+/// The platform, as the package's variant names it (`darwin-arm64`,
+/// `linux-x86_64`, `linux-aarch64`; catalogue.md F17).
+pub const PLATFORM: &str = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "darwin-arm64"
+} else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+    "darwin-x86_64"
+} else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x86_64"
+} else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+    "linux-aarch64"
+} else {
+    "unknown"
+};
 /// The most process groups one `children` event lists (the backend's
 /// `kMaxChildGroups`).
 pub const MAX_CHILD_GROUPS: usize = 256;
@@ -312,15 +333,66 @@ fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
 
+/// Where the programs came from, for the hello line: the package's own
+/// (`bundled`) or a developer override (`override`; design D5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resources {
+    Bundled,
+    Override,
+}
+
+impl Resources {
+    pub fn name(self) -> &'static str {
+        match self {
+            Resources::Bundled => "bundled",
+            Resources::Override => "override",
+        }
+    }
+}
+
+/// Set once by `serve`, before the hello line is written.
+static HELLO_RESOURCES: std::sync::OnceLock<Resources> = std::sync::OnceLock::new();
+
+/// Record where the programs came from; the hello line then carries the
+/// package version, the platform and `resources`. Once only.
+pub fn set_hello_resources(r: Resources) {
+    let _ = HELLO_RESOURCES.set(r);
+}
+
 /// The first stdout line. The real pilot is never fake.
 pub fn hello() -> Value {
-    json!({"event": "hello", "protocol": PROTOCOL, "version": VERSION, "fake": false})
+    hello_for(HELLO_RESOURCES.get().copied())
+}
+
+/// The hello line for `resources`: with `None` (no `serve`, e.g. a unit
+/// test) the protocol 2 line of draft 3, without the phase G fields.
+pub fn hello_for(resources: Option<Resources>) -> Value {
+    let mut v = json!({"event": "hello", "protocol": PROTOCOL, "version": VERSION, "fake": false});
+    if let Some(r) = resources {
+        v["package_version"] = json!(PACKAGE_VERSION);
+        v["platform"] = json!(PLATFORM);
+        v["resources"] = json!(r.name());
+    }
+    v
 }
 
 /// The hello line as written, keys in the spec's order:
-/// `{"event":"hello","protocol":2,"version":"0.2.0","fake":false}`.
+/// `{"event":"hello","protocol":2,"version":"0.2.0","fake":false,`
+/// `"package_version":"0.2.0","platform":"darwin-arm64","resources":"bundled"}`
+/// (the last three once `serve` has set [`set_hello_resources`]).
 pub fn hello_line() -> String {
-    format!(r#"{{"event":"hello","protocol":{PROTOCOL},"version":"{VERSION}","fake":false}}"#)
+    hello_line_for(HELLO_RESOURCES.get().copied())
+}
+
+pub fn hello_line_for(resources: Option<Resources>) -> String {
+    let base = format!(r#"{{"event":"hello","protocol":{PROTOCOL},"version":"{VERSION}","fake":false"#);
+    match resources {
+        None => format!("{base}}}"),
+        Some(r) => {
+            let s = |v: &str| Value::from(v).to_string();
+            format!(r#"{base},"package_version":{},"platform":{},"resources":{}}}"#, s(PACKAGE_VERSION), s(PLATFORM), s(r.name()))
+        }
+    }
 }
 
 pub fn reply_ok(id: &str, result: Value) -> Value {
@@ -467,6 +539,24 @@ mod tests {
         assert_eq!(hello(), json!({"event": "hello", "protocol": 2, "version": "0.2.0", "fake": false}));
         assert_eq!(hello_line(), r#"{"event":"hello","protocol":2,"version":"0.2.0","fake":false}"#);
         assert_eq!(serde_json::from_str::<Value>(&hello_line()).unwrap(), hello());
+        // Phase G (X01): with `serve`'s resources the line gains the package
+        // version, the platform and `resources`, in that order.
+        assert_eq!(
+            hello_line_for(Some(Resources::Bundled)),
+            format!(r#"{{"event":"hello","protocol":2,"version":"0.2.0","fake":false,"package_version":"{PACKAGE_VERSION}","platform":"{PLATFORM}","resources":"bundled"}}"#)
+        );
+        for r in [Resources::Bundled, Resources::Override] {
+            let v: Value = serde_json::from_str(&hello_line_for(Some(r))).unwrap();
+            assert_eq!(v, hello_for(Some(r)));
+            assert_eq!(v["resources"], r.name());
+            assert_eq!(v["package_version"], PACKAGE_VERSION);
+            assert_eq!(v["platform"], PLATFORM);
+            assert_eq!(v["protocol"], 2);
+        }
+        assert_eq!(hello_for(None), json!({"event": "hello", "protocol": 2, "version": "0.2.0", "fake": false}));
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(PLATFORM, "darwin-arm64");
+        assert!(["darwin-arm64", "linux-x86_64", "linux-aarch64"].contains(&PLATFORM), "{PLATFORM}");
         assert_eq!(reply_ok("4", json!({})), json!({"id": "4", "ok": true, "result": {}}));
         assert_eq!(reply_err(None, "no"), json!({"id": null, "ok": false, "error": "no"}));
         assert_eq!(reply("5", Err("no".into())), json!({"id": "5", "ok": false, "error": "no"}));

@@ -10,7 +10,8 @@ mod params {
     include!(concat!(env!("OUT_DIR"), "/params.rs"));
 }
 
-const PARAMS: AttestParams = AttestParams { admin: params::ADMIN, policy: params::POLICY };
+// ABI v2: the policy only; P's admin is its own header account (A1).
+const PARAMS: AttestParams = AttestParams { policy: params::POLICY };
 
 fn handle(input: &ReceiveInput) -> Response {
     // Keeps the parameter mark in the binary (guest/build.rs; review-programs M-1).

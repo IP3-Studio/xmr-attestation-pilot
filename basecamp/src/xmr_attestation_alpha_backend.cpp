@@ -4,11 +4,45 @@
 #include "pilot_protocol.h"
 
 #include <QDir>
+#include <QFile>
 #include <QJsonDocument>
 #include <QProcessEnvironment>
 #include <QTimer>
 
+#include <dlfcn.h>
+
 using xmr_alpha::PilotBridge;
+
+namespace {
+
+// A symbol of this plugin, for dladdr.
+void pluginAnchor() {}
+
+// The plugin file this code was loaded from, through dladdr: the fallback
+// when the host leaves modulePath() empty (design phase G, 3.2). Empty if
+// dladdr cannot say.
+QString pluginFileFromDladdr()
+{
+    Dl_info info {};
+    if (::dladdr(reinterpret_cast<const void*>(&pluginAnchor), &info) == 0 || !info.dli_fname)
+        return QString();
+    return QFile::decodeName(info.dli_fname);
+}
+
+} // namespace
+
+QString XmrAttestationAlphaBackend::pluginFolder() const
+{
+    const QString fromHost = xmr_alpha::pluginFolder(QString::fromStdString(modulePath()));
+    if (!fromHost.isEmpty())
+        return fromHost;
+    // A relative dli_fname would be resolved against Basecamp's working
+    // folder: only an absolute one is used.
+    const QString file = pluginFileFromDladdr();
+    if (!QDir::isAbsolutePath(file))
+        return QString();
+    return xmr_alpha::pluginFolder(file);
+}
 
 XmrAttestationAlphaBackend::XmrAttestationAlphaBackend() = default;
 
@@ -28,12 +62,17 @@ void XmrAttestationAlphaBackend::onContextReady()
     PilotBridge::Options options;
     options.dataDir = QString::fromStdString(instancePersistencePath());
     options.homeDir = QDir::homePath();
-    options.paths = xmr_alpha::resolvePilotPaths(env, options.homeDir);
+    // Design phase G, D10: the pilot and its programs are the package's own,
+    // in the plugin folder, unless a developer override names others.
+    options.paths = xmr_alpha::resolvePilotPaths(env, options.homeDir, pluginFolder());
     options.environment = xmr_alpha::curatedEnvironment(env);
+    m_overrides = options.paths.overrides;
+    if (!m_overrides.isEmpty())
+        qInfo("xmr_attestation_alpha: developer override: %s", qPrintable(m_overrides.join(QStringLiteral(", "))));
 
     m_bridge = new PilotBridge(options, this);
     QObject::connect(m_bridge, &PilotBridge::stateChanged, this,
-                     [this](const QString& state) { setStateJson(state); });
+                     [this](const QString& state) { setStateJson(xmr_alpha::withOverride(state, m_overrides)); });
     QObject::connect(m_bridge, &PilotBridge::runningChanged, this,
                      [this](bool running) { setPilotRunning(running); });
     QObject::connect(m_bridge, &PilotBridge::errorChanged, this,
@@ -195,6 +234,22 @@ void XmrAttestationAlphaBackend::lezStatus(QString agreementId)
 void XmrAttestationAlphaBackend::resetDev()
 {
     forward(QStringLiteral("reset_dev"));
+}
+
+void XmrAttestationAlphaBackend::acceptNodePin(QString node, QString fingerprint)
+{
+    // R3-D3: only after the user confirmed it in the view; the bridge sends
+    // it only for exactly a certificate the pilot showed (pins.rs checks the
+    // same again). Nothing is ever accepted automatically.
+    if (!xmr_alpha::isNodeName(node) || !xmr_alpha::isFingerprint(fingerprint)) {
+        refuse(QStringLiteral("That is not a node certificate the app is asking about, so nothing was sent."));
+        return;
+    }
+    if (!m_bridge) {
+        refuse(QStringLiteral("The app's backend is still starting; try again in a moment."));
+        return;
+    }
+    m_bridge->acceptNodePin(node, fingerprint);
 }
 
 void XmrAttestationAlphaBackend::revealFunder()

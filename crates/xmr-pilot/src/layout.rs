@@ -7,17 +7,40 @@
 //!   dev/                       one folder per mode, 0700
 //!     pilot-state.json         this program's non-secret state
 //!     setup.json               the deployment, API pins (and node pins)
+//!     node-pins-accepted.json  stagenet: node certificates the user accepted
+//!                              after a mismatch with the shipped ones (X05)
 //!     chain/                   monerod --regtest data (dev)
 //!     payer/                   the payer wallet (dev)
 //!     wallet-rpc.pid           the payer's (or funder's) wallet RPC
 //!     secrets/                 payer.password, the wallet RPC's log
+//!       ringdb/                every wallet RPC's --shared-ringdb-dir (RS L1)
 //!     observers/observer-N/    each observer's data folder
 //!     coordinator/             the coordinator's data folder
-//!   stagenet/                  the same, without chain/ and payer/
+//!     lez/                     the mode's own LEZ chain (admin root)
+//!       bin/                   its copy of sequencer_service and wallet (D12)
+//!   stagenet/                  the same, without chain/ and payer/, plus
+//!     funder/                  the install's funder wallet (D2)
 //! ```
 //!
-//! The stagenet funder is the alpha's own wallet, `alpha/run/wallets/funder`
-//! with its password in `alpha/run/secrets/funder.password`.
+//! Phase G (X01, 12 December, design draft 2 D10): the programs come from
+//! one of two places.
+//! - **Resources** (`serve --resources DIR`, the installed app): every
+//!   program is `DIR/<name>`, Monero and LEZ included, and the prebuilt
+//!   guests are in `DIR/programs/<policy>`. No `cargo`, rzup, `build.sh`,
+//!   `.cargo-home` or Python is needed. The funder lives in
+//!   `<data>/stagenet/funder`. Nothing is written in `DIR`, which an
+//!   upgrade replaces.
+//! - **Alpha** (`serve --alpha DIR`, the developer override): the alpha
+//!   folder as before (`target/release`, `tools/monero-…`, `run/lez/bin`,
+//!   `lez_standalone.py`, `build.sh`), until the LEZ setup moves to
+//!   `install-programs` (X02) and the Rust standalone module (X02, X04).
+//!
+//! `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` override either; any override
+//! makes `hello` say `resources: override` ([`resources_kind`]).
+//!
+//! Without `--resources` the stagenet funder is the alpha's own wallet,
+//! `alpha/run/wallets/funder` with its password in
+//! `alpha/run/secrets/funder.password`.
 //!
 //! Phase E (P01, 11 December, `APP` draft 3 section 3): the port base B
 //! (`XMR_PILOT_PORT_BASE`) and its refused overlaps, the block probe list,
@@ -31,7 +54,14 @@ use std::path::{Path, PathBuf};
 
 use crate::protocol::Mode;
 
-pub const MONERO_DIR: &str = "tools/monero-aarch64-apple-darwin11-v0.18.5.5";
+/// The official Monero release folder inside the alpha folder (alpha mode
+/// only; in resources mode Monero is in the resources folder itself).
+#[cfg(target_os = "macos")]
+pub const ALPHA_MONERO_DIR: &str = "tools/monero-aarch64-apple-darwin11-v0.18.5.5";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub const ALPHA_MONERO_DIR: &str = "tools/monero-aarch64-linux-gnu-v0.18.5.5";
+#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_arch = "aarch64"))))]
+pub const ALPHA_MONERO_DIR: &str = "tools/monero-x86_64-linux-gnu-v0.18.5.5";
 /// The `app_id` every agreement carries, as in the phase C scripts.
 pub const APP_ID: &str = "xmr-attestation-pilot-alpha";
 /// Confirmations required (K).
@@ -59,15 +89,68 @@ pub const RISC0_FILES: [&str; 3] = [
     ".risc0/toolchains/v1.94.1-rust-aarch64-apple-darwin/bin/rustc",
     ".risc0/cpp/bin/riscv32-unknown-elf-gcc",
 ];
-/// `PATH` as launchd gives it to an app started from the Dock.
+/// `PATH` as launchd gives it to an app started from the Dock (macOS only).
+#[cfg(target_os = "macos")]
 pub const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+/// The `PATH` children get: launchd's on macOS, the plain system one on
+/// Linux. Every program is started by its absolute path; this is only for
+/// what a child itself may look up.
+#[cfg(target_os = "macos")]
+pub const CHILD_PATH: &str = LAUNCHD_PATH;
+#[cfg(not(target_os = "macos"))]
+pub const CHILD_PATH: &str = "/usr/bin:/bin";
+
+/// The five release programs, by file name.
+pub const RELEASE_PROGRAMS: [&str; 5] = ["xmr-pilot", "xmr-observer", "xmr-coordinator", "xmr-lez-relayer", "xmr-lez-admin"];
+/// The guests' folder below the resources folder (`programs/<policy>`).
+pub const GUESTS_DIR: &str = "programs";
+/// The same below the alpha folder (P05's committed v2 guests).
+pub const ALPHA_GUESTS_DIR: &str = "lez/programs/prebuilt/v2";
+/// The two guests in each policy's folder.
+pub const GUESTS: [&str; 2] = ["xmr_attest.bin", "xmr_consumer.bin"];
+/// The guests' manifest, beside the policy folders.
+pub const GUEST_MANIFEST: &str = "MANIFEST.json";
+
+/// The LEZ programs' policy for a mode: `development` for dev, `stage-a`
+/// for stagenet (design D3).
+pub fn policy(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Dev => "development",
+        Mode::Stagenet => "stage-a",
+    }
+}
 
 /// `path` is an executable file.
 pub fn is_executable(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The alpha's programs, in the alpha folder (`APP` section 3).
+/// Why a bundled file or folder may not be used (RS L8, design D12 note,
+/// X05): it must be a regular file (or a real folder, `dir`), not a
+/// symbolic link, owned by this user (or by root, who can replace anything
+/// anyway: a Nix store path), and neither group- nor world-writable.
+/// `None` when it may be used, or when it does not exist (then `missing`
+/// names it already).
+pub fn mode_problem(path: &Path, dir: bool) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    let kind_ok = if dir { m.file_type().is_dir() } else { m.file_type().is_file() };
+    if !kind_ok {
+        return Some(if dir { "not a folder" } else { "not a regular file" });
+    }
+    // SAFETY: getuid(2) cannot fail and touches no memory.
+    let me = unsafe { libc::getuid() };
+    if m.uid() != me && m.uid() != 0 {
+        return Some("not owned by this user");
+    }
+    if m.mode() & 0o022 != 0 {
+        return Some("writable by group or others");
+    }
+    None
+}
+
+/// The app's programs: in the resources folder (`--resources`), or in the
+/// alpha folder (`--alpha`, `APP` section 3).
 #[derive(Debug, Clone)]
 pub struct Programs {
     pub observer: PathBuf,
@@ -75,23 +158,45 @@ pub struct Programs {
     pub monerod: PathBuf,
     pub wallet_rpc: PathBuf,
     /// The folder of the five release programs: `$XMR_PILOT_PROGRAMS`, else
-    /// `<alpha>/target/release`.
+    /// the resources folder, else `<alpha>/target/release`.
     pub release: PathBuf,
     /// `release` came from `XMR_PILOT_PROGRAMS`.
     pub release_from_env: bool,
     pub pilot: PathBuf,
     pub relayer: PathBuf,
     pub admin: PathBuf,
+    /// Alpha mode only; empty in resources mode (no Python there).
     pub lez_standalone: PathBuf,
+    /// Alpha mode only; empty in resources mode (no guest build there).
     pub build_sh: PathBuf,
+    /// Alpha mode only; empty in resources mode.
     pub python3: PathBuf,
-    /// Dev's LEZ bin folder: `$XMR_LEZ_BIN_DIR`, else `<alpha>/run/lez/bin`.
+    /// Dev's LEZ bin folder: `$XMR_LEZ_BIN_DIR`, else the resources folder,
+    /// else `<alpha>/run/lez/bin`. In resources mode this is the source
+    /// `init --bin-dir … --copy-binaries` copies into
+    /// [`ModeDir::lez_bin_dir`]; the chain runs from the copy.
     pub lez_bin_dev: PathBuf,
     /// `lez_bin_dev` came from `XMR_LEZ_BIN_DIR`.
     pub lez_bin_dev_from_env: bool,
-    /// Stagenet's LEZ bin folder, the deployment's `bin_dir`
-    /// (`<alpha>/run/lez/bin`); `XMR_LEZ_BIN_DIR` never moves it.
+    /// Stagenet's LEZ bin folder. Resources mode: as dev's (the install's
+    /// own chain, design D3). Alpha mode: the deployment's `bin_dir`
+    /// (`<alpha>/run/lez/bin`), which `XMR_LEZ_BIN_DIR` never moves.
     pub lez_bin_stagenet: PathBuf,
+    /// `lez_bin_stagenet` came from `XMR_LEZ_BIN_DIR` (resources mode only).
+    pub lez_bin_stagenet_from_env: bool,
+    /// The folder holding `<policy>/{xmr_attest,xmr_consumer}.bin` and
+    /// `MANIFEST.json`: `<resources>/programs`, or
+    /// `<alpha>/lez/programs/prebuilt/v2`.
+    pub guests: PathBuf,
+    /// The resources folder (`--resources`); `None` in alpha mode.
+    pub resources: Option<PathBuf>,
+}
+
+/// `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` from `env`, when set and not
+/// empty.
+fn overrides(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> (Option<PathBuf>, Option<PathBuf>) {
+    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    (var("XMR_PILOT_PROGRAMS"), var("XMR_LEZ_BIN_DIR"))
 }
 
 impl Programs {
@@ -103,8 +208,8 @@ impl Programs {
     /// The defaults, with `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` from
     /// the environment when they are set and not empty.
     pub fn from_env(alpha: &Path) -> Programs {
-        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        Programs::with_dirs(alpha, var("XMR_PILOT_PROGRAMS"), var("XMR_LEZ_BIN_DIR"))
+        let (programs, lez_bin) = overrides(|k| std::env::var_os(k));
+        Programs::with_dirs(alpha, programs, lez_bin)
     }
 
     /// `programs` replaces `<alpha>/target/release` for all five release
@@ -114,7 +219,7 @@ impl Programs {
         let release = programs.unwrap_or_else(|| alpha.join(RELEASE_DIR));
         let lez_bin_dev_from_env = lez_bin.is_some();
         let lez_bin_dev = lez_bin.unwrap_or_else(|| alpha.join(LEZ_BIN_DIR));
-        let monero = alpha.join(MONERO_DIR);
+        let monero = alpha.join(ALPHA_MONERO_DIR);
         Programs {
             observer: release.join("xmr-observer"),
             coordinator: release.join("xmr-coordinator"),
@@ -131,12 +236,107 @@ impl Programs {
             lez_bin_dev,
             lez_bin_dev_from_env,
             lez_bin_stagenet: alpha.join(LEZ_BIN_DIR),
+            lez_bin_stagenet_from_env: false,
+            guests: alpha.join(ALPHA_GUESTS_DIR),
+            resources: None,
         }
     }
 
+    /// Resources mode with no environment override: every program is
+    /// `<resources>/<name>` (design D10).
+    pub fn in_resources(resources: &Path) -> Programs {
+        Programs::with_resources(resources, None, None)
+    }
+
+    /// Resources mode, with `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` from
+    /// the environment when they are set and not empty.
+    pub fn from_env_resources(resources: &Path) -> Programs {
+        let (programs, lez_bin) = overrides(|k| std::env::var_os(k));
+        Programs::with_resources(resources, programs, lez_bin)
+    }
+
+    /// Resources mode: the five release programs, Monero's two and LEZ's two
+    /// are files in `resources`, and the guests are in
+    /// `resources/programs/<policy>`. `programs` replaces the folder of the
+    /// five release programs; `lez_bin` that of LEZ's two, for both modes.
+    pub fn with_resources(resources: &Path, programs: Option<PathBuf>, lez_bin: Option<PathBuf>) -> Programs {
+        let release_from_env = programs.is_some();
+        let release = programs.unwrap_or_else(|| resources.to_path_buf());
+        let lez_from_env = lez_bin.is_some();
+        let lez_bin = lez_bin.unwrap_or_else(|| resources.to_path_buf());
+        Programs {
+            observer: release.join("xmr-observer"),
+            coordinator: release.join("xmr-coordinator"),
+            monerod: resources.join("monerod"),
+            wallet_rpc: resources.join("monero-wallet-rpc"),
+            pilot: release.join("xmr-pilot"),
+            relayer: release.join("xmr-lez-relayer"),
+            admin: release.join("xmr-lez-admin"),
+            release,
+            release_from_env,
+            lez_standalone: PathBuf::new(),
+            build_sh: PathBuf::new(),
+            python3: PathBuf::new(),
+            lez_bin_dev: lez_bin.clone(),
+            lez_bin_dev_from_env: lez_from_env,
+            lez_bin_stagenet: lez_bin,
+            lez_bin_stagenet_from_env: lez_from_env,
+            guests: resources.join(GUESTS_DIR),
+            resources: Some(resources.to_path_buf()),
+        }
+    }
+
+    /// Started with `--resources`.
+    pub fn is_resources(&self) -> bool {
+        self.resources.is_some()
+    }
+
+    /// An environment variable moved a program folder.
+    pub fn env_override(&self) -> bool {
+        self.release_from_env || self.lez_bin_dev_from_env || self.lez_bin_stagenet_from_env
+    }
+
     /// Every program of the salvaged Monero stack is an executable file.
+    /// Resources mode adds the mode check of every bundled file and folder
+    /// ([`Programs::unsafe_files`]): the engine reads this when it is made
+    /// and again at each start, before anything is spawned, and refuses to
+    /// start while it is false (RS L8, X05).
     pub fn all_present(&self) -> bool {
-        [&self.observer, &self.coordinator, &self.monerod, &self.wallet_rpc].iter().all(|p| is_executable(p))
+        [&self.observer, &self.coordinator, &self.monerod, &self.wallet_rpc].iter().all(|p| is_executable(p)) && self.unsafe_files().is_empty()
+    }
+
+    /// Resources mode: each bundled program, guest, manifest and folder
+    /// that fails [`mode_problem`], as `missing` names it plus the reason,
+    /// e.g. `monerod (writable by group or others)`. Both modes' files are
+    /// checked, so either mode's start is refused. Alpha mode: empty (the
+    /// developer's own folders).
+    pub fn unsafe_files(&self) -> Vec<String> {
+        let Some(res) = &self.resources else { return Vec::new() };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        let mut folders = vec![(res.clone(), "the plugin folder".to_string())];
+        if self.guests.starts_with(res) {
+            folders.push((self.guests.clone(), format!("{GUESTS_DIR}/")));
+            for mode in [Mode::Dev, Mode::Stagenet] {
+                folders.push((self.guests_dir(mode), format!("{GUESTS_DIR}/{}/", policy(mode))));
+            }
+        }
+        for (path, name) in folders {
+            if let Some(why) = mode_problem(&path, true) {
+                out.push(format!("{name} ({why})"));
+            }
+        }
+        for mode in [Mode::Dev, Mode::Stagenet] {
+            for (path, name) in self.needed(mode) {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                if let Some(why) = mode_problem(&path, false) {
+                    out.push(format!("{name} ({why})"));
+                }
+            }
+        }
+        out
     }
 
     /// The mode's LEZ bin folder.
@@ -157,10 +357,26 @@ impl Programs {
         self.lez_bin(mode).join("wallet")
     }
 
+    /// The mode's prebuilt guests: `<guests>/<policy>` (`install-programs
+    /// --from`).
+    pub fn guests_dir(&self, mode: Mode) -> PathBuf {
+        self.guests.join(policy(mode))
+    }
+
+    /// The guests' manifest, `<guests>/MANIFEST.json`.
+    pub fn guest_manifest(&self) -> PathBuf {
+        self.guests.join(GUEST_MANIFEST)
+    }
+
     /// The programs a mode needs, each with the name `missing` gives it.
-    /// Dev also needs build.sh, `.cargo-home` and the toolchain (see
-    /// [`Toolchain`]), which [`Programs::missing`] adds.
+    /// Alpha mode: dev also needs build.sh, `.cargo-home` and the toolchain
+    /// (see [`Toolchain`]), which [`Programs::missing`] adds. Resources
+    /// mode: the package's files by their names in the package (the
+    /// guests and their manifest included), and nothing else.
     pub fn needed(&self, mode: Mode) -> Vec<(PathBuf, String)> {
+        if self.is_resources() {
+            return self.needed_in_resources(mode);
+        }
         let rel = |dir: &str, name: &str| format!("{dir}/{name}");
         let release_name = |name: &str| {
             if self.release_from_env {
@@ -183,9 +399,9 @@ impl Programs {
             (self.admin.clone(), release_name("xmr-lez-admin")),
         ];
         if mode == Mode::Dev {
-            v.push((self.monerod.clone(), rel(MONERO_DIR, "monerod")));
+            v.push((self.monerod.clone(), rel(ALPHA_MONERO_DIR, "monerod")));
         }
-        v.push((self.wallet_rpc.clone(), rel(MONERO_DIR, "monero-wallet-rpc")));
+        v.push((self.wallet_rpc.clone(), rel(ALPHA_MONERO_DIR, "monero-wallet-rpc")));
         v.push((self.lez_standalone.clone(), LEZ_STANDALONE.to_string()));
         v.push((self.sequencer_service(mode), lez_bin_name("sequencer_service")));
         v.push((self.lez_wallet(mode), lez_bin_name("wallet")));
@@ -195,20 +411,59 @@ impl Programs {
         v
     }
 
-    /// What the mode needs and does not find, named relative to the alpha
-    /// folder (`$XMR_PILOT_PROGRAMS/…`, `$XMR_LEZ_BIN_DIR/…` and `~/…` for
-    /// the overrides and the home folder): never an absolute path. Scripts
-    /// must exist; programs must be executable. Dev adds `.cargo-home`,
-    /// `cargo` and the RISC Zero files (`toolchain`, from
-    /// [`Toolchain::resolve`]).
+    fn needed_in_resources(&self, mode: Mode) -> Vec<(PathBuf, String)> {
+        let release_name = |name: &str| if self.release_from_env { format!("$XMR_PILOT_PROGRAMS/{name}") } else { name.to_string() };
+        let lez_from_env = match mode {
+            Mode::Dev => self.lez_bin_dev_from_env,
+            Mode::Stagenet => self.lez_bin_stagenet_from_env,
+        };
+        let lez_bin_name = |name: &str| if lez_from_env { format!("$XMR_LEZ_BIN_DIR/{name}") } else { name.to_string() };
+        let mut v = vec![
+            (self.observer.clone(), release_name("xmr-observer")),
+            (self.coordinator.clone(), release_name("xmr-coordinator")),
+            (self.relayer.clone(), release_name("xmr-lez-relayer")),
+            (self.admin.clone(), release_name("xmr-lez-admin")),
+        ];
+        if mode == Mode::Dev {
+            v.push((self.monerod.clone(), "monerod".to_string()));
+        }
+        v.push((self.wallet_rpc.clone(), "monero-wallet-rpc".to_string()));
+        v.push((self.sequencer_service(mode), lez_bin_name("sequencer_service")));
+        v.push((self.lez_wallet(mode), lez_bin_name("wallet")));
+        let dir = self.guests_dir(mode);
+        for g in GUESTS {
+            v.push((dir.join(g), format!("{GUESTS_DIR}/{}/{g}", policy(mode))));
+        }
+        v.push((self.guest_manifest(), format!("{GUESTS_DIR}/{GUEST_MANIFEST}")));
+        v
+    }
+
+    /// `path` is a data file (a script, a guest or the manifest), which
+    /// must exist but need not be executable.
+    fn is_data_file(&self, path: &Path) -> bool {
+        path == self.lez_standalone || path == self.build_sh || path == self.guest_manifest() || path.extension().is_some_and(|e| e == "bin")
+    }
+
+    /// What the mode needs and does not find, never as an absolute path.
+    /// Resources mode: names in the package (`xmr-observer`, `monerod`,
+    /// `programs/development/xmr_attest.bin`, …, or `$XMR_PILOT_PROGRAMS/…`
+    /// and `$XMR_LEZ_BIN_DIR/…` for the overrides); `alpha` and `toolchain`
+    /// are not used, and no `cargo`, rzup file, `build.sh`, `.cargo-home` or
+    /// Python is ever named. Alpha mode: relative to the alpha folder
+    /// (`~/…` for the home folder); scripts must exist; programs must be
+    /// executable; dev adds `.cargo-home`, `cargo` and the RISC Zero files
+    /// (`toolchain`, from [`Toolchain::resolve`]).
     pub fn missing(&self, alpha: &Path, mode: Mode, toolchain: Option<&Toolchain>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for (path, name) in self.needed(mode) {
-            let script = path == self.lez_standalone || path == self.build_sh;
-            let ok = if script { path.is_file() } else { is_executable(&path) };
+            let ok = if self.is_data_file(&path) { path.is_file() } else { is_executable(&path) };
             if !ok {
                 out.push(name);
             }
+        }
+        if self.is_resources() {
+            out.extend(self.unsafe_files());
+            return out;
         }
         if !is_executable(&self.python3) {
             out.push(PYTHON3.to_string());
@@ -225,9 +480,24 @@ impl Programs {
     }
 }
 
-/// `cargo` and the RISC Zero files for dev's `build-programs`, resolved
+/// `hello`'s `resources`: `bundled` only in resources mode with no
+/// developer override, i.e. none of `XMR_ALPHA_DIR`, `XMR_PILOT_PROGRAMS`,
+/// `XMR_PILOT_BIN` and `XMR_LEZ_BIN_DIR` set (design D5, RS M5; T8 asserts
+/// `bundled` with every `XMR_*` unset). `env` looks up a variable.
+pub fn resources_kind(programs: &Programs, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> &'static str {
+    let set = |k: &str| env(k).is_some_and(|v| !v.is_empty());
+    let env_override = ["XMR_ALPHA_DIR", "XMR_PILOT_PROGRAMS", "XMR_PILOT_BIN", "XMR_LEZ_BIN_DIR"].iter().any(|k| set(k));
+    if programs.is_resources() && !programs.env_override() && !env_override {
+        "bundled"
+    } else {
+        "override"
+    }
+}
+
+/// `cargo` and the RISC Zero files for alpha mode's guest builds, resolved
 /// without `PATH`: an app started from the Dock has launchd's `PATH`
-/// ([`LAUNCHD_PATH`]), without `~/.cargo/bin` (`APP` section 3, M4).
+/// (`LAUNCHD_PATH`), without `~/.cargo/bin` (`APP` section 3, M4). Alpha
+/// mode only: resources mode needs no toolchain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Toolchain {
     /// `$CARGO`, else `~/.cargo/bin/cargo`, when it is an executable file.
@@ -278,9 +548,9 @@ impl Toolchain {
     }
 
     /// The `PATH` the admin tool runs with: the resolved `cargo`'s folder
-    /// first, then `path` (empty: [`LAUNCHD_PATH`]).
+    /// first, then `path` (empty: [`CHILD_PATH`]).
     pub fn admin_path(&self, path: &str) -> String {
-        let rest = if path.is_empty() { LAUNCHD_PATH } else { path };
+        let rest = if path.is_empty() { CHILD_PATH } else { path };
         match self.cargo.as_ref().and_then(|c| c.parent()).and_then(|d| d.to_str()) {
             Some(dir) => format!("{dir}:{rest}"),
             None => rest.to_string(),
@@ -350,8 +620,22 @@ pub fn parse_base(value: Option<&str>) -> Result<u16, String> {
     Ok(base)
 }
 
-/// The base from the process environment.
+/// `serve --port-base B`, set once at start; it wins over
+/// `XMR_PILOT_PORT_BASE`.
+static BASE_ARG: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Record `serve --port-base B` (checked by [`check_base`]). Once only.
+pub fn set_base_arg(base: u16) -> Result<(), String> {
+    check_base(base)?;
+    BASE_ARG.set(base).map_err(|_| "the port base is already set".to_string())
+}
+
+/// The base: `serve --port-base`, else `XMR_PILOT_PORT_BASE` from the
+/// process environment (unset or empty: 18700).
 pub fn base_from_env() -> Result<u16, String> {
+    if let Some(b) = BASE_ARG.get() {
+        return Ok(*b);
+    }
     let v = std::env::var("XMR_PILOT_PORT_BASE").ok();
     parse_base(v.as_deref())
 }
@@ -405,7 +689,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// `path` with its deepest existing ancestor canonicalized (symbolic links
 /// resolved) and the rest appended.
-fn resolve(path: &Path) -> PathBuf {
+pub fn resolve(path: &Path) -> PathBuf {
     let p = normalize(path);
     let mut head = p.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
@@ -498,8 +782,9 @@ pub struct Ports {
     pub coordinator_wallet: u16,
     pub observer_wallet: [u16; OBSERVERS],
     pub observer_api: [u16; OBSERVERS],
-    /// The dev LEZ sequencer's RPC and ops ports, B+40 and B+41 (0 on
-    /// stagenet, whose sequencer is the deployment's own, 18840 and 18841).
+    /// The mode's own LEZ sequencer's RPC and ops ports ([`lez_ports`]):
+    /// dev B+40 and B+41, stagenet B+90 and B+91 (the install's own
+    /// stagenet chain, design D3).
     pub lez_rpc: u16,
     pub lez_ops: u16,
 }
@@ -531,8 +816,8 @@ impl Ports {
                 coordinator_wallet: o(61),
                 observer_wallet: [o(71), o(72), o(73), o(74), o(75)],
                 observer_api: [o(81), o(82), o(83), o(84), o(85)],
-                lez_rpc: 0,
-                lez_ops: 0,
+                lez_rpc: o(90),
+                lez_ops: o(91),
             },
         }
     }
@@ -558,10 +843,21 @@ impl Ports {
         for (i, p) in self.observer_api.iter().enumerate() {
             v.push((*p, format!("observer-{}'s API", i + 1)));
         }
-        v.push((self.lez_rpc, "the dev LEZ sequencer's RPC".into()));
-        v.push((self.lez_ops, "the dev LEZ sequencer's ops port".into()));
+        let lez = if stagenet { "stagenet" } else { "dev" };
+        v.push((self.lez_rpc, format!("the {lez} LEZ sequencer's RPC")));
+        v.push((self.lez_ops, format!("the {lez} LEZ sequencer's ops port")));
         v.retain(|(p, _)| *p != 0);
         v
+    }
+}
+
+/// The RPC and ops ports of the mode's own LEZ chain: dev B+40 and B+41,
+/// stagenet B+90 and B+91 (design D3, the install's own stagenet chain).
+/// [`Ports`] carries the same two, so the start's block probe covers them.
+pub fn lez_ports(mode: Mode, base: u16) -> (u16, u16) {
+    match mode {
+        Mode::Dev => (base + 40, base + 41),
+        Mode::Stagenet => (base + 90, base + 91),
     }
 }
 
@@ -576,11 +872,13 @@ pub fn probe(list: &[(u16, String)], free: impl Fn(u16) -> bool) -> Result<(), S
 }
 
 /// The `set_epoch` of each mode's observer set: its own keys and its own
-/// epoch, apart from the phase C scripts' sets (1 and 101).
+/// epoch, apart from the phase C scripts' sets (1 and 101). Stagenet's is
+/// this version's set, [`crate::stack::STAGENET_SET_EPOCH`] (202; 0.1.0's
+/// was 201), so there is one source for it.
 pub fn set_epoch(mode: Mode) -> u64 {
     match mode {
         Mode::Dev => 200,
-        Mode::Stagenet => 201,
+        Mode::Stagenet => crate::stack::STAGENET_SET_EPOCH,
     }
 }
 
@@ -621,20 +919,29 @@ pub fn node(name: &str) -> Option<Node> {
     NODES.iter().copied().find(|n| n.0 == name)
 }
 
-/// The data folder and the alpha folder.
+/// The data folder and the programs' folder.
 #[derive(Debug, Clone)]
 pub struct Layout {
     pub data: PathBuf,
+    /// The alpha folder (`--alpha`), or in resources mode the resources
+    /// folder (`--resources`; read only, never written).
     pub alpha: PathBuf,
     pub programs: Programs,
 }
 
 impl Layout {
-    /// The programs honour `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR`
-    /// ([`Programs::from_env`]).
+    /// Alpha mode. The programs honour `XMR_PILOT_PROGRAMS` and
+    /// `XMR_LEZ_BIN_DIR` ([`Programs::from_env`]).
     pub fn new(data: PathBuf, alpha: PathBuf) -> Layout {
         let programs = Programs::from_env(&alpha);
         Layout { data, alpha, programs }
+    }
+
+    /// Resources mode (`serve --resources`), with the same overrides
+    /// ([`Programs::from_env_resources`]).
+    pub fn in_resources(data: PathBuf, resources: PathBuf) -> Layout {
+        let programs = Programs::from_env_resources(&resources);
+        Layout { data, alpha: resources, programs }
     }
 
     /// The same, with the programs given (tests).
@@ -650,12 +957,22 @@ impl Layout {
         ModeDir { root: self.data.join(mode.name()), mode }
     }
 
+    /// The funder wallet's folder: `<data>/stagenet/funder` in resources
+    /// mode (design D2), else the alpha's `run/wallets`.
     pub fn funder_wallet_dir(&self) -> PathBuf {
-        self.alpha.join("run").join("wallets")
+        match self.programs.is_resources() {
+            true => self.data.join(Mode::Stagenet.name()).join("funder"),
+            false => self.alpha.join("run").join("wallets"),
+        }
     }
 
+    /// The funder's password file: `<data>/stagenet/secrets/funder.password`
+    /// in resources mode, else the alpha's `run/secrets/funder.password`.
     pub fn funder_password_file(&self) -> PathBuf {
-        self.alpha.join("run").join("secrets").join("funder.password")
+        match self.programs.is_resources() {
+            true => self.mode(Mode::Stagenet).secrets_dir().join("funder.password"),
+            false => self.alpha.join("run").join("secrets").join("funder.password"),
+        }
     }
 }
 
@@ -694,6 +1011,31 @@ impl ModeDir {
     }
     pub fn coordinator_dir(&self) -> PathBuf {
         self.root.join("coordinator")
+    }
+    /// The mode's own LEZ chain: the admin tool's `--root` (dev: kind
+    /// `app-dev`; stagenet: kind `app-stagenet`, design D3).
+    pub fn lez_dir(&self) -> PathBuf {
+        self.root.join("lez")
+    }
+    /// The chain's copy of `sequencer_service` and `wallet`
+    /// (`init --copy-binaries`, design D12): `<mode>/lez/bin`.
+    pub fn lez_bin_dir(&self) -> PathBuf {
+        self.lez_dir().join("bin")
+    }
+    /// Every wallet RPC's `--shared-ringdb-dir`, so nothing lands in
+    /// `~/.shared-ringdb` (RS L1): `<mode>/secrets/ringdb`.
+    /// The node certificates the user accepted after a mismatch with the
+    /// shipped ones was shown (X05, RS L5; [`crate::pins`]).
+    pub fn node_pins_accepted_file(&self) -> PathBuf {
+        self.root.join("node-pins-accepted.json")
+    }
+    pub fn ringdb_dir(&self) -> PathBuf {
+        self.secrets_dir().join("ringdb")
+    }
+    /// The install's funder wallet folder, `stagenet/funder` (design D2);
+    /// `None` in dev, which has no funder (RS L4).
+    pub fn funder_dir(&self) -> Option<PathBuf> {
+        (self.mode == Mode::Stagenet).then(|| self.root.join("funder"))
     }
 }
 
@@ -774,8 +1116,8 @@ mod tests {
                 coordinator_wallet: 18761,
                 observer_wallet: [18771, 18772, 18773, 18774, 18775],
                 observer_api: [18781, 18782, 18783, 18784, 18785],
-                lez_rpc: 0,
-                lez_ops: 0,
+                lez_rpc: 18790,
+                lez_ops: 18791,
             }
         );
         // Every offset moves with the base, and stays in the block.
@@ -792,6 +1134,20 @@ mod tests {
         }
         assert_eq!(Ports::at(Mode::Dev, 19300).lez_rpc, 19340);
         assert_eq!(Ports::at(Mode::Dev, 19300).lez_ops, 19341);
+        // The install's own stagenet chain is in the stagenet probe, by its use.
+        let list = Ports::at(Mode::Stagenet, 19300).probe_list();
+        assert!(list.contains(&(19390, "the stagenet LEZ sequencer's RPC".into())), "{list:?}");
+        assert!(list.contains(&(19391, "the stagenet LEZ sequencer's ops port".into())), "{list:?}");
+        assert!(Ports::at(Mode::Dev, 19300).probe_list().contains(&(19340, "the dev LEZ sequencer's RPC".into())));
+        let taken = |p: u16| p != 19391;
+        assert_eq!(probe(&list, taken), Err("port 19391, the stagenet LEZ sequencer's ops port, is in use".into()));
+    }
+
+    #[test]
+    fn set_epochs_are_this_versions() {
+        assert_eq!(set_epoch(Mode::Dev), 200);
+        assert_eq!(set_epoch(Mode::Stagenet), 202);
+        assert_eq!(set_epoch(Mode::Stagenet), crate::stack::STAGENET_SET_EPOCH);
     }
 
     #[test]
@@ -862,9 +1218,11 @@ mod tests {
         assert_eq!(probe(&list, |p| p != 18721), Err("port 18721, observer-1's API, is in use".to_string()));
         assert_eq!(probe(&list, |p| p != 18740), Err("port 18740, the dev LEZ sequencer's RPC, is in use".to_string()));
         let stage = Ports::at(Mode::Stagenet, 18700).probe_list();
-        assert_eq!(stage.len(), 12);
+        // 12 of the stack plus the install's own LEZ chain, B+90 and B+91.
+        assert_eq!(stage.len(), 14);
         assert!(stage.iter().all(|(p, _)| (18760..=18799).contains(p)));
         assert_eq!(probe(&stage, |p| p != 18760), Err("port 18760, the funder's wallet RPC, is in use".to_string()));
+        assert_eq!(probe(&stage, |p| p != 18790), Err("port 18790, the stagenet LEZ sequencer's RPC, is in use".to_string()));
         // A fake layout: any list, e.g. an ephemeral port another test holds.
         let fake = vec![(54321u16, "observer-3's API".to_string())];
         assert_eq!(probe(&fake, |_| false), Err("port 54321, observer-3's API, is in use".to_string()));
@@ -942,7 +1300,7 @@ mod tests {
             assert_eq!(p.parent().unwrap(), dir);
         }
         // Monero and LEZ stay in the alpha folder.
-        assert_eq!(o.monerod, alpha.join(MONERO_DIR).join("monerod"));
+        assert_eq!(o.monerod, alpha.join(ALPHA_MONERO_DIR).join("monerod"));
         assert_eq!(o.lez_standalone, alpha.join("lez/standalone/lez_standalone.py"));
         assert_eq!(o.lez_bin_dev, alpha.join("run/lez/bin"));
         // XMR_LEZ_BIN_DIR moves dev's LEZ bin only.
@@ -995,8 +1353,8 @@ mod tests {
             touch(&lezbin_s.0.join(f), true);
             touch(&alpha.join("run/lez/bin").join(f), true);
         }
-        touch(&alpha.join(MONERO_DIR).join("monerod"), true);
-        touch(&alpha.join(MONERO_DIR).join("monero-wallet-rpc"), true);
+        touch(&alpha.join(ALPHA_MONERO_DIR).join("monerod"), true);
+        touch(&alpha.join(ALPHA_MONERO_DIR).join("monero-wallet-rpc"), true);
         touch(&alpha.join(LEZ_STANDALONE), false);
         touch(&alpha.join(BUILD_SH), false);
         std::fs::create_dir_all(alpha.join(".cargo-home")).unwrap();
@@ -1020,7 +1378,7 @@ mod tests {
         let env = |cargo: Option<PathBuf>, home: Option<PathBuf>| {
             move |k: &str| -> Option<std::ffi::OsString> {
                 match k {
-                    "PATH" => Some(LAUNCHD_PATH.into()),
+                    "PATH" => Some(CHILD_PATH.into()),
                     "CARGO" => cargo.clone().map(Into::into),
                     "HOME" => home.clone().map(Into::into),
                     _ => None,
@@ -1033,8 +1391,8 @@ mod tests {
         let mut want = vec!["~/.cargo/bin/cargo".to_string()];
         want.extend(RISC0_FILES.iter().map(|f| format!("~/{f}")));
         assert_eq!(t.missing, want);
-        assert_eq!(t.admin_path(LAUNCHD_PATH), LAUNCHD_PATH);
-        assert_eq!(t.admin_path(""), LAUNCHD_PATH);
+        assert_eq!(t.admin_path(CHILD_PATH), CHILD_PATH);
+        assert_eq!(t.admin_path(""), CHILD_PATH);
 
         // ~/.cargo/bin/cargo, found with launchd's PATH.
         touch(&home.join(".cargo/bin/cargo"), true);
@@ -1045,14 +1403,14 @@ mod tests {
         assert_eq!(t.cargo.as_deref(), Some(home.join(".cargo/bin/cargo").as_path()));
         assert!(t.missing.is_empty(), "{:?}", t.missing);
         assert_eq!(t.risc0.len(), 3);
-        assert_eq!(t.admin_path(LAUNCHD_PATH), format!("{}:{LAUNCHD_PATH}", home.join(".cargo/bin").display()));
+        assert_eq!(t.admin_path(CHILD_PATH), format!("{}:{CHILD_PATH}", home.join(".cargo/bin").display()));
 
         // $CARGO wins over ~/.cargo/bin.
         let other = home.join("rustup/toolchains/x/bin/cargo");
         touch(&other, true);
         let t = Toolchain::resolve(env(Some(other.clone()), Some(home.clone())));
         assert_eq!(t.cargo.as_deref(), Some(other.as_path()));
-        assert!(t.admin_path(LAUNCHD_PATH).starts_with(&format!("{}:", other.parent().unwrap().display())));
+        assert!(t.admin_path(CHILD_PATH).starts_with(&format!("{}:", other.parent().unwrap().display())));
 
         // A $CARGO that is not there is named, and not replaced.
         let t = Toolchain::resolve(env(Some(home.join("nope/cargo")), Some(home.clone())));
@@ -1072,5 +1430,245 @@ mod tests {
         let t = Toolchain::resolve(env(None, None));
         assert_eq!(t.missing.len(), 4);
         assert!(t.missing.iter().all(|m| m.starts_with('~')));
+    }
+
+    // ----- phase G (X01): resources mode, data tree, hello's resources -----
+
+    #[test]
+    fn resources_mode_finds_every_program_in_the_resources_folder() {
+        let res = PathBuf::from("/Users/nobody/Library/Logos/plugins/xmr_attestation_alpha");
+        let p = Programs::in_resources(&res);
+        assert!(p.is_resources() && !p.env_override());
+        for (path, name) in [
+            (&p.pilot, "xmr-pilot"),
+            (&p.observer, "xmr-observer"),
+            (&p.coordinator, "xmr-coordinator"),
+            (&p.relayer, "xmr-lez-relayer"),
+            (&p.admin, "xmr-lez-admin"),
+            (&p.monerod, "monerod"),
+            (&p.wallet_rpc, "monero-wallet-rpc"),
+        ] {
+            assert_eq!(*path, res.join(name));
+        }
+        assert_eq!(p.release, res);
+        for mode in [Mode::Dev, Mode::Stagenet] {
+            // Monero and LEZ bins are in the resources folder itself.
+            assert_eq!(p.lez_bin(mode), res.as_path());
+            assert_eq!(p.sequencer_service(mode), res.join("sequencer_service"));
+            assert_eq!(p.lez_wallet(mode), res.join("wallet"));
+        }
+        assert_eq!(p.guests_dir(Mode::Dev), res.join("programs/development"));
+        assert_eq!(p.guests_dir(Mode::Stagenet), res.join("programs/stage-a"));
+        assert_eq!(p.guest_manifest(), res.join("programs/MANIFEST.json"));
+        // No Python, script or alpha path at all.
+        for e in [&p.python3, &p.lez_standalone, &p.build_sh] {
+            assert_eq!(*e, PathBuf::new());
+        }
+        let all = format!("{p:?}");
+        assert!(!all.contains("tools/monero") && !all.contains("target/release") && !all.contains("run/lez"), "{all}");
+        // The overrides move the release programs and both modes' LEZ bins.
+        let (o, l) = (PathBuf::from("/tmp/o"), PathBuf::from("/tmp/l"));
+        let p = Programs::with_resources(&res, Some(o.clone()), Some(l.clone()));
+        assert!(p.env_override() && p.release_from_env && p.lez_bin_dev_from_env && p.lez_bin_stagenet_from_env);
+        assert_eq!(p.admin, o.join("xmr-lez-admin"));
+        assert_eq!(p.monerod, res.join("monerod"));
+        assert_eq!(p.sequencer_service(Mode::Stagenet), l.join("sequencer_service"));
+        assert_eq!(p.guests_dir(Mode::Dev), res.join("programs/development"));
+        // Alpha mode's guests: P05's committed ones.
+        assert_eq!(Programs::in_alpha(Path::new("/a")).guests_dir(Mode::Stagenet), PathBuf::from("/a/lez/programs/prebuilt/v2/stage-a"));
+        assert_eq!(policy(Mode::Dev), "development");
+        assert_eq!(policy(Mode::Stagenet), "stage-a");
+    }
+
+    #[test]
+    fn resources_mode_missing_names_package_files_and_no_toolchain() {
+        let res_s = Scratch::new("resources");
+        let res = res_s.0.clone();
+        let p = Programs::in_resources(&res);
+        // A toolchain with everything missing is ignored.
+        let tc = Toolchain::resolve(|_| None);
+        assert!(!tc.missing.is_empty());
+        let dev = p.missing(&res, Mode::Dev, Some(&tc));
+        assert_eq!(
+            dev,
+            [
+                "xmr-observer",
+                "xmr-coordinator",
+                "xmr-lez-relayer",
+                "xmr-lez-admin",
+                "monerod",
+                "monero-wallet-rpc",
+                "sequencer_service",
+                "wallet",
+                "programs/development/xmr_attest.bin",
+                "programs/development/xmr_consumer.bin",
+                "programs/MANIFEST.json",
+            ]
+        );
+        let st = p.missing(&res, Mode::Stagenet, Some(&tc));
+        assert!(!st.contains(&"monerod".to_string()), "{st:?}");
+        assert!(st.contains(&"programs/stage-a/xmr_attest.bin".to_string()), "{st:?}");
+        for m in dev.iter().chain(&st) {
+            assert!(!m.starts_with('/') && !m.starts_with('~'), "{m}");
+            for gone in ["cargo", "risc0", "build.sh", ".cargo-home", "python", "lez_standalone"] {
+                assert!(!m.contains(gone), "{m} names {gone}");
+            }
+        }
+        // Everything there: programs executable, guests and manifest files.
+        for f in RELEASE_PROGRAMS.iter().chain(&["monerod", "monero-wallet-rpc", "sequencer_service", "wallet"]) {
+            touch(&res.join(f), true);
+        }
+        for pol in ["development", "stage-a"] {
+            for g in GUESTS {
+                touch(&res.join("programs").join(pol).join(g), false);
+            }
+        }
+        touch(&res.join("programs/MANIFEST.json"), false);
+        // No .cargo-home, no HOME toolchain, no python: nothing missing.
+        assert_eq!(p.missing(&res, Mode::Dev, Some(&tc)), Vec::<String>::new());
+        assert_eq!(p.missing(&res, Mode::Stagenet, None), Vec::<String>::new());
+        assert!(p.all_present());
+        // A program that is not executable is missing; a guest need not be.
+        touch(&res.join("wallet"), false);
+        assert_eq!(p.missing(&res, Mode::Dev, None), ["wallet"]);
+        std::fs::remove_file(res.join("programs/stage-a/xmr_consumer.bin")).unwrap();
+        assert_eq!(p.missing(&res, Mode::Stagenet, None), ["wallet", "programs/stage-a/xmr_consumer.bin"]);
+        // Overrides are named by their variable.
+        let o = Scratch::new("res-override");
+        let p = Programs::with_resources(&res, Some(o.0.clone()), Some(o.0.clone()));
+        let m = p.missing(&res, Mode::Dev, None);
+        assert!(m.contains(&"$XMR_PILOT_PROGRAMS/xmr-lez-admin".to_string()) && m.contains(&"$XMR_LEZ_BIN_DIR/wallet".to_string()), "{m:?}");
+        assert!(!m.contains(&"monerod".to_string()), "{m:?}");
+    }
+
+    /// X05 (RS L8): before the first spawn each bundled file must be a
+    /// regular file owned by this user with no g+w or o+w; otherwise the
+    /// engine's start is refused (`all_present`) and `missing` names it.
+    #[test]
+    fn bundled_files_with_a_loose_mode_are_missing_and_block_the_start() {
+        let res_s = Scratch::new("modes");
+        let res = res_s.0.clone();
+        std::fs::set_permissions(&res, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for f in RELEASE_PROGRAMS.iter().chain(&["monerod", "monero-wallet-rpc", "sequencer_service", "wallet"]) {
+            touch(&res.join(f), true);
+        }
+        for pol in ["development", "stage-a"] {
+            for g in GUESTS {
+                touch(&res.join("programs").join(pol).join(g), false);
+            }
+        }
+        touch(&res.join("programs/MANIFEST.json"), false);
+        let p = Programs::in_resources(&res);
+        assert!(p.all_present());
+        assert_eq!(p.unsafe_files(), Vec::<String>::new());
+        let chmod = |rel: &str, mode: u32| std::fs::set_permissions(res.join(rel), std::fs::Permissions::from_mode(mode)).unwrap();
+        // g+w on a program.
+        chmod("monerod", 0o775);
+        assert!(!p.all_present());
+        assert_eq!(p.unsafe_files(), ["monerod (writable by group or others)"]);
+        // Both modes' starts are refused, though stagenet never runs monerod.
+        assert_eq!(p.missing(&res, Mode::Stagenet, None), ["monerod (writable by group or others)"]);
+        chmod("monerod", 0o755);
+        // o+w on a guest, and on a folder.
+        chmod("programs/stage-a/xmr_attest.bin", 0o646);
+        chmod("programs/development", 0o757);
+        assert_eq!(p.missing(&res, Mode::Dev, None), ["programs/development/ (writable by group or others)", "programs/stage-a/xmr_attest.bin (writable by group or others)"]);
+        chmod("programs/stage-a/xmr_attest.bin", 0o644);
+        chmod("programs/development", 0o755);
+        // A symbolic link is not a regular file, even to a good file.
+        std::fs::rename(res.join("wallet"), res.join("wallet.real")).unwrap();
+        std::os::unix::fs::symlink(res.join("wallet.real"), res.join("wallet")).unwrap();
+        assert!(!p.all_present());
+        assert_eq!(p.unsafe_files(), ["wallet (not a regular file)"]);
+        std::fs::remove_file(res.join("wallet")).unwrap();
+        std::fs::rename(res.join("wallet.real"), res.join("wallet")).unwrap();
+        // The plugin folder itself.
+        std::fs::set_permissions(&res, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(p.unsafe_files(), ["the plugin folder (writable by group or others)"]);
+        std::fs::set_permissions(&res, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(p.all_present());
+        assert_eq!(p.missing(&res, Mode::Dev, None), Vec::<String>::new());
+        // Ownership: root's files pass (a Nix store), another user's fail.
+        assert_eq!(mode_problem(Path::new("/bin/sh"), false), None);
+        assert_eq!(mode_problem(Path::new("/bin"), true), None);
+        assert_eq!(mode_problem(Path::new("/nonexistent-x05"), false), None, "missing is missing, not unsafe");
+        assert_eq!(mode_problem(Path::new("/bin"), false), Some("not a regular file"));
+        // Alpha mode: the developer's folders are not checked.
+        let a = Programs::in_alpha(&res);
+        assert!(a.unsafe_files().is_empty());
+    }
+
+    #[test]
+    fn resources_kind_is_bundled_only_without_any_override() {
+        let res = PathBuf::from("/r");
+        let none = |_: &str| None;
+        assert_eq!(resources_kind(&Programs::in_resources(&res), none), "bundled");
+        // Empty variables are unset.
+        assert_eq!(resources_kind(&Programs::in_resources(&res), |_: &str| Some("".into())), "bundled");
+        for k in ["XMR_ALPHA_DIR", "XMR_PILOT_PROGRAMS", "XMR_PILOT_BIN", "XMR_LEZ_BIN_DIR"] {
+            let env = move |q: &str| (q == k).then(|| std::ffi::OsString::from("/x"));
+            assert_eq!(resources_kind(&Programs::in_resources(&res), env), "override", "{k}");
+        }
+        // XMR_PILOT_PORT_BASE is no override.
+        let env = |q: &str| (q == "XMR_PILOT_PORT_BASE").then(|| std::ffi::OsString::from("19000"));
+        assert_eq!(resources_kind(&Programs::in_resources(&res), env), "bundled");
+        assert_eq!(resources_kind(&Programs::with_resources(&res, Some("/o".into()), None), none), "override");
+        assert_eq!(resources_kind(&Programs::with_resources(&res, None, Some("/l".into())), none), "override");
+        assert_eq!(resources_kind(&Programs::in_alpha(&res), none), "override");
+    }
+
+    #[test]
+    fn the_data_tree_keeps_every_write_under_data() {
+        let data = PathBuf::from("/Users/nobody/Library/Application Support/x/data");
+        let res = PathBuf::from("/Users/nobody/Library/x/plugins/xmr_attestation_alpha");
+        let l = Layout::with_programs(data.clone(), res.clone(), Programs::in_resources(&res));
+        let (dev, st) = (l.mode(Mode::Dev), l.mode(Mode::Stagenet));
+        assert_eq!(dev.lez_dir(), data.join("dev/lez"));
+        assert_eq!(dev.lez_bin_dir(), data.join("dev/lez/bin"));
+        assert_eq!(st.lez_dir(), data.join("stagenet/lez"));
+        assert_eq!(st.lez_bin_dir(), data.join("stagenet/lez/bin"));
+        assert_eq!(dev.ringdb_dir(), data.join("dev/secrets/ringdb"));
+        assert_eq!(st.ringdb_dir(), data.join("stagenet/secrets/ringdb"));
+        assert_eq!(st.funder_dir(), Some(data.join("stagenet/funder")));
+        assert_eq!(dev.funder_dir(), None);
+        assert_eq!(l.funder_wallet_dir(), data.join("stagenet/funder"));
+        assert_eq!(l.funder_password_file(), data.join("stagenet/secrets/funder.password"));
+        for w in [l.funder_wallet_dir(), l.funder_password_file(), l.lock_file(), dev.lez_bin_dir(), st.ringdb_dir(), st.coordinator_dir()] {
+            assert!(w.starts_with(&data) && !w.starts_with(&res), "{w:?}");
+        }
+        // Alpha mode keeps the alpha's funder (the developer override).
+        let a = Layout::with_programs(data.clone(), PathBuf::from("/a"), Programs::in_alpha(Path::new("/a")));
+        assert_eq!(a.funder_wallet_dir(), PathBuf::from("/a/run/wallets"));
+        assert_eq!(a.funder_password_file(), PathBuf::from("/a/run/secrets/funder.password"));
+    }
+
+    #[test]
+    fn launchd_path_is_macos_only() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(CHILD_PATH, LAUNCHD_PATH);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(CHILD_PATH, "/usr/bin:/bin");
+        assert!(CHILD_PATH.split(':').all(|d| d.starts_with('/')));
+    }
+
+    #[test]
+    fn each_modes_lez_chain_has_its_own_ports_in_the_block() {
+        assert_eq!(lez_ports(Mode::Dev, 18700), (18740, 18741));
+        assert_eq!(lez_ports(Mode::Stagenet, 18700), (18790, 18791));
+        let dev = Ports::at(Mode::Dev, 19300);
+        assert_eq!(lez_ports(Mode::Dev, 19300), (dev.lez_rpc, dev.lez_ops));
+        for b in [1024u16, 19000, 65436] {
+            let (r, o) = lez_ports(Mode::Stagenet, b);
+            assert!(u32::from(o) < u32::from(b) + u32::from(BLOCK) && r > b);
+            // `Ports` carries them, each once, clear of every other port.
+            let st = Ports::at(Mode::Stagenet, b);
+            assert_eq!((st.lez_rpc, st.lez_ops), (r, o));
+            let all = st.all();
+            assert_eq!(all.iter().filter(|p| **p == r || **p == o).count(), 2);
+            let mut uniq = all.clone();
+            uniq.sort_unstable();
+            uniq.dedup();
+            assert_eq!(uniq.len(), all.len());
+        }
     }
 }

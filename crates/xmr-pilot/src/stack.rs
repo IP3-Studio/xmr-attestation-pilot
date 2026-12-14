@@ -50,6 +50,55 @@ use crate::util::{now, private_dir, read_json, scrub, write_json_atomic, write_p
 
 pub const SETUP_FORMAT: &str = "xmr-pilot-setup/v1";
 
+/// The stagenet observer set's epoch from 0.2.0 on (design 1.2, review-
+/// security L6). 0.1.0 used 201 and may have registered that set on the
+/// user's own v1 zone; 0.2.0 has its own chain, so a 0.1.0 set is never
+/// carried over: one set, one zone.
+pub const STAGENET_SET_EPOCH: u64 = 202;
+
+/// The `set_epoch` a new setup of `mode` uses: dev's from `layout`, and
+/// [`STAGENET_SET_EPOCH`] on stagenet.
+pub fn set_epoch(mode: Mode) -> u64 {
+    match mode {
+        Mode::Stagenet => STAGENET_SET_EPOCH,
+        Mode::Dev => layout::set_epoch(Mode::Dev),
+    }
+}
+
+/// Whether a saved `setup.json` (its JSON) belongs to an earlier version's
+/// stagenet set: its deployment's `set_epoch` is not this version's. Such a
+/// file is never loaded as this version's setup.
+fn is_retired_stagenet_setup(mode: Mode, v: &Value) -> bool {
+    if mode != Mode::Stagenet {
+        return false;
+    }
+    let e = &v["deployment"]["set_epoch"];
+    e.as_u64().or_else(|| e.as_str().and_then(|s| s.parse().ok())) != Some(STAGENET_SET_EPOCH)
+}
+
+/// Move an earlier version's stagenet `setup.json` aside, to
+/// `setup.retired-epoch-<E>-<unix time>.json` beside it (kept, never
+/// deleted), so that the first start of this version sets up a new set.
+/// The observers' keys are kept: the new epoch alone gives a new set id.
+/// Returns the new name of a file moved aside.
+pub fn retire_old_setup(md: &ModeDir) -> Result<Option<PathBuf>, String> {
+    let path = md.setup_file();
+    if md.mode != Mode::Stagenet || !path.exists() {
+        return Ok(None);
+    }
+    let v = read_json(&path)?;
+    if !is_retired_stagenet_setup(md.mode, &v) {
+        return Ok(None);
+    }
+    let e = &v["deployment"]["set_epoch"];
+    let epoch = e.as_u64().map(|e| e.to_string()).or_else(|| e.as_str().map(str::to_owned)).unwrap_or_else(|| "unknown".into());
+    let epoch: String = epoch.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+    let to = md.root.join(format!("setup.retired-epoch-{epoch}-{}.json", now()));
+    fs::rename(&path, &to).map_err(|e| format!("the earlier version's stagenet setup could not be moved aside: {e}"))?;
+    crate::diag!("an earlier version's stagenet setup (set epoch {epoch}) was moved aside; a new set with epoch {STAGENET_SET_EPOCH} is set up");
+    Ok(Some(to))
+}
+
 /// What a mode's first start sets up once: the observers' keys (in their
 /// folders), the deployment, the observers' API certificate pins and, on
 /// stagenet, the nodes' certificate pins. Public data only.
@@ -74,6 +123,11 @@ impl Setup {
         let v = read_json(&path)?;
         if v["format"].as_str() != Some(SETUP_FORMAT) || v["mode"].as_str() != Some(md.mode.name()) {
             return Err("setup.json is not this version's setup for this mode".into());
+        }
+        // RS L6: a 0.1.0 stagenet set (epoch 201) is not this version's
+        // set; the next start moves it aside ([`retire_old_setup`]).
+        if is_retired_stagenet_setup(md.mode, &v) {
+            return Ok(None);
         }
         let registry = parse_registry(&v["deployment"], "setup.deployment")?;
         let api_pins = v["api_pins"]
@@ -161,10 +215,50 @@ pub fn ensure_setup_at(
     cancelled: &dyn Fn() -> bool,
     base: u16,
 ) -> Result<Setup, String> {
+    let obs = &layout.programs.observer;
+    let cert = |name: &str, host: &str, port: u16, lane: &Lane| {
+        hex_line(obs, &["tls-fingerprint".into(), format!("{host}:{port}")], lane, &format!("fetching the certificate of the stagenet node {name}"))
+    };
+    ensure_setup_with(layout, md, lane, progress, cancelled, base, &cert)
+}
+
+/// A stagenet node's certificate fetch: the observer's `tls-fingerprint`
+/// (tests give a stand-in).
+type NodeCert<'a> = &'a (dyn Fn(&str, &str, u16, &Lane) -> Result<[u8; 32], String> + Sync);
+
+/// [`ensure_setup_at`] with the node certificate fetch `cert`.
+fn ensure_setup_with(
+    layout: &Layout,
+    md: &ModeDir,
+    lane: &Lane,
+    progress: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
+    base: u16,
+    cert: NodeCert,
+) -> Result<Setup, String> {
     let check = || if cancelled() { Err("stopped while setting up".to_string()) } else { Ok(()) };
     layout::check_mode_start(md.mode, base, &layout.data)?;
-    if let Some(s) = Setup::load(md)? {
+    if retire_old_setup(md)?.is_some() {
+        progress("This version sets up its own stagenet observer set; the earlier version's set is kept aside, unused.");
+    }
+    if let Some(mut s) = Setup::load(md)? {
         layout::check_recorded_base(Some(s.base()), base)?;
+        // RS L5 (F01), VB2-1: at every stagenet start each node's
+        // certificate is fetched again and compared with the recorded pin
+        // before any node is used (`pins::recheck`). A change to the
+        // shipped or an accepted value is pinned and saved; any other is
+        // shown (`node_pin_mismatch`, expected = the recorded pin) and the
+        // start stops with nothing written. An unreachable node keeps its
+        // recorded pin.
+        if md.mode == Mode::Stagenet {
+            progress("Checking the certificates of the five stagenet nodes…");
+            check()?;
+            let now = fetch_node_certs(cert);
+            check()?;
+            if crate::pins::recheck(md, &mut s.node_pins, &now)? {
+                s.save(md)?;
+            }
+        }
         return Ok(s);
     }
     progress(&format!("Setting up {} mode (first use): observer keys and the deployment…", md.mode.name()));
@@ -182,27 +276,79 @@ pub fn ensure_setup_at(
         keys.push(hex_line(obs, &[cmd.into(), "--data".into(), dir.clone()], lane, &format!("observer-{i} key"))?);
         api_pins.push(hex_line(obs, &["api-fingerprint".into(), "--data".into(), dir], lane, &format!("observer-{i} API certificate"))?);
     }
-    let mut args = vec!["--threshold".to_string(), THRESHOLD.to_string(), "--set-epoch".into(), layout::set_epoch(md.mode).to_string()];
+    let full = deployment_args(md.mode, &keys);
+    let deployment = run_cli(&layout.programs.coordinator, &full, lane, Duration::from_secs(60)).map_err(|e| format!("deployment: {}", e.text()))?;
+    let registry = parse_registry(&deployment, "deployment")?;
+    let node_pins = if md.mode == Mode::Stagenet {
+        progress("Checking the certificates of the five stagenet nodes…");
+        let fetch = |name: &str, host: &str, port: u16| {
+            check()?;
+            cert(name, host, port, lane)
+        };
+        pin_nodes(md, &fetch, &crate::pins::pin_node)?
+    } else {
+        BTreeMap::new()
+    };
+    let setup = Setup { registry, deployment, api_pins, node_pins, port_base: Some(base) };
+    setup.save(md)?;
+    Ok(setup)
+}
+
+/// The certificate each stagenet node shows now, fetched at once (each on
+/// its own lane, so the check takes one fetch's time); `None` for a node
+/// that could not be reached.
+fn fetch_node_certs(cert: NodeCert) -> BTreeMap<String, Option<[u8; 32]>> {
+    thread::scope(|sc| {
+        let jobs: Vec<_> = NODES.iter().map(|&(name, _, host, port)| (name, sc.spawn(move || cert(name, host, port, &Lane::default())))).collect();
+        jobs.into_iter()
+            .map(|(name, job)| {
+                let got = match job.join() {
+                    Ok(Ok(p)) => Some(p),
+                    Ok(Err(e)) => {
+                        crate::diag!("{e}; the recorded pin is kept");
+                        None
+                    }
+                    Err(_) => None,
+                };
+                (name.to_string(), got)
+            })
+            .collect()
+    })
+}
+
+/// The five stagenet nodes' pins for a new setup (RS L5, F01): each node's
+/// certificate is fetched (`fetch`: the observer's `tls-fingerprint`, which
+/// only reads the certificate) and then checked by `pin`
+/// ([`crate::pins::pin_node`]) before anything uses the node. The shipped
+/// value, or one the user accepted earlier, is pinned silently; any other is
+/// shown (`node_pin_mismatch`) and stops the setup, so nothing is pinned and
+/// `setup.json` is not written. There is no pin on first use.
+#[allow(clippy::type_complexity)]
+fn pin_nodes(
+    md: &ModeDir,
+    fetch: &dyn Fn(&str, &str, u16) -> Result<[u8; 32], String>,
+    pin: &dyn Fn(&ModeDir, &str, &str, u16, [u8; 32]) -> Result<[u8; 32], String>,
+) -> Result<BTreeMap<String, [u8; 32]>, String> {
+    // Questions of earlier checks are no longer asked (VR2-1).
+    crate::pins::clear_pending(md.mode);
+    let mut node_pins = BTreeMap::new();
+    for (name, _, host, port) in NODES {
+        let got = fetch(name, host, port)?;
+        node_pins.insert(name.to_string(), pin(md, name, host, port, got)?);
+    }
+    Ok(node_pins)
+}
+
+/// `xmr-coordinator deployment …` for a new set of `mode` with the
+/// observers' public keys (observer `i` at index `i - 1`), at
+/// [`set_epoch`]`(mode)`.
+fn deployment_args(mode: Mode, keys: &[[u8; 32]]) -> Vec<String> {
+    let mut args = vec!["deployment".to_string(), "--threshold".into(), THRESHOLD.to_string(), "--set-epoch".into(), set_epoch(mode).to_string()];
     for (i, k) in keys.iter().enumerate() {
         args.push("--observer".into());
         args.push(format!("observer-{}={}", i + 1, hex::encode(k)));
     }
-    let mut full = vec!["deployment".to_string()];
-    full.extend(args);
-    let deployment = run_cli(&layout.programs.coordinator, &full, lane, Duration::from_secs(60)).map_err(|e| format!("deployment: {}", e.text()))?;
-    let registry = parse_registry(&deployment, "deployment")?;
-    let mut node_pins = BTreeMap::new();
-    if md.mode == Mode::Stagenet {
-        progress("Pinning the certificates of the five stagenet nodes…");
-        for (name, _, host, port) in NODES {
-            check()?;
-            let pin = hex_line(obs, &["tls-fingerprint".into(), format!("{host}:{port}")], lane, &format!("pinning the stagenet node {name}"))?;
-            node_pins.insert(name.to_string(), pin);
-        }
-    }
-    let setup = Setup { registry, deployment, api_pins, node_pins, port_base: Some(base) };
-    setup.save(md)?;
-    Ok(setup)
+    args
 }
 
 /// The LEZ height limit of every agreement, in both modes: the
@@ -270,6 +416,11 @@ pub fn write_configs(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<(),
             })
         })
         .collect();
+    // The coordinator's wallet RPCs share the mode's ring database under
+    // `<data>` (RS L1, F01). `coordinator.json`'s keys are fixed by
+    // xmr-coordinator's config parser, so the folder has its own file,
+    // which the coordinator reads where it starts a wallet RPC.
+    write_json_atomic(&cdir.join(COORDINATOR_WALLET_RPC_FILE), &json!({"shared_ringdb_dir": md.ringdb_dir().display().to_string()}))?;
     write_json_atomic(
         &cdir.join("coordinator.json"),
         &json!({
@@ -286,6 +437,10 @@ pub fn write_configs(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<(),
         }),
     )
 }
+
+/// The coordinator's wallet RPC settings beside its `coordinator.json`:
+/// `{"shared_ringdb_dir": PATH}` (F01; read by xmr-coordinator).
+pub const COORDINATOR_WALLET_RPC_FILE: &str = "wallet-rpc.json";
 
 /// The observers' API clients.
 pub fn observer_apis(md: &ModeDir, setup: &Setup) -> Vec<ObserverApi> {
@@ -572,7 +727,7 @@ impl Run {
             }
         }
         // The LEZ CLIs while they run (fix-pilot, review-pilot H2): setup's
-        // `build-programs` runs up to 20 minutes, a stagenet relayer run up
+        // `init` runs up to 15 minutes or more, a stagenet relayer run up
         // to 510 s.
         out.extend(self.lez_clis.lock().unwrap_or_else(|e| e.into_inner()).iter().copied());
         out.into_iter().collect()
@@ -715,7 +870,8 @@ pub fn start_wallet(run: &Run, setup: &Setup, progress: &dyn Fn(&str)) -> Result
             ("funder", read_secret(&run.layout.funder_password_file()).map_err(|_| "the funder's password file cannot be read".to_string())?)
         }
     };
-    let mut rpc = WalletRpc::start_in(&cfg, wallet_runtime_dir(&run.md).as_deref()).map_err(|e| format!("the wallet RPC did not start: {}", scrub(&format!("{e:?}"))))?;
+    let mut rpc = start_wallet_rpc(&cfg, &run.md).map_err(|e| format!("the wallet RPC did not start: {}", scrub(&format!("{e:?}"))))?;
+    record_wallet_rpc(&run.md, rpc.pid());
     write_private(&run.md.wallet_pid_file(), rpc.pid().to_string().as_bytes())?;
     *run.wallet_pid.lock().unwrap_or_else(|e| e.into_inner()) = Some(rpc.pid());
     let opened = (|| -> Result<String, String> {
@@ -737,12 +893,22 @@ pub fn start_wallet(run: &Run, setup: &Setup, progress: &dyn Fn(&str)) -> Result
             Ok(())
         }
         Err(e) => {
+            let pid = rpc.pid();
             rpc.stop();
+            forget_wallet_rpc_if_gone(&run.md, pid);
             let _ = fs::remove_file(run.md.wallet_pid_file());
             *run.wallet_pid.lock().unwrap_or_else(|e| e.into_inner()) = None;
             Err(e)
         }
     }
+}
+
+/// Start the payer's or funder's `monero-wallet-rpc` for `cfg` (no wait):
+/// its runtime files in [`wallet_runtime_dir`], and its shared ring
+/// database in the mode's `<data>/<mode>/secrets/ringdb`
+/// (`--shared-ringdb-dir`, RS L1), never `~/.shared-ringdb`.
+fn start_wallet_rpc(cfg: &WalletRpcConfig, md: &ModeDir) -> Result<WalletRpc, xmr_monero::wallet::WalletError> {
+    WalletRpc::start_with(cfg, wallet_runtime_dir(md).as_deref(), &md.ringdb_dir())
 }
 
 fn getrandom_fill(b: &mut [u8]) -> Result<(), String> {
@@ -798,7 +964,9 @@ pub fn spawn_observer_with(
         .open(dir.join("observer.log"))
         .map_err(|e| format!("observer-{i} log: {e}"))?;
     let mut cmd = Command::new(&layout.programs.observer);
-    cmd.args(["serve", "--data"]).arg(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log);
+    // `--ringdb-dir`: the observer's wallet RPC shares the mode's ring
+    // database under `<data>` (RS L1, F01).
+    cmd.args(["serve", "--data"]).arg(&dir).arg("--ringdb-dir").arg(md.ringdb_dir()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(log);
     let child = procs::spawn_in_own_group(&mut cmd).map_err(|e| format!("observer-{i} did not start: {e}"))?;
     let mut p = Proc { name: format!("observer-{i}"), child };
     if !on_spawn(p.pid()) {
@@ -917,13 +1085,7 @@ pub fn cli_records_dir(md: &ModeDir) -> PathBuf {
 /// Record `pid` (best effort: a record that cannot be written only loses
 /// the sweep's second chance).
 pub fn record_cli(md: &ModeDir, pid: u32) {
-    let Some(start) = procs::start_time(pid) else { return };
-    let dir = cli_records_dir(md);
-    if crate::util::private_dir(&dir).is_ok() {
-        if let Err(e) = crate::util::write_private(&dir.join(pid.to_string()), start.as_bytes()) {
-            crate::diag!("cannot record a LEZ command: {e}");
-        }
-    }
+    record_in(&cli_records_dir(md), pid, "a LEZ command");
 }
 
 fn forget_cli(md: &ModeDir, pid: u32) {
@@ -933,7 +1095,46 @@ fn forget_cli(md: &ModeDir, pid: u32) {
 /// The recorded groups whose leader still runs with its recorded start time
 /// (vouched: never a reused pid). Every record is removed.
 fn take_recorded_clis(md: &ModeDir) -> Vec<u32> {
-    let Ok(rd) = fs::read_dir(cli_records_dir(md)) else { return Vec::new() };
+    take_records(&cli_records_dir(md))
+}
+
+/// Review-security M4: the run record of each wallet RPC the pilot starts
+/// itself (the dev payer's, the stagenet funder's), `<data>/<mode>/wallet-
+/// rpcs/<pid>` holding its start time, written as soon as it exists and
+/// removed once it has stopped. The stale sweep finds it by this record,
+/// not by its parent: on Linux an orphan's parent is the session's
+/// subreaper (`systemd --user`) as often as pid 1.
+pub fn wallet_records_dir(md: &ModeDir) -> PathBuf {
+    md.root.join("wallet-rpcs")
+}
+
+pub fn record_wallet_rpc(md: &ModeDir, pid: u32) {
+    record_in(&wallet_records_dir(md), pid, "the wallet RPC");
+}
+
+/// Remove `pid`'s wallet RPC record unless that process still runs with
+/// the recorded start time (then the next start's sweep stops it).
+fn forget_wallet_rpc_if_gone(md: &ModeDir, pid: u32) {
+    let file = wallet_records_dir(md).join(pid.to_string());
+    let still = fs::read_to_string(&file).ok().is_some_and(|s| procs::live_start_time(pid).as_deref() == Some(s.trim()));
+    if !still {
+        let _ = fs::remove_file(file);
+    }
+}
+
+fn record_in(dir: &Path, pid: u32, what: &str) {
+    let Some(start) = procs::start_time(pid) else { return };
+    if crate::util::private_dir(dir).is_ok() {
+        if let Err(e) = crate::util::write_private(&dir.join(pid.to_string()), start.as_bytes()) {
+            crate::diag!("cannot record {what}: {e}");
+        }
+    }
+}
+
+/// The pids of `dir`'s records that still run with their recorded start
+/// time (vouched: never a reused pid). Every record is removed.
+fn take_records(dir: &Path) -> Vec<u32> {
+    let Ok(rd) = fs::read_dir(dir) else { return Vec::new() };
     let mut out = Vec::new();
     for e in rd.flatten() {
         let pid = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
@@ -946,6 +1147,14 @@ fn take_recorded_clis(md: &ModeDir) -> Vec<u32> {
         let _ = fs::remove_file(e.path());
     }
     out
+}
+
+/// Review-security M4: whether `e` was left behind, judged by its parent
+/// and not by `ppid == 1`: its parent is neither this pilot nor one of the
+/// stale processes the sweep stops with their groups (`stack`), so nothing
+/// of a live stack will stop it.
+fn orphaned(e: &procs::PsEntry, stack: &BTreeSet<u32>) -> bool {
+    e.pid != std::process::id() && e.ppid != std::process::id() && !stack.contains(&e.ppid)
 }
 
 /// SIGKILL every group the run knows (its children and registered groups)
@@ -978,8 +1187,8 @@ pub fn stop_run(run: &Run, progress: &dyn Fn(&str)) -> Option<String> {
 ///    or funder's wallet RPC (`stop_wallet`; with a transfer in flight, the
 ///    in-flight hook first marks its intent uncertain, and only then is the
 ///    process killed); monerod (`stop_daemon`, then its group at 4.5 s); the
-///    dev sequencer (`lez_standalone.py stop --timeout 3`), or a stagenet one
-///    the pilot started (its record vouched);
+///    mode's own LEZ sequencer (the standalone module's stop, 3 s; dev's
+///    and, since X02, the install's own stagenet chain's alike);
 /// 3. at 6.5 s at the latest, or as soon as step 2 is over, every child
 ///    group still alive gets SIGKILL, and so does the wallet RPC.
 ///
@@ -1091,11 +1300,10 @@ pub fn stop_run_for(run: &Run, cause: StopCause, progress: &dyn Fn(&str)) -> Sto
                     }
                 }
                 Mode::Stagenet => {
-                    // Only one the pilot started: its record, vouched.
-                    if read_sequencer_record(&run.md).is_some() {
-                        if let Err(e) = stop_stagenet_sequencer(&run.layout, &run.md, 3) {
-                            problem(format!("the stagenet LEZ sequencer: {e}"));
-                        }
+                    // The install's own chain (design D3, RS L7): stopped as
+                    // dev's is, by its home (X02).
+                    if let Err(e) = stop_stagenet_sequencer(&run.layout, &run.md, 3) {
+                        problem(format!("the stagenet LEZ sequencer: {e}"));
                     }
                 }
             }));
@@ -1142,8 +1350,9 @@ pub fn stop_run_for(run: &Run, cause: StopCause, progress: &dyn Fn(&str)) -> Sto
         *killed_out.lock().unwrap_or_else(|e| e.into_inner()) = killed;
     });
     let killed = killed_out.into_inner().unwrap_or_else(|e| e.into_inner());
-    if run.wallet_pid.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+    if let Some(pid) = run.wallet_pid.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = fs::remove_file(run.md.wallet_pid_file());
+        forget_wallet_rpc_if_gone(&run.md, pid);
     }
     *run.sequencer.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // The run's own threads end once they see the stop.
@@ -1231,31 +1440,54 @@ pub fn stop_stale(layout: &Layout, mode: Mode, progress: &dyn Fn(&str)) -> Resul
     let coordinators: Vec<&procs::PsEntry> = all.iter().filter(|e| procs::has_arg_pair(&e.args, "--data", &coord)).collect();
     let observers: Vec<usize> = (1..=OBSERVERS).filter(|i| observer_running(&md.observer_dir(*i))).collect();
     let setup = Setup::load(&md).ok().flatten();
-    let wallet_marker = setup.as_ref().and_then(|s| wallet_config(layout, &md, s).ok()).map(|c| c.args_marker());
-    let wallets: Vec<&procs::PsEntry> = all
-        .iter()
-        .filter(|e| e.ppid == 1 && wallet_marker.as_ref().is_some_and(|m| e.args.contains(m.as_str())))
-        .collect();
-    let coordinator_wallets: Vec<&procs::PsEntry> =
-        all.iter().filter(|e| e.ppid == 1 && procs::has_arg_pair(&e.args, "--wallet-dir", &coord.join("wallets"))).collect();
     let chain = md.chain_dir();
     let daemons: Vec<&procs::PsEntry> = all.iter().filter(|e| procs::has_arg_pair(&e.args, "--data-dir", &chain)).collect();
-    // LEZ CLIs a crash orphaned (ppid 1), by a --deployment or --root under
+    let roots = folder_forms(&md.root);
+    // Review-security M4: what was left is found by the run's records and by
+    // arguments naming this data folder (which this pilot holds locked), and
+    // judged orphaned by `orphaned`, never by `ppid == 1`. `stack` is every
+    // stale process stopped with its group: a child of one goes with it.
+    let observer_entries: Vec<&procs::PsEntry> = all
+        .iter()
+        .filter(|e| e.args.contains(" serve ") && (1..=OBSERVERS).any(|i| procs::has_arg_pair(&e.args, "--data", &md.observer_dir(i))))
+        .collect();
+    let mut stack: BTreeSet<u32> = coordinators.iter().chain(&observer_entries).chain(&daemons).map(|e| e.pid).collect();
+    // The LEZ CLIs: any the run recorded (H4: stagenet's CLIs name no
+    // folder under <data>), and orphans with a --deployment or --root under
     // this mode's folder; each with its group, which holds the `wallet` it
     // ran.
-    let roots = folder_forms(&md.root);
-    // And any the run recorded (H4): stagenet's CLIs name no folder under
-    // <data>.
     let recorded = take_recorded_clis(&md);
-    let clis: Vec<&procs::PsEntry> = all
+    let cli_like = |e: &procs::PsEntry| ["--root", "--deployment"].iter().any(|f| roots.iter().any(|r| procs::has_arg_under(&e.args, f, r)));
+    let mut clis: Vec<&procs::PsEntry> = all.iter().filter(|e| e.pid != std::process::id() && recorded.contains(&e.pid)).collect();
+    stack.extend(clis.iter().map(|e| e.pid));
+    // A CLI's own children (its `wallet`) name the same folder: the parent
+    // is in `stack`, or is another such CLI, which is then the one stopped.
+    let named: BTreeSet<u32> = all.iter().filter(|e| cli_like(e)).map(|e| e.pid).collect();
+    clis.extend(all.iter().filter(|e| cli_like(e) && !recorded.contains(&e.pid) && !named.contains(&e.ppid) && orphaned(e, &stack)));
+    stack.extend(clis.iter().map(|e| e.pid));
+    // The pilot's own wallet RPC (payer or funder), by its record, and,
+    // for one started before its record was written, by its arguments when
+    // its wallet folder is under <data> (the alpha's funder folder is not:
+    // only the record names that one).
+    let wallet_cfg = setup.as_ref().and_then(|s| wallet_config(layout, &md, s).ok());
+    let recorded_wallets = take_records(&wallet_records_dir(&md));
+    let marker_ours = wallet_cfg.as_ref().filter(|c| roots.iter().any(|r| c.wallet_dir.starts_with(r))).map(|c| c.args_marker());
+    let wallets: Vec<&procs::PsEntry> = all
         .iter()
-        .filter(|e| e.ppid == 1 && e.pid != std::process::id())
         .filter(|e| {
-            recorded.contains(&e.pid) || ["--root", "--deployment"].iter().any(|f| roots.iter().any(|r| procs::has_arg_under(&e.args, f, r)))
+            (recorded_wallets.contains(&e.pid) && e.ppid != std::process::id())
+                || (marker_ours.as_ref().is_some_and(|m| e.args.contains(m.as_str())) && orphaned(e, &stack))
         })
         .collect();
-    // The dev sequencer, by its home's sequencer.pid, vouched.
-    let sequencer = if mode == Mode::Dev { dev_sequencer_left(&md) } else { None };
+    // The coordinator commands' wallet RPCs: their wallet folder is under
+    // <data>; one whose coordinator command is stale goes with its group.
+    let coordinator_wallets: Vec<&procs::PsEntry> = all
+        .iter()
+        .filter(|e| procs::has_arg_pair(&e.args, "--wallet-dir", &coord.join("wallets")) && orphaned(e, &stack))
+        .collect();
+    // The own chain's sequencer (dev, and the install's own stagenet chain,
+    // X02), by its home's sequencer.pid, vouched.
+    let sequencer = own_sequencer_left(layout, &md);
     if coordinators.is_empty()
         && observers.is_empty()
         && wallets.is_empty()
@@ -1349,13 +1581,16 @@ pub fn stop_stale(layout: &Layout, mode: Mode, progress: &dyn Fn(&str)) -> Resul
             left.push("monerod".into());
         }
     }
-    // The dev sequencer, through `lez_standalone.py stop --home` only.
+    // The own chain's sequencer, through the standalone module's stop --home only.
     if let Some((dep, pid)) = sequencer {
+        let m = mode.name();
         if let Err(e) = sequencer_stop(layout, &md, &dep, 3) {
-            crate::diag!("the dev LEZ sequencer left by an earlier run did not stop: {e}");
+            crate::diag!("the {m} LEZ sequencer left by an earlier run did not stop: {e}");
         }
-        if vouched_sequencer(&dep.home) == Some(pid) {
-            left.push(format!("the dev LEZ sequencer (pid {pid})"));
+        if own_sequencer_pid(&dep.home) == Some(pid) {
+            left.push(format!("the {m} LEZ sequencer (pid {pid})"));
+        } else if mode == Mode::Stagenet {
+            let _ = write_sequencer_record(&md, None);
         }
     }
     if left.is_empty() {
@@ -1394,8 +1629,16 @@ fn dev_sequencer_left(md: &ModeDir) -> Option<(SequencerDeployment, u32)> {
         return None;
     }
     let dep = SequencerDeployment::load(&dir).ok()?;
-    let pid = vouched_sequencer(&dep.home)?;
+    let pid = own_sequencer_pid(&dep.home)?;
     Some((dep, pid))
+}
+
+/// The home's sequencer that is the install's own: the one the home vouches
+/// for, else the process its `start` recorded as spawned while that very
+/// process still runs (R3-D2: start time, group and owner checked, no `ps`
+/// needed). Anything else on the home's ports is never the app's.
+pub fn own_sequencer_pid(home: &Path) -> Option<u32> {
+    vouched_sequencer(home).or_else(|| xmr_lez_standalone::run::spawned_alive(home))
 }
 
 /// Whether `args` names `dir`, or a path below it, as one whole argument.
@@ -1622,9 +1865,20 @@ pub fn dev_lez_deployment_dir(md: &ModeDir) -> PathBuf {
     md.root.join("lez").join("dev")
 }
 
-/// The stagenet LEZ deployment's folder, `run/lez/stagenet`.
+/// The stagenet LEZ deployment's folder: the install's own chain,
+/// `<data>/stagenet/lez/stagenet` (design D3, Q3; X02). The app never
+/// reaches an operator's stagenet deployment (`run/lez`) any more.
 pub fn stagenet_lez_deployment_dir(layout: &Layout) -> PathBuf {
-    layout.alpha.join("run").join("lez").join("stagenet")
+    layout.mode(Mode::Stagenet).lez_dir().join("stagenet")
+}
+
+/// Whether a deployment's sequencer home lies in this mode's folder of the
+/// data folder (as given or resolved). Review-security L6 (X02): a home
+/// anywhere else is not the install's, and the app neither starts nor stops
+/// its sequencer, nor trusts a record that names it.
+fn home_in_mode(md: &ModeDir, home: &Path) -> bool {
+    let roots = folder_forms(&md.root);
+    folder_forms(home).iter().any(|h| roots.iter().any(|r| h.starts_with(r)))
 }
 
 /// The pilot's time limits for `lez_standalone.py`: `start` waits up to
@@ -1632,10 +1886,32 @@ pub fn stagenet_lez_deployment_dir(layout: &Layout) -> PathBuf {
 const SEQ_START_LIMIT: Duration = Duration::from_secs(150);
 const SEQ_QUICK_LIMIT: Duration = Duration::from_secs(20);
 
+/// Whether the layout names `lez_standalone.py` and a `python3` (alpha
+/// mode, the developer override, and the tests' stand-in). Resources mode
+/// has neither (design 3.6, D11): the Rust module
+/// (`xmr_lez_standalone::run`) starts, asks and stops the sequencer there.
+fn uses_python(layout: &Layout) -> bool {
+    !layout.programs.python3.as_os_str().is_empty() && !layout.programs.lez_standalone.as_os_str().is_empty()
+}
+
+/// Appends one `# <verb> <report>` line to the mode's 0600
+/// `secrets/logs/lez_standalone.log` (the Rust module's reports; the
+/// Python's stderr goes to the same file).
+fn seq_log(md: &ModeDir, verb: &str, line: &str) {
+    let logs = md.secrets_dir().join("logs");
+    if private_dir(&md.secrets_dir()).is_err() || private_dir(&logs).is_err() {
+        return;
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).mode(0o600).open(logs.join("lez_standalone.log")) {
+        let _ = std::io::Write::write_all(&mut f, format!("# {verb} {}\n", line.trim_end()).as_bytes());
+    }
+}
+
 /// Run `python3 -I lez_standalone.py --bin-dir <bin> <args…>` with stdin
 /// `/dev/null`, a cleared environment (`PATH`, `HOME`, `TMPDIR`), stdout
 /// parsed and stderr appended to the mode's 0600 `secrets/logs/lez_standalone.log`.
 /// Returns the exit code and stdout. On timeout the process group is killed.
+/// Alpha mode only ([`uses_python`]).
 fn lez_standalone(layout: &Layout, md: &ModeDir, bin_dir: &Path, args: &[&std::ffi::OsStr], limit: Duration) -> Result<(i32, String), String> {
     let logs = md.secrets_dir().join("logs");
     private_dir(&md.secrets_dir())?;
@@ -1648,7 +1924,7 @@ fn lez_standalone(layout: &Layout, md: &ModeDir, bin_dir: &Path, args: &[&std::f
         .map_err(|e| format!("lez_standalone log: {e}"))?;
     let mut cmd = Command::new(&layout.programs.python3);
     cmd.arg("-I").arg(&layout.programs.lez_standalone).arg("--bin-dir").arg(bin_dir).args(args);
-    cmd.env_clear().env("PATH", layout::LAUNCHD_PATH);
+    cmd.env_clear().env("PATH", layout::CHILD_PATH);
     for k in ["HOME", "TMPDIR"] {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
@@ -1688,9 +1964,19 @@ fn pid_of(out: &str) -> Option<u32> {
     serde_json::from_str::<Value>(out.trim()).ok()?["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 1)
 }
 
-/// `lez_standalone.py status --home H`: `Some(pid)` when the home vouches
-/// for a running sequencer (exit 0), `None` when not running (exit 3).
+/// The home's `status`: `Some(pid)` when it vouches for a running sequencer
+/// (exit 0), `None` when not running (exit 3); an `unknown` one (something
+/// else on its ports, spec 8.1) is an error. The Rust module's identity
+/// check, or `lez_standalone.py status --home H` in alpha mode.
 fn sequencer_status(layout: &Layout, md: &ModeDir, dep: &SequencerDeployment) -> Result<Option<u32>, String> {
+    if !uses_python(layout) {
+        let st = xmr_lez_standalone::run::status(&dep.home, None).map_err(|e| format!("the LEZ sequencer's status could not be read: {e}"))?;
+        return match st.exit_code() {
+            0 => st.identity.pid().map(Some).ok_or_else(|| "the LEZ sequencer's status named no pid".to_string()),
+            3 => Ok(None),
+            _ => Err(format!("the LEZ sequencer's ports are held by a process its home does not vouch for ({})", st.identity.reason().unwrap_or("unknown"))),
+        };
+    }
     let (code, out) = lez_standalone(layout, md, &dep.bin_dir, &["status".as_ref(), "--home".as_ref(), dep.home.as_os_str()], SEQ_QUICK_LIMIT)?;
     match code {
         0 => pid_of(&out).map(Some).ok_or_else(|| "lez_standalone.py status named no pid".to_string()),
@@ -1699,19 +1985,62 @@ fn sequencer_status(layout: &Layout, md: &ModeDir, dep: &SequencerDeployment) ->
     }
 }
 
-/// `lez_standalone.py start --home H`, after the binaries' sha256 check.
+/// Starts the home's sequencer after the binaries' sha256 check, from the
+/// deployment's own `bin_dir` (the chain's copy, D12): the Rust module's
+/// `start` in process (it returns once the sequencer answers and holds both
+/// ports), or `lez_standalone.py start --home H` in alpha mode.
 fn sequencer_start(layout: &Layout, md: &ModeDir, dep: &SequencerDeployment) -> Result<u32, String> {
     dep.check_binaries()?;
+    if !uses_python(layout) {
+        let mut opts = xmr_lez_standalone::run::StartOptions::new(&dep.home);
+        opts.bin_dir = Some(dep.bin_dir.clone());
+        let before = xmr_lez_standalone::run::read_spawn_record(&dep.home);
+        let r = xmr_lez_standalone::run::start(&opts);
+        seq_log(md, "start", &r.as_ref().map(|s| s.to_json()).unwrap_or_else(|e| format!("error: {e}")));
+        let mut stopped = None;
+        if r.is_err() && xmr_lez_standalone::run::read_spawn_record(&dep.home).is_some_and(|now| Some(&now) != before.as_ref()) {
+            // R3-D2: a failed start (not healthy in time, or the identity
+            // check never vouched) stops exactly what it spawned, by its
+            // record when nothing vouches for it.
+            let s = xmr_lez_standalone::run::stop(&dep.home, Duration::from_secs(3));
+            seq_log(md, "stop", &s.as_ref().map(|s| s.to_json()).unwrap_or_else(|e| format!("error: {e}")));
+            stopped = s.ok();
+        }
+        return r.map(|s| s.pid).map_err(|e| failed_start_cause(&e.to_string(), stopped.as_ref()));
+    }
     let (code, out) = lez_standalone(layout, md, &dep.bin_dir, &["start".as_ref(), "--home".as_ref(), dep.home.as_os_str()], SEQ_START_LIMIT)?;
     if code != 0 {
-        return Err(format!("the LEZ sequencer did not start (lez_standalone.py start exited {code}; see secrets/logs/lez_standalone.log)"));
+        return Err(format!("lez_standalone.py start exited {code}; see secrets/logs/lez_standalone.log"));
     }
     pid_of(&out).ok_or_else(|| "lez_standalone.py start named no pid".to_string())
 }
 
-/// `lez_standalone.py stop --home H --timeout T`: SIGTERM to the process
-/// the home vouches for, SIGKILL after T. The pilot allows T + 3 s.
+/// The cause of a failed start of the Rust module, without "did not
+/// start" (the caller says that once, VB1-1). `run.rs` keeps the Python's
+/// text ("…; still running as pid N, see LOG"); when the pilot then stopped
+/// that process by its record, the cause says so instead.
+fn failed_start_cause(e: &str, stopped: Option<&xmr_lez_standalone::run::Stopped>) -> String {
+    const LOG: &str = "see secrets/logs/lez_standalone.log";
+    const STILL: &str = "; still running as pid ";
+    match (e.find(STILL), stopped) {
+        (Some(at), Some(s)) if s.stopped => {
+            let pid = s.pid.map(|p| p.to_string()).unwrap_or_else(|| e[at + STILL.len()..].chars().take_while(char::is_ascii_digit).collect());
+            format!("{}; the app stopped it (pid {pid}); {LOG}", &e[..at])
+        }
+        _ => format!("{e}; {LOG}"),
+    }
+}
+
+/// Stops the home's sequencer: SIGTERM to the process the home vouches
+/// for, SIGKILL after `timeout_s`. The Rust module's `stop`, or
+/// `lez_standalone.py stop --home H --timeout T` in alpha mode (the pilot
+/// allows T + 3 s).
 fn sequencer_stop(layout: &Layout, md: &ModeDir, dep: &SequencerDeployment, timeout_s: u32) -> Result<(), String> {
+    if !uses_python(layout) {
+        let r = xmr_lez_standalone::run::stop(&dep.home, Duration::from_secs(u64::from(timeout_s)));
+        seq_log(md, "stop", &r.as_ref().map(|s| s.to_json()).unwrap_or_else(|e| format!("error: {e}")));
+        return r.map(|_| ()).map_err(|e| format!("the LEZ sequencer's stop failed: {e}"));
+    }
     let t = timeout_s.to_string();
     let args: [&std::ffi::OsStr; 5] = ["stop".as_ref(), "--home".as_ref(), dep.home.as_os_str(), "--timeout".as_ref(), t.as_ref()];
     let (code, _) = lez_standalone(layout, md, &dep.bin_dir, &args, Duration::from_secs(u64::from(timeout_s) + 3))?;
@@ -1732,10 +2061,10 @@ pub struct SequencerRun {
     pub ours: bool,
 }
 
-/// Start the dev LEZ sequencer of `<data>/dev/lez` with
-/// `lez_standalone.py start --home <home>`. Its RPC port must be the base's
-/// B+40. One that a crash left running on this home is stopped first (the
-/// data folder is this pilot's, so the home is too).
+/// Start the dev LEZ sequencer of `<data>/dev/lez` (the standalone
+/// module's `start --home <home>`). Its RPC port must be the base's B+40.
+/// One that a crash left running on this home is stopped first (the data
+/// folder is this pilot's, so the home is too).
 pub fn start_dev_sequencer(layout: &Layout, md: &ModeDir, base: u16) -> Result<SequencerRun, String> {
     if md.mode != Mode::Dev {
         return Err("the dev LEZ sequencer belongs to dev mode".into());
@@ -1753,7 +2082,7 @@ pub fn start_dev_sequencer(layout: &Layout, md: &ModeDir, base: u16) -> Result<S
     Ok(SequencerRun { pid, start_time: procs::start_time(pid), ours: true })
 }
 
-/// Stop the dev LEZ sequencer (`lez_standalone.py stop --home <home>
+/// Stop the dev LEZ sequencer (the standalone module's `stop --home <home>
 /// --timeout <t>`; 3 s within the shutdown budget). Nothing to do when dev
 /// LEZ was never set up.
 pub fn stop_dev_sequencer(layout: &Layout, md: &ModeDir, timeout_s: u32) -> Result<(), String> {
@@ -1766,7 +2095,8 @@ pub fn stop_dev_sequencer(layout: &Layout, md: &ModeDir, timeout_s: u32) -> Resu
 }
 
 /// The key of `pilot-state.json` that records the stagenet sequencer the
-/// pilot started: `{"pid": N, "start_time": "<ps lstart>", "started_at": unix}`.
+/// pilot started: `{"pid": N, "start_time": "<start time>", "home":
+/// "<sequencer home>", "started_at": unix}`.
 pub const SEQUENCER_RECORD_KEY: &str = "lez_sequencer";
 
 /// The pilot's record of a stagenet sequencer it started.
@@ -1774,14 +2104,32 @@ pub const SEQUENCER_RECORD_KEY: &str = "lez_sequencer";
 pub struct SequencerRecord {
     pub pid: u32,
     pub start_time: String,
+    /// The home it was started on (resolved). Review-security L6: a record
+    /// without one (0.1.0's, whose sequencer ran on the user's own v1
+    /// deployment), or whose home is not under `<data>/stagenet` (X02), is
+    /// not read; one is ours only on this home.
+    pub home: PathBuf,
 }
 
+/// The record, if it names a pid, a start time and a home in this mode's
+/// folder; anything else is not read ([`foreign_sequencer_record`]).
 pub fn read_sequencer_record(md: &ModeDir) -> Option<SequencerRecord> {
     let v = read_json(&md.state_file()).ok()?;
     let r = &v[SEQUENCER_RECORD_KEY];
     let pid = r["pid"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 1)?;
     let start_time = r["start_time"].as_str().filter(|s| !s.is_empty())?.to_string();
-    Some(SequencerRecord { pid, start_time })
+    let home = PathBuf::from(r["home"].as_str().filter(|s| !s.is_empty())?);
+    if !home_in_mode(md, &home) {
+        return None;
+    }
+    Some(SequencerRecord { pid, start_time, home })
+}
+
+/// Whether `pilot-state.json` holds a sequencer record this version does
+/// not read (0.1.0's, without a home, or one whose home is outside
+/// `<data>`): it is cleared, never acted on.
+fn foreign_sequencer_record(md: &ModeDir) -> bool {
+    read_json(&md.state_file()).ok().is_some_and(|v| !v[SEQUENCER_RECORD_KEY].is_null()) && read_sequencer_record(md).is_none()
 }
 
 /// Write or clear the record, keeping every other key of `pilot-state.json`.
@@ -1791,28 +2139,36 @@ fn write_sequencer_record(md: &ModeDir, record: Option<&SequencerRecord>) -> Res
     // refused on a file that cannot be read in full (H1).
     crate::agreement::update_state_file(&md.state_file(), |obj| match record {
         Some(r) => {
-            obj.insert(SEQUENCER_RECORD_KEY.into(), json!({"pid": r.pid, "start_time": r.start_time, "started_at": now()}));
+            obj.insert(
+                SEQUENCER_RECORD_KEY.into(),
+                json!({"pid": r.pid, "start_time": r.start_time, "home": r.home.display().to_string(), "started_at": now()}),
+            );
             true
         }
         None => obj.remove(SEQUENCER_RECORD_KEY).is_some(),
     })
 }
 
-/// Whether `pid` is still the process `record` names (same start time) and
-/// a `sequencer_service` started on `home` (one exact argument, `LEZ` 8.1).
-fn record_holds(record: &SequencerRecord, home: &Path) -> bool {
-    procs::start_time(record.pid).as_deref() == Some(record.start_time.as_str())
-        && procs::ps_all()
-            .iter()
-            .find(|e| e.pid == record.pid)
-            .is_some_and(|e| xmr_lez_client::identity::vouches_for(&e.args, home))
+/// The install's own stagenet deployment, checked: its home is in
+/// `<data>/stagenet` (review-security L6) and its RPC port is B+90 of the
+/// base the stagenet setup recorded (design D3).
+fn own_stagenet_deployment(md: &ModeDir, dir: &Path) -> Result<SequencerDeployment, String> {
+    let dep = SequencerDeployment::load(dir)?;
+    if !home_in_mode(md, &dep.home) {
+        return Err("the stagenet LEZ deployment's sequencer home is not in this data folder; the app starts and stops only its own".into());
+    }
+    let base = Setup::load(md)?.ok_or("the stagenet setup file is missing")?.base();
+    let want = layout::lez_ports(Mode::Stagenet, base).0;
+    if dep.port != want {
+        return Err(format!("the stagenet LEZ deployment was set up with port {}, not {want}", dep.port));
+    }
+    Ok(dep)
 }
 
-/// Start the stagenet LEZ sequencer only when `lez_standalone.py status`
-/// says it is not running, and record its pid and start time in
-/// `stagenet/pilot-state.json`. A running one is used and left alone,
-/// unless the record names it (same pid, same start time, vouched): then an
-/// earlier pilot started it, and it is still ours.
+/// Start the install's own stagenet LEZ sequencer (design D3, RS L7: the
+/// app owns it and stops it, as in dev). One that a crash left running on
+/// its home is stopped first. Its pid, start time and home are recorded in
+/// `stagenet/pilot-state.json` for the crash sweep.
 pub fn start_stagenet_sequencer(layout: &Layout, md: &ModeDir) -> Result<SequencerRun, String> {
     start_stagenet_sequencer_in(layout, md, &stagenet_lez_deployment_dir(layout))
 }
@@ -1821,41 +2177,63 @@ fn start_stagenet_sequencer_in(layout: &Layout, md: &ModeDir, dir: &Path) -> Res
     if md.mode != Mode::Stagenet {
         return Err("the stagenet LEZ sequencer belongs to stagenet mode".into());
     }
-    let dep = SequencerDeployment::load(dir)?;
-    let home = dep.canonical_home();
-    if let Some(pid) = sequencer_status(layout, md, &dep)? {
-        let record = read_sequencer_record(md);
-        let ours = record.as_ref().is_some_and(|r| r.pid == pid && record_holds(r, &home));
-        if !ours && record.is_some() {
-            write_sequencer_record(md, None)?;
-        }
-        return Ok(SequencerRun { pid, start_time: procs::start_time(pid), ours });
+    if foreign_sequencer_record(md) {
+        write_sequencer_record(md, None)?;
+    }
+    let dep = own_stagenet_deployment(md, dir)?;
+    if sequencer_status(layout, md, &dep)?.is_some() {
+        crate::diag!("a stagenet LEZ sequencer was left running; stopping it first");
+        sequencer_stop(layout, md, &dep, 3)?;
     }
     let pid = sequencer_start(layout, md, &dep)?;
     let start_time = procs::start_time(pid).ok_or("the LEZ sequencer exited right after its start")?;
-    write_sequencer_record(md, Some(&SequencerRecord { pid, start_time: start_time.clone() }))?;
+    write_sequencer_record(md, Some(&SequencerRecord { pid, start_time: start_time.clone(), home: dep.canonical_home() }))?;
     Ok(SequencerRun { pid, start_time: Some(start_time), ours: true })
 }
 
-/// Stop the stagenet LEZ sequencer only if the pilot started it: the
-/// recorded pid, still with the recorded start time, vouched for by the
-/// home and named by its `sequencer.pid`. Also after a crash. Returns
-/// whether it was stopped. The record is cleared either way.
+/// Stop the install's own stagenet LEZ sequencer, as dev's: the process its
+/// home vouches for. Also after a crash. Nothing is done for a deployment
+/// whose home is not in `<data>/stagenet`. Returns whether one was running.
+/// The record is cleared either way.
 pub fn stop_stagenet_sequencer(layout: &Layout, md: &ModeDir, timeout_s: u32) -> Result<bool, String> {
     stop_stagenet_sequencer_in(layout, md, &stagenet_lez_deployment_dir(layout), timeout_s)
 }
 
 fn stop_stagenet_sequencer_in(layout: &Layout, md: &ModeDir, dir: &Path, timeout_s: u32) -> Result<bool, String> {
-    let Some(record) = read_sequencer_record(md) else { return Ok(false) };
-    let dep = SequencerDeployment::load(dir)?;
-    let home = dep.canonical_home();
-    let named = xmr_lez_client::identity::read_pid(&home) == Some(record.pid);
-    let ours = named && record_holds(&record, &home);
-    if ours {
-        sequencer_stop(layout, md, &dep, timeout_s)?;
+    if !dir.join("deployment.json").exists() {
+        write_sequencer_record(md, None)?;
+        return Ok(false);
     }
+    let dep = SequencerDeployment::load(dir)?;
+    if !home_in_mode(md, &dep.home) {
+        write_sequencer_record(md, None)?;
+        return Ok(false);
+    }
+    let running = own_sequencer_pid(&dep.home).is_some();
+    sequencer_stop(layout, md, &dep, timeout_s)?;
     write_sequencer_record(md, None)?;
-    Ok(ours)
+    Ok(running)
+}
+
+/// The own chain's sequencer a crash left running (dev: `<data>/dev/lez`;
+/// stagenet: `<data>/stagenet/lez`, only with its home there): its
+/// deployment and the vouched pid of its home's `sequencer.pid`.
+fn own_sequencer_left(layout: &Layout, md: &ModeDir) -> Option<(SequencerDeployment, u32)> {
+    match md.mode {
+        Mode::Dev => dev_sequencer_left(md),
+        Mode::Stagenet => {
+            let dir = stagenet_lez_deployment_dir(layout);
+            if !dir.join("deployment.json").exists() {
+                return None;
+            }
+            let dep = SequencerDeployment::load(&dir).ok()?;
+            if !home_in_mode(md, &dep.home) {
+                return None;
+            }
+            let pid = own_sequencer_pid(&dep.home)?;
+            Some((dep, pid))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2020,14 +2398,15 @@ mod tests {
     fn the_start_refuses_a_taken_port_with_its_use() {
         let s = Scratch::new("probe");
         let l = layout(&s);
-        // Only the ephemeral ports below are ever probed; no fixed port is bound.
+        // Only the held ephemeral port below is ever probed for real, and it
+        // is held until the probes end; no fixed port is bound. A port that
+        // was bound and dropped is never probed again: another test may take
+        // it in between (the flake F01 and I01 saw).
         let held = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let p = held.local_addr().unwrap().port();
-        let spare = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let q = spare.local_addr().unwrap().port();
-        drop(spare);
-        let mapped = [p, q];
-        let free = |port: u16| if mapped.contains(&port) { procs::port_free(port) } else { true };
+        // The free case: a port the probe reports free without a bind.
+        let q = if p == 19399 { 19398 } else { 19399 };
+        let free = |port: u16| if port == p { procs::port_free(port) } else { true };
         let cases: [(fn(&mut Ports, u16), &str); 4] = [
             (|ports, p| ports.observer_api[0] = p, "observer-1's API"),
             (|ports, p| ports.monerod_p2p = p, "monerod's P2P"),
@@ -2044,10 +2423,9 @@ mod tests {
             map(&mut ports, q);
             check_start_on(&l, Mode::Dev, 19300, &ports, &free).unwrap();
         }
+        // The held port really is taken: the real probe said so above.
+        assert!(!procs::port_free(p));
         drop(held);
-        let mut ports = Ports::at(Mode::Dev, 19300);
-        ports.observer_api[0] = p;
-        check_start_on(&l, Mode::Dev, 19300, &ports, &free).unwrap();
     }
 
     // ----- the sequencers, with a fake lez_standalone.py -------------------
@@ -2205,7 +2583,7 @@ else:
         let shim = Command::new("/usr/bin/python3")
             .args(["-I", "-c", "import os; print(chr(10).join(os.environ))"])
             .env_clear()
-            .env("PATH", layout::LAUNCHD_PATH)
+            .env("PATH", layout::CHILD_PATH)
             .output()
             .unwrap();
         let mut allowed: Vec<String> = String::from_utf8_lossy(&shim.stdout).lines().map(str::to_string).collect();
@@ -2243,70 +2621,224 @@ else:
     }
 
     #[test]
-    fn the_stagenet_sequencer_is_recorded_with_pid_and_start_time_and_only_ours_is_stopped() {
+    fn the_installs_own_stagenet_sequencer_is_started_and_stopped_as_devs() {
         let s = Scratch::new("stgseq");
         let l = fake_layout(&s);
         let md = l.mode(Mode::Stagenet);
         private_dir(&md.root).unwrap();
+        // This version's stagenet setup (epoch 202) on base 19000: B+90 is 19090.
+        let mut st = setup(Some(19000));
+        st.registry = Registry::new(3, crate::package::tests::registry().observers().to_vec(), set_epoch(Mode::Stagenet)).unwrap();
+        st.deployment = xmr_pilot_json::registry_json(&st.registry);
+        st.save(&md).unwrap();
         // Whatever else pilot-state.json holds is kept.
         write_json_atomic(&md.state_file(), &json!({"format": "xmr-pilot-state/v1", "auto_mine": false, "agreements": []})).unwrap();
-        let fake = FakeLez::new(&s.0, s.0.join("lez-stagenet"), 18840);
         let state = || read_json(&md.state_file()).unwrap();
+        // Design D3 (X02): the deployment is the install's own, under <data>.
+        let dir = stagenet_lez_deployment_dir(&l);
+        assert_eq!(dir, l.data.join("stagenet/lez/stagenet"));
+        assert!(!dir.starts_with(&l.alpha), "never the alpha's run/lez");
 
-        // 1. The operator's own sequencer, already running: used, not recorded, never stopped.
-        let out = Command::new("/usr/bin/python3")
-            .arg("-I")
-            .arg(&l.programs.lez_standalone)
-            .args(["--bin-dir".as_ref(), fake.bin.as_os_str(), "start".as_ref(), "--home".as_ref(), fake.home.as_os_str()])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let operators = fake.pid().unwrap();
-        let run = start_stagenet_sequencer_in(&l, &md, &fake.dir).unwrap();
-        assert_eq!((run.pid, run.ours), (operators, false));
+        // 1. A deployment whose home is not under <data>/stagenet (an
+        //    operator's, or 0.1.0's): never started, never stopped, and a
+        //    record naming it is not read (review-security L6).
+        let foreign = FakeLez::new(&s.0, s.0.join("elsewhere"), 19090);
+        let e = start_stagenet_sequencer_in(&l, &md, &foreign.dir).unwrap_err();
+        assert!(e.contains("not in this data folder"), "{e}");
+        write_sequencer_record(&md, Some(&SequencerRecord { pid: 4242, start_time: "x".into(), home: foreign.home.clone() })).unwrap();
         assert_eq!(read_sequencer_record(&md), None);
-        assert!(!stop_stagenet_sequencer_in(&l, &md, &fake.dir, 3).unwrap());
-        assert!(procs::start_time(operators).is_some(), "the operator's sequencer is left running");
-        assert_eq!(fake.verbs(), ["start", "status"]);
-        procs::kill(operators, libc::SIGTERM);
-        assert!(gone(operators));
-        fs::remove_file(fake.home.join("sequencer.pid")).unwrap();
+        assert!(foreign_sequencer_record(&md));
+        assert!(!stop_stagenet_sequencer_in(&l, &md, &foreign.dir, 3).unwrap());
+        assert!(foreign.verbs().is_empty(), "nothing was run on a home outside <data>");
+        assert!(!foreign_sequencer_record(&md), "cleared");
 
-        // 2. Not running: started, with its pid and start time recorded.
-        let run = start_stagenet_sequencer_in(&l, &md, &fake.dir).unwrap();
+        // 2. The own chain, not running: started (ours), its pid, start time
+        //    and home recorded; the other keys kept.
+        let own = FakeLez::new(&md.root.join("lez"), dir.clone(), 19090);
+        assert!(own.home.starts_with(&md.root));
+        let run = start_stagenet_sequencer_in(&l, &md, &own.dir).unwrap();
         assert!(run.ours);
         let rec = read_sequencer_record(&md).unwrap();
-        assert_eq!(rec.pid, run.pid);
-        assert_eq!(Some(rec.start_time.clone()), procs::start_time(run.pid));
-        let v = state();
-        assert_eq!(v["lez_sequencer"]["pid"], json!(run.pid));
-        assert_eq!(v["auto_mine"], json!(false), "other keys kept");
-        assert_eq!(v["format"], json!("xmr-pilot-state/v1"));
-        assert_eq!(fake.verbs()[2..], ["status", "start"]);
+        assert_eq!((rec.pid, Some(rec.start_time.clone())), (run.pid, procs::start_time(run.pid)));
+        assert_eq!(rec.home, fs::canonicalize(&own.home).unwrap());
+        assert_eq!(state()["auto_mine"], json!(false), "other keys kept");
+        assert_eq!(own.verbs(), ["status", "start"]);
 
-        // 3. A later pilot (after a crash) finds it running with the same pid
-        //    and start time: still ours.
-        let found = start_stagenet_sequencer_in(&l, &md, &fake.dir).unwrap();
-        assert_eq!((found.pid, found.ours), (run.pid, true));
-
-        // 4. Same pid, another start time (pid reuse): not ours, not stopped,
-        //    the stale record cleared.
-        write_sequencer_record(&md, Some(&SequencerRecord { pid: run.pid, start_time: "Thu Jan  1 00:00:00 1970".into() })).unwrap();
-        assert!(!stop_stagenet_sequencer_in(&l, &md, &fake.dir, 3).unwrap());
-        assert!(procs::start_time(run.pid).is_some());
-        assert_eq!(read_sequencer_record(&md), None);
-        assert_eq!(fake.verbs().last().map(String::as_str), Some("status"));
-
-        // 5. The true record: stopped through lez_standalone.py stop.
-        write_sequencer_record(&md, Some(&rec)).unwrap();
-        assert!(stop_stagenet_sequencer_in(&l, &md, &fake.dir, 3).unwrap());
+        // 3. A crash left it running: the next start stops it first and
+        //    starts its own, as dev does (RS L7: the app owns it).
+        let again = start_stagenet_sequencer_in(&l, &md, &own.dir).unwrap();
+        assert!(again.ours && again.pid != run.pid);
         assert!(gone(run.pid));
-        assert_eq!(fake.verbs().last().map(String::as_str), Some("stop"));
+        assert_eq!(own.verbs()[2..], ["status", "stop", "start"]);
+        assert_eq!(read_sequencer_record(&md).unwrap().pid, again.pid);
+        // The crash sweep finds it by its home.
+        assert_eq!(own_sequencer_left(&l, &md).map(|(_, p)| p), Some(again.pid));
+
+        // 4. The stop stops it by its home, and clears the record.
+        assert!(stop_stagenet_sequencer_in(&l, &md, &own.dir, 3).unwrap());
+        assert!(gone(again.pid));
+        assert_eq!(own.verbs().last().map(String::as_str), Some("stop"));
         assert_eq!(read_sequencer_record(&md), None);
         assert!(state().get("lez_sequencer").is_none());
-        assert_eq!(state()["auto_mine"], json!(false));
-        // Nothing recorded: nothing stopped.
-        assert!(!stop_stagenet_sequencer_in(&l, &md, &fake.dir, 3).unwrap());
+        assert_eq!(state()["format"], json!("xmr-pilot-state/v1"));
+        assert_eq!(own_sequencer_left(&l, &md), None);
+        // Not running: nothing to stop, as dev's.
+        assert!(!stop_stagenet_sequencer_in(&l, &md, &own.dir, 3).unwrap());
+
+        // 5. A deployment on another port than B+90 is refused before anything runs.
+        let n = own.verbs().len();
+        let wrong = FakeLez::new(&md.root.join("lez2"), md.root.join("lez2/stagenet"), 19040);
+        let e = start_stagenet_sequencer_in(&l, &md, &wrong.dir).unwrap_err();
+        assert!(e.contains("not 19090"), "{e}");
+        assert!(wrong.verbs().is_empty() && own.verbs().len() == n);
+        // No setup file: refused (the port base is unknown).
+        fs::remove_file(md.setup_file()).unwrap();
+        assert!(start_stagenet_sequencer_in(&l, &md, &own.dir).unwrap_err().contains("setup file"));
+    }
+
+    #[test]
+    fn resources_mode_runs_no_python() {
+        // X01's resources layout has no python3 and no script: the Rust
+        // module starts, asks and stops the sequencers (design D11).
+        let s = Scratch::new("respy");
+        let res = s.0.join("res");
+        fs::create_dir_all(&res).unwrap();
+        let l = Layout::in_resources(s.0.join("data"), res);
+        assert!(!uses_python(&l));
+        assert!(uses_python(&fake_layout(&s)));
+        // A home with no sequencer: the Rust status says not running, the
+        // Rust stop has nothing to stop, and no process was spawned for it.
+        let md = l.mode(Mode::Dev);
+        private_dir(&md.root).unwrap();
+        let home = md.root.join("lez/secrets/dev/sequencer");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join("lez_standalone.json"), r#"{"port": 19040, "app_dev": true, "ports": [19040, 19041]}"#).unwrap();
+        let dep = SequencerDeployment { home: home.clone(), bin_dir: s.0.join("bin"), port: 19040, binaries_sha256: BTreeMap::new() };
+        match sequencer_status(&l, &md, &dep) {
+            Ok(None) => {}
+            other => panic!("{other:?}"),
+        }
+        sequencer_stop(&l, &md, &dep, 1).unwrap();
+        let log = fs::read_to_string(md.secrets_dir().join("logs/lez_standalone.log")).unwrap();
+        assert!(log.starts_with("# stop ") && log.contains("was not running"), "{log}");
+        assert_eq!(fs::metadata(md.secrets_dir().join("logs/lez_standalone.log")).unwrap().permissions().mode() & 0o777, 0o600);
+        // A start checks the recorded binaries first.
+        assert!(sequencer_start(&l, &md, &dep).unwrap_err().contains("no sha256"));
+    }
+
+    // ----- live: the install's own stagenet chain (X02) ---------------------
+
+    /// X02, design D3: the pilot's own stagenet chain setup and its
+    /// start and stop, on real binaries. Ignored: it needs a resources
+    /// folder (`XMR_X02_LIVE_RES`: the five programs, LEZ's two, `programs/`),
+    /// a data folder whose `dev/setup.json` a dev start wrote
+    /// (`XMR_X02_LIVE_DATA`; its observer keys are reused at epoch 202), and
+    /// a port base (`XMR_X02_LIVE_BASE`; the chain takes B+90 and B+91).
+    /// It takes about 4 minutes on 15 s blocks.
+    #[test]
+    #[ignore]
+    fn live_the_installs_own_stagenet_chain_is_set_up_started_and_stopped() {
+        use crate::engine::{ClientReads, LezReads};
+        use crate::lez_setup::{self, AdminRun, InitState, Readback, SetupHost, StagenetSetup, StandaloneProbe};
+        let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
+        let (res, data) = (PathBuf::from(var("XMR_X02_LIVE_RES")), PathBuf::from(var("XMR_X02_LIVE_DATA")));
+        let base: u16 = var("XMR_X02_LIVE_BASE").parse().unwrap();
+        let l = Layout::in_resources(data.clone(), res.clone());
+        assert!(l.programs.is_resources() && !uses_python(&l));
+        let md = l.mode(Mode::Stagenet);
+        private_dir(&md.root).unwrap();
+        // This version's stagenet set (epoch 202) from the dev start's real keys.
+        let dev = Setup::load(&l.mode(Mode::Dev)).unwrap().expect("a dev start wrote dev/setup.json");
+        let mut st = dev.clone();
+        st.registry = Registry::new(THRESHOLD, dev.registry.observers().to_vec(), set_epoch(Mode::Stagenet)).unwrap();
+        st.deployment = xmr_pilot_json::registry_json(&st.registry);
+        st.node_pins = NODES.iter().map(|n| (n.0.to_string(), [9; 32])).collect();
+        st.port_base = Some(base);
+        st.save(&md).unwrap();
+        let logs = md.secrets_dir().join("logs");
+        private_dir(&md.secrets_dir()).unwrap();
+        private_dir(&logs).unwrap();
+        let env: Vec<(String, String)> = ["PATH", "HOME", "TMPDIR"].iter().filter_map(|k| std::env::var(k).ok().map(|v| (k.to_string(), v))).collect();
+        // As the engine builds it for stagenet.
+        let run = AdminRun {
+            programs: l.programs.release.clone(),
+            alpha: l.alpha.clone(),
+            env,
+            cargo: None,
+            lez_bin: None,
+            stderr_log: Some(logs.join("xmr-lez-admin.log")),
+            busy: Default::default(),
+            exec: None,
+        };
+        struct LiveHost {
+            dep_dir: PathBuf,
+            secrets: PathBuf,
+            probe: StandaloneProbe,
+        }
+        impl SetupHost for LiveHost {
+            // As `EngineSetupHost::readback`: the files, then LEZ.
+            fn readback(&self, _mode: Mode, set_id: &str) -> Readback {
+                let (init, built, deployed) = lez_setup::file_readback(&self.dep_dir, &self.secrets);
+                let mut rb = Readback { init, built, deployed, ..Readback::default() };
+                if init == InitState::Complete {
+                    if let Ok(r) = (ClientReads { dep_dir: self.dep_dir.clone() }).deployment(Some(set_id)) {
+                        rb.set_registered = r.set_registered;
+                        rb.app_sets = r.app.map(|(_, s)| s);
+                        rb.cfg = r.cfg;
+                    }
+                }
+                rb
+            }
+            fn stop_sequencer(&self, home: &Path) -> Result<(), String> {
+                self.probe.stop(home)
+            }
+            fn vouched(&self, home: &Path) -> Option<u32> {
+                StandaloneProbe::vouched(home)
+            }
+            fn listener(&self, port: u16) -> Option<Option<u32>> {
+                StandaloneProbe::listener(port)
+            }
+            fn wait_block(&self) {
+                thread::sleep(Duration::from_secs(15));
+            }
+        }
+        let dep_dir = stagenet_lez_deployment_dir(&l);
+        let host = LiveHost {
+            dep_dir: dep_dir.clone(),
+            secrets: dep_dir.parent().unwrap().join("secrets").join("stagenet"),
+            probe: StandaloneProbe { python3: l.programs.python3.clone(), lez_standalone: l.programs.lez_standalone.clone(), bin_dir: res.clone(), log: Some(logs.join("lez_standalone.log")) },
+        };
+        let t0 = Instant::now();
+        let setup = StagenetSetup { data: data.clone(), observers_file: md.setup_file() };
+        let out = lez_setup::run_stagenet_setup(&setup, &run, &host, &crate::lez_setup::MemoryStore::default());
+        let setup_s = t0.elapsed().as_secs_f64();
+        eprintln!("X02-LIVE setup {:.1} s: {:?} ran {:?}", setup_s, out.view, out.ran);
+        assert_eq!(out.view.phase, crate::state::SetupPhase::Done, "{out:?}");
+        let d = read_json(&dep_dir.join("deployment.json")).unwrap();
+        eprintln!(
+            "X02-LIVE deployment kind {} app_stagenet {} policy {} interval {} port {} abi {} bin_dir {} home {}",
+            d["kind"], d["app_stagenet"], d["policy"], d["block_interval"], d["port"], d["programs_abi"], d["bin_dir"], d["sequencer_home"]
+        );
+        assert_eq!((d["kind"].as_str(), d["app_stagenet"].as_bool(), d["policy"].as_str()), (Some("stagenet"), Some(true), Some("stage-a")));
+        assert_eq!((d["block_interval"].as_str(), d["port"].as_u64()), (Some("15s"), Some(u64::from(base) + 90)));
+        assert!(home_in_mode(&md, Path::new(d["sequencer_home"].as_str().unwrap())));
+        assert!(Path::new(d["bin_dir"].as_str().unwrap()).ends_with("stagenet/lez/bin"));
+        // The app starts it (init's own sequencer, still running, is stopped
+        // first) and stops it, as in dev, through the Rust module.
+        let t1 = Instant::now();
+        let seq = start_stagenet_sequencer(&l, &md).unwrap();
+        eprintln!("X02-LIVE start {:.1} s: pid {} ours {}", t1.elapsed().as_secs_f64(), seq.pid, seq.ours);
+        assert!(seq.ours);
+        let (p, p1) = layout::lez_ports(Mode::Stagenet, base);
+        assert_eq!(procs::listeners_in(p, p1).into_iter().map(|(port, pid)| (port, pid)).collect::<Vec<_>>(), [(p, Some(seq.pid)), (p1, Some(seq.pid))]);
+        assert_eq!(read_sequencer_record(&md).map(|r| r.pid), Some(seq.pid));
+        assert!(stop_stagenet_sequencer(&l, &md, 3).unwrap());
+        assert!(gone(seq.pid));
+        assert!(procs::listeners_in(p, p1).is_empty(), "nothing listens on B+90 and B+91");
+        assert_eq!(read_sequencer_record(&md), None);
+        let log = fs::read_to_string(logs.join("lez_standalone.log")).unwrap();
+        eprintln!("X02-LIVE lez_standalone.log:\n{log}");
+        eprintln!("X02-LIVE total {:.1} s", t0.elapsed().as_secs_f64());
     }
 
     #[test]
@@ -2325,5 +2857,424 @@ else:
         write_json_atomic(&fake.dir.join("deployment.json"), &v).unwrap();
         assert!(SequencerDeployment::load(&fake.dir).unwrap_err().contains("relative"));
         assert!(SequencerDeployment::load(&s.0.join("none")).is_err());
+    }
+    /// Review-security L6, design 1.2 and T9 (synthetic, never the user's
+    /// real profile): a 0.1.0 stagenet setup (set epoch 201) is not reused.
+    /// It is moved aside, kept; the next setup is a new set with epoch 202
+    /// and the same observer keys, so a new set id; 0.1.0's sequencer
+    /// record (no home) is never acted on.
+    #[test]
+    fn a_0_1_0_stagenet_setup_is_not_reused_and_a_new_set_has_epoch_202() {
+        let s = Scratch::new("upgrade");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        private_dir(&md.root).unwrap();
+        let keys: Vec<[u8; 32]> = crate::package::tests::registry().observers().iter().map(|o| o.public_key).collect();
+        let at = |epoch: u64| Registry::new(3, crate::package::tests::registry().observers().to_vec(), epoch).unwrap();
+        let mut old = setup(Some(18700));
+        old.registry = at(201);
+        old.deployment = xmr_pilot_json::registry_json(&old.registry);
+        old.save(&md).unwrap();
+        let old_text = fs::read_to_string(md.setup_file()).unwrap();
+        assert_eq!(read_json(&md.setup_file()).unwrap()["deployment"]["set_epoch"], json!("201"), "{old_text}");
+        // 0.1.0's record of the user's v1 sequencer, without a home.
+        write_json_atomic(&md.state_file(), &json!({"format": "xmr-pilot-state/v1", "lez_sequencer": {"pid": 4242, "start_time": "x"}})).unwrap();
+
+        // Never loaded as this version's setup, and the recorded base does
+        // not bind the new one.
+        assert!(Setup::load(&md).unwrap().is_none());
+        let free = |_: u16| true;
+        assert!(check_start_on(&l, Mode::Dev, 19300, &Ports::at(Mode::Dev, 19300), &free).is_ok());
+        // Moved aside, byte for byte; a second call finds nothing.
+        let kept = retire_old_setup(&md).unwrap().expect("moved aside");
+        assert!(!md.setup_file().exists());
+        assert!(kept.starts_with(&md.root) && kept.file_name().unwrap().to_str().unwrap().starts_with("setup.retired-epoch-201-"));
+        assert_eq!(fs::read_to_string(&kept).unwrap(), old_text);
+        assert_eq!(retire_old_setup(&md).unwrap(), None);
+
+        // The new set: epoch 202, same keys, another set id.
+        assert_eq!(STAGENET_SET_EPOCH, 202);
+        assert_eq!(set_epoch(Mode::Stagenet), 202);
+        assert_eq!(set_epoch(Mode::Dev), 200);
+        let args = deployment_args(Mode::Stagenet, &keys);
+        assert_eq!(args[..5], ["deployment", "--threshold", "3", "--set-epoch", "202"]);
+        assert_eq!(args.iter().filter(|a| *a == "--observer").count(), OBSERVERS);
+        assert_eq!(deployment_args(Mode::Dev, &keys)[4], "200");
+        let new = at(set_epoch(Mode::Stagenet));
+        assert_ne!(new.observer_set_id(), at(201).observer_set_id());
+        let mut fresh = setup(Some(18700));
+        fresh.registry = new;
+        fresh.deployment = xmr_pilot_json::registry_json(&fresh.registry);
+        fresh.save(&md).unwrap();
+        let loaded = Setup::load(&md).unwrap().expect("this version's set loads");
+        assert_eq!(loaded.registry.set_epoch(), 202);
+        assert_eq!(retire_old_setup(&md).unwrap(), None, "this version's set stays");
+        // Dev's setup is never moved aside.
+        let dev = l.mode(Mode::Dev);
+        private_dir(&dev.root).unwrap();
+        setup(Some(19300)).save(&dev).unwrap();
+        assert_eq!(retire_old_setup(&dev).unwrap(), None);
+        assert!(Setup::load(&dev).unwrap().is_some());
+
+        // 0.1.0's sequencer record is not read, and is cleared, not used.
+        assert_eq!(read_sequencer_record(&md), None);
+        assert!(foreign_sequencer_record(&md));
+        let fake = FakeLez::new(&s.0, stagenet_lez_deployment_dir(&l), 19341);
+        let fl = fake_layout(&s);
+        assert!(!stop_stagenet_sequencer_in(&fl, &md, &fake.dir, 3).unwrap());
+        assert!(!foreign_sequencer_record(&md));
+        assert!(fake.verbs().is_empty(), "nothing was run for 0.1.0's record");
+        let v = read_json(&md.state_file()).unwrap();
+        assert!(v.get("lez_sequencer").is_none() && v["format"] == json!("xmr-pilot-state/v1"));
+    }
+    /// Kills every pid it holds (SIGKILL) when dropped: whatever happens in
+    /// a test, nothing of it is left running.
+    struct Reap(Vec<u32>);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                procs::kill(*p, libc::SIGKILL);
+            }
+        }
+    }
+
+    /// Start `script args…` in the background of a `sh` that stays alive:
+    /// the child's parent is a live process that is not the pilot, as
+    /// `systemd --user` (a subreaper) is for an orphan on Linux. Returns the
+    /// `sh` and the child's pid. Both pids go into `reap` before anything is
+    /// asserted, so a failed run leaves nothing running (F02; I01-r1's
+    /// minor item: four such pairs were left by sandboxed runs).
+    fn under_live_parent(reap: &mut Reap, script: &Path, args: &[&std::ffi::OsStr]) -> (std::process::Child, u32) {
+        use std::os::unix::process::CommandExt as _;
+        // The arguments go in a wrapper that execs the script, so that the
+        // `sh` parent's own command line names nothing of the data folder.
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let q = |a: &std::ffi::OsStr| format!("'{}'", a.to_string_lossy().replace('\'', "'\\''"));
+        let mut line = format!("#!/bin/sh\nexec {}", q(script.as_os_str()));
+        for a in args {
+            line.push(' ');
+            line.push_str(&q(a));
+        }
+        let wrapper = script.with_extension(format!("w{}.sh", N.fetch_add(1, Ordering::SeqCst)));
+        fs::write(&wrapper, line + "\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut sh = Command::new("/bin/sh");
+        sh.arg("-c").arg("\"$0\" & echo $!; wait").arg(&wrapper).stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut sh = sh.process_group(0).spawn().unwrap();
+        reap.0.push(sh.id());
+        let mut line = String::new();
+        BufReader::new(sh.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        reap.0.push(pid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !procs::ps_all().iter().any(|e| e.pid == pid && e.ppid == sh.id() && e.args.contains("--")) {
+            assert!(Instant::now() < deadline, "the child did not show up");
+            thread::sleep(Duration::from_millis(50));
+        }
+        (sh, pid)
+    }
+
+    /// Review-security M4: the stale sweep finds what a crash left by run
+    /// records and arguments, with the parent alive and not pid 1 (a
+    /// subreaper's child), and never a child of the pilot itself.
+    #[test]
+    fn the_sweep_finds_orphans_by_run_record_whatever_their_parent() {
+        use std::os::unix::process::CommandExt as _;
+        let s = Scratch::new("sweep");
+        let l = layout(&s);
+        let md = l.mode(Mode::Dev);
+        private_dir(&md.root).unwrap();
+        setup(Some(19300)).save(&md).unwrap();
+        let fake = s.0.join("monero-wallet-rpc");
+        fs::write(&fake, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        // Whatever happens, nothing of this test is left running.
+        let mut reap = Reap(Vec::new());
+        let os = |x: &str| std::ffi::OsString::from(x);
+        let pair = |flag: &str, p: &Path| vec![os(flag), p.as_os_str().to_owned()];
+        let refs = |v: &[std::ffi::OsString]| v.iter().map(|a| a.to_owned()).collect::<Vec<_>>();
+
+        // 1. A wallet RPC the pilot started, by its record only: its wallet
+        //    folder is outside <data> (the alpha's funder folder), so no
+        //    argument names this install.
+        let outside = s.0.join("alpha").join("run").join("wallets");
+        let a1 = refs(&[pair("--wallet-dir", &outside), vec![os("--rpc-bind-port"), os("19302")]].concat());
+        let (mut sh1, recorded) = under_live_parent(&mut reap, &fake, &a1.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        record_wallet_rpc(&md, recorded);
+        assert!(wallet_records_dir(&md).join(recorded.to_string()).exists());
+        // 2. A coordinator command's wallet RPC whose coordinator is gone.
+        let a2 = pair("--wallet-dir", &md.coordinator_dir().join("wallets"));
+        let (mut sh2, coord_wallet) = under_live_parent(&mut reap, &fake, &a2.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        // 3. A LEZ command on this mode's chain.
+        let a3 = pair("--root", &md.lez_dir());
+        let (mut sh3, cli) = under_live_parent(&mut reap, &fake, &a3.iter().map(|a| a.as_os_str()).collect::<Vec<_>>());
+        // 4. The same arguments, a child of this pilot: not left behind.
+        let mut own = Command::new(&fake);
+        own.args(&a2).stdin(Stdio::null());
+        let mut own = own.process_group(0).spawn().unwrap();
+        reap.0.push(own.id());
+        // 5. A record whose pid now names another process (reused pid).
+        let reused = s.0.join("other");
+        fs::write(&reused, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&reused, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut other = Command::new(&reused).arg("--unrelated").stdin(Stdio::null()).process_group(0).spawn().unwrap();
+        reap.0.push(other.id());
+        crate::util::write_private(&wallet_records_dir(&md).join(other.id().to_string()), b"Thu Jan  1 00:00:00 1970").unwrap();
+        for pid in [recorded, coord_wallet, cli] {
+            let e = procs::ps_all().into_iter().find(|e| e.pid == pid).unwrap();
+            assert!(e.ppid != 1 && e.ppid != std::process::id(), "a live parent that is not pid 1");
+        }
+
+        assert!(stop_stale(&l, Mode::Dev, &|_| {}).unwrap(), "the sweep found what was left");
+        for pid in [recorded, coord_wallet, cli] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while procs::running(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!procs::running(pid), "pid {pid} ({pid_name}) was stopped", pid_name = if pid == recorded { "recorded" } else if pid == cli { "cli" } else { "coordinator wallet" });
+        }
+        assert!(own.try_wait().unwrap().is_none(), "the pilot's own child is left alone");
+        assert!(other.try_wait().unwrap().is_none(), "a reused pid is left alone");
+        assert!(fs::read_dir(wallet_records_dir(&md)).unwrap().next().is_none(), "every record was taken");
+        for c in [&mut own, &mut other] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        for sh in [&mut sh1, &mut sh2, &mut sh3] {
+            let _ = sh.kill();
+            let _ = sh.wait();
+        }
+        // Nothing left: a second sweep finds nothing.
+        assert!(!stop_stale(&l, Mode::Dev, &|_| {}).unwrap());
+    }
+
+    // ----- F01: ring database and node pins --------------------------------
+
+    /// A stand-in for `monero-wallet-rpc` or `xmr-observer` that writes its
+    /// arguments, one per line, to `<dir>/<name>.args` and exits.
+    fn arg_recorder(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let bin = dir.join(name);
+        let out = dir.join(format!("{name}.args"));
+        let text = format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n", out.display());
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&bin).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes())).unwrap();
+        (bin, out)
+    }
+
+    /// The arguments `arg_recorder` wrote, once it has (at most 10 s).
+    fn recorded_args(out: &Path) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !out.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        fs::read_to_string(out).expect("the stand-in ran").lines().map(str::to_string).collect()
+    }
+
+    /// Every value given with `flag`.
+    fn values_of(args: &[String], flag: &str) -> Vec<String> {
+        args.iter().enumerate().filter(|(_, a)| *a == flag).map(|(i, _)| args.get(i + 1).cloned().unwrap_or_default()).collect()
+    }
+
+    /// RS L1 (F01): the payer's and funder's wallet RPC, each observer and
+    /// the coordinator are all given the mode's `<data>/<mode>/secrets/ringdb`,
+    /// through `WalletRpc::start_with` (`--shared-ringdb-dir`). Binds
+    /// 127.0.0.1:19701-19702 for the port check only (F01's block).
+    #[test]
+    fn f01_every_wallet_rpc_of_the_pilot_gets_the_modes_ringdb_under_data() {
+        let s = Scratch::new("ringdb");
+        let mut l = layout(&s);
+        for (mode, port) in [(Mode::Dev, 19701), (Mode::Stagenet, 19702)] {
+            let md = l.mode(mode);
+            let want = l.data.join(mode.name()).join("secrets").join("ringdb");
+            assert_eq!(md.ringdb_dir(), want);
+            // The payer (dev) or the funder (stagenet).
+            let (bin, out) = arg_recorder(&s.0, &format!("wallet-rpc-{}", mode.name()));
+            let mut cfg = wallet_config(&l, &md, &setup(Some(19700))).unwrap();
+            cfg.binary = bin;
+            cfg.port = port;
+            let rpc = start_wallet_rpc(&cfg, &md).expect("started");
+            let args = recorded_args(&out);
+            drop(rpc);
+            assert_eq!(values_of(&args, "--shared-ringdb-dir"), vec![want.display().to_string()], "{args:?}");
+            assert_eq!(fs::metadata(&want).unwrap().permissions().mode() & 0o777, 0o700);
+            // An observer: `serve --data <its folder> --ringdb-dir <ringdb>`.
+            let (bin, out) = arg_recorder(&s.0, &format!("observer-{}", mode.name()));
+            l.programs.observer = bin;
+            private_dir(&md.observer_dir(1)).unwrap();
+            assert!(spawn_observer(&l, &md, 1).is_err(), "the stand-in prints no ready line");
+            let args = recorded_args(&out);
+            assert_eq!(args, vec!["serve".to_string(), "--data".into(), md.observer_dir(1).display().to_string(), "--ringdb-dir".into(), want.display().to_string()]);
+            // The coordinator: its wallet RPC file beside coordinator.json.
+            for i in 1..=OBSERVERS {
+                private_dir(&md.observer_dir(i)).unwrap();
+            }
+            write_configs(&l, &md, &setup(Some(19700))).unwrap();
+            let file = md.coordinator_dir().join(COORDINATOR_WALLET_RPC_FILE);
+            assert_eq!(read_json(&file).unwrap(), json!({"shared_ringdb_dir": want.display().to_string()}));
+            assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(want.starts_with(&l.data));
+        }
+    }
+
+    /// The five nodes' expected certificates, as pins.
+    fn shipped_pins() -> BTreeMap<String, [u8; 32]> {
+        NODES.iter().map(|n| (n.0.to_string(), crate::pins::expected(n.0).unwrap())).collect()
+    }
+
+    /// RS L5 (F01): a new stagenet setup checks each fetched certificate
+    /// before the node is used. Matches pin silently; the first mismatch is
+    /// shown (`node_pin_mismatch`) and stops the setup with nothing pinned,
+    /// and no later node is even fetched. Only monerodevs-1 is ever made to
+    /// mismatch in these tests: a shown mismatch stays waiting in pins.rs's
+    /// process-wide list, and the pins.rs and main.rs tests answer for the
+    /// other nodes.
+    #[test]
+    fn f01_a_new_setup_pins_matching_nodes_silently_and_never_pins_a_mismatch() {
+        let _l = crate::pins::test_lock();
+        let s = Scratch::new("pins-new");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        let seen: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+        let fetched: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let pin = |md: &ModeDir, name: &str, host: &str, port: u16, got: [u8; 32]| {
+            crate::pins::pin_node_with(md, name, host, port, got, &|v: &Value| seen.lock().unwrap().push(v.clone()))
+        };
+        // All five match: pinned as shipped, nothing shown.
+        let good = |name: &str, _: &str, _: u16| {
+            fetched.lock().unwrap().push(name.to_string());
+            Ok(crate::pins::expected(name).unwrap())
+        };
+        assert_eq!(pin_nodes(&md, &good, &pin).unwrap(), shipped_pins());
+        assert_eq!(fetched.lock().unwrap().len(), 5);
+        assert!(seen.lock().unwrap().is_empty());
+        // monerodevs-1 shows another certificate: refused and shown.
+        fetched.lock().unwrap().clear();
+        let bad = [0x5a; 32];
+        let first = |name: &str, _: &str, _: u16| {
+            fetched.lock().unwrap().push(name.to_string());
+            Ok(if name == "monerodevs-1" { bad } else { crate::pins::expected(name).unwrap() })
+        };
+        let e = pin_nodes(&md, &first, &pin).unwrap_err();
+        assert!(e.contains("monerodevs-1") && e.contains("Nothing was pinned"), "{e}");
+        assert_eq!(*fetched.lock().unwrap(), ["monerodevs-1"], "no node after the mismatch is used");
+        let shown = seen.lock().unwrap().clone();
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0]["event"], "node_pin_mismatch");
+        assert_eq!(shown[0]["node"], "monerodevs-1");
+        assert_eq!(shown[0]["host"], "node.monerodevs.org:38089");
+        assert_eq!(shown[0]["got"], hex::encode(&bad));
+        assert_eq!(shown[0]["expected"], crate::pins::EXPECTED[0].1);
+        assert_eq!(shown[1]["level"], "warning");
+        assert!(!md.setup_file().exists() && !md.node_pins_accepted_file().exists());
+        // The production path goes through `pins::pin_node`: same verdicts.
+        assert_eq!(pin_nodes(&md, &good, &crate::pins::pin_node).unwrap(), shipped_pins());
+    }
+
+    /// RS L5 (F01), VB2-1: a recorded stagenet `setup.json` is checked at
+    /// every start against the certificates the nodes show now, before any
+    /// node is used. The recorded pin shown again goes on; a renewed
+    /// certificate is shown with the recorded pin as expected and stops the
+    /// start with nothing written; once accepted, the next start pins it
+    /// and `setup.json` holds it. An unreachable node keeps its pin.
+    #[test]
+    fn f01_a_loaded_stagenet_setup_is_checked_before_any_node_is_used() {
+        let _l = crate::pins::test_lock();
+        // Stagenet refuses a data folder in a temporary folder: this one is
+        // in the workspace's target folder, removed at the end. A checkout
+        // that itself lies in a temporary folder cannot run this (VC-2).
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let workspace = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        if layout::looks_temporary(&workspace) {
+            eprintln!("skipped: the workspace {} lies in a temporary folder, where stagenet does not run", workspace.display());
+            return;
+        }
+        let root = target.join(format!("f01-pins-loaded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let s = Scratch(fs::canonicalize(&root).unwrap());
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        private_dir(&md.root).unwrap();
+        let lane = Lane::default();
+        let (progress, cancelled) = (|_: &str| {}, || false);
+        // Stagenet runs only at base 18700; nothing is bound here.
+        let mut st = setup(Some(18700));
+        st.registry = Registry::new(3, crate::package::tests::registry().observers().to_vec(), STAGENET_SET_EPOCH).unwrap();
+        st.deployment = xmr_pilot_json::registry_json(&st.registry);
+        st.node_pins = shipped_pins();
+        st.save(&md).unwrap();
+        // The stand-in for `tls-fingerprint`: kernal shows `kernal`, the
+        // others their shipped certificate; `None` is unreachable.
+        let kernal: Mutex<Option<[u8; 32]>> = Mutex::new(crate::pins::expected("kernal"));
+        let fetched = AtomicUsize::new(0);
+        let cert = |name: &str, _: &str, _: u16, _: &Lane| {
+            fetched.fetch_add(1, Ordering::SeqCst);
+            if name == "kernal" {
+                kernal.lock().unwrap().ok_or_else(|| "kernal: unreachable".to_string())
+            } else {
+                Ok(crate::pins::expected(name).unwrap())
+            }
+        };
+        let start = || ensure_setup_with(&l, &md, &lane, &progress, &cancelled, 18700, &cert);
+        let loaded = start().expect("shipped pins load silently");
+        assert_eq!(loaded.node_pins, shipped_pins());
+        assert_eq!(fetched.load(Ordering::SeqCst), 5, "every start fetches the five certificates");
+        // kernal renews its certificate after the setup.
+        let new = [0x6b; 32];
+        *kernal.lock().unwrap() = Some(new);
+        let before = fs::read(md.setup_file()).unwrap();
+        let e = start().unwrap_err();
+        let recorded = crate::pins::expected("kernal").unwrap();
+        assert!(e.contains("kernal") && e.contains("changed since it was pinned"), "{e}");
+        assert!(e.contains(&format!("sha256 {}…, pinned {}…", hex::encode(&new[..8]), hex::encode(&recorded[..8]))), "expected = the recorded pin: {e}");
+        assert_eq!(fs::read(md.setup_file()).unwrap(), before, "nothing written");
+        assert!(!md.node_pins_accepted_file().exists());
+        // Only the certificate shown is taken; the next start pins it.
+        assert!(crate::pins::accept("kernal", &recorded).is_err());
+        crate::pins::accept("kernal", &new).unwrap();
+        assert_eq!(start().unwrap().node_pins.get("kernal"), Some(&new));
+        let saved = Setup::load(&md).unwrap().unwrap();
+        assert_eq!(saved.node_pins.get("kernal"), Some(&new), "setup.json holds it");
+        assert_eq!(saved.node_endpoint("kernal").unwrap()["tls_fingerprint"], hex::encode(&new));
+        // Unreachable: the recorded pin is kept, and the start goes on.
+        *kernal.lock().unwrap() = None;
+        assert_eq!(start().unwrap().node_pins.get("kernal"), Some(&new));
+        // A pin made outside this version's setup (here monerodevs-1),
+        // shown again by the node, is still refused: no silent reuse.
+        let mut odd = Setup::load(&md).unwrap().unwrap();
+        odd.node_pins.insert("monerodevs-1".into(), [0x5c; 32]);
+        odd.save(&md).unwrap();
+        let before = fs::read(md.setup_file()).unwrap();
+        let odd_cert = |name: &str, _: &str, _: u16, _: &Lane| Ok(if name == "monerodevs-1" { [0x5c; 32] } else if name == "kernal" { new } else { crate::pins::expected(name).unwrap() });
+        let e = ensure_setup_with(&l, &md, &lane, &progress, &cancelled, 18700, &odd_cert).unwrap_err();
+        assert!(e.contains("monerodevs-1") && e.contains("not the one shipped"), "{e}");
+        assert_eq!(fs::read(md.setup_file()).unwrap(), before, "nothing rewritten");
+        crate::pins::clear_pending(Mode::Stagenet);
+        // Dev has no node pins: nothing is fetched.
+        fetched.store(0, Ordering::SeqCst);
+        let dev = l.mode(Mode::Dev);
+        private_dir(&dev.root).unwrap();
+        let mut d = setup(Some(18700));
+        d.node_pins = BTreeMap::new();
+        d.save(&dev).unwrap();
+        assert_eq!(ensure_setup_with(&l, &dev, &lane, &progress, &cancelled, 18700, &cert).map(|s| s.node_pins.len()), Ok(0));
+        assert_eq!(fetched.load(Ordering::SeqCst), 0);
+    }
+
+    /// VB1-1: a failed start's cause, which the engine wraps once in "did
+    /// not start (…)": the process the pilot stopped is not "still running".
+    #[test]
+    fn vb1_a_failed_start_says_the_app_stopped_it() {
+        use xmr_lez_standalone::run::Stopped;
+        let e = "not healthy after 60.0s (last: connection refused); still running as pid 4242, see /x/sequencer.log";
+        let s = Stopped { home: "/h".into(), pid: Some(4242), stopped: true, forced: true, took_s: 3.0 };
+        let c = failed_start_cause(e, Some(&s));
+        assert_eq!(c, "not healthy after 60.0s (last: connection refused); the app stopped it (pid 4242); see secrets/logs/lez_standalone.log");
+        assert!(!c.contains("still running") && !c.contains("did not start"), "{c}");
+        // No stop, or one that did not stop it: the module's text stays.
+        assert_eq!(failed_start_cause(e, None), format!("{e}; see secrets/logs/lez_standalone.log"));
+        let not = Stopped { stopped: false, ..s.clone() };
+        assert!(failed_start_cause(e, Some(&not)).contains("still running as pid 4242"));
+        // Another cause is kept as it is.
+        assert_eq!(failed_start_cause("sequencer exited with 1 during startup; see /x/l", Some(&s)), "sequencer exited with 1 during startup; see /x/l; see secrets/logs/lez_standalone.log");
     }
 }

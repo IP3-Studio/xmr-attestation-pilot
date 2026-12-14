@@ -48,6 +48,8 @@ mod outbox;
 mod package;
 #[path = "../src/payment.rs"]
 mod payment;
+#[path = "../src/pins.rs"]
+mod pins;
 #[path = "../src/procs.rs"]
 mod procs;
 #[path = "../src/protocol.rs"]
@@ -83,7 +85,7 @@ use crate::stack::{Run, SequencerRun, Setup, StopCause};
 use crate::util::{private_dir, write_json_atomic};
 
 /// The port base of these tests: the block 19400-19499, or the test base
-/// in `XMR_PILOT_TEST_BASE` (19000 to 19900, in steps of 100), so that a
+/// in `XMR_PILOT_TEST_BASE` (19000 to 21900, in steps of 100), so that a
 /// run can keep to its own port block.
 static BASE_CELL: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 
@@ -91,7 +93,8 @@ fn base() -> u16 {
     *BASE_CELL.get_or_init(|| match std::env::var("XMR_PILOT_TEST_BASE") {
         Ok(v) => {
             let b: u16 = v.trim().parse().expect("XMR_PILOT_TEST_BASE is a number");
-            assert!((19000..=19900).contains(&b) && b % 100 == 0, "XMR_PILOT_TEST_BASE is 19000 to 19900, in steps of 100");
+            // A task's own test block (round 3 adds blocks up to 21200).
+            assert!((19000..=21900).contains(&b) && b % 100 == 0, "XMR_PILOT_TEST_BASE is 19000 to 21900, in steps of 100");
             b
         }
         Err(_) => 19400,
@@ -652,15 +655,32 @@ fn the_dev_sequencer_stops_on_stop_shutdown_and_end_of_input() {
 }
 
 #[test]
-fn a_stagenet_sequencer_not_started_here_is_left_running_and_ours_is_stopped() {
+fn the_installs_own_stagenet_sequencer_is_stopped_with_the_stack_and_a_foreign_one_is_never_touched() {
+    // Design D3, RS L6 and L7 (X02): the stagenet chain is the install's own,
+    // under <data>, started and stopped as dev's; a deployment whose home is
+    // elsewhere (an operator's) is never started, adopted or stopped.
     let s = Scratch::new("stgstop");
     let l = fake_layout(&s);
     let md = l.mode(Mode::Stagenet);
     private_dir(&md.root).unwrap();
-    // The fake alpha folder's run/lez/stagenet, never the real one.
-    let lez = FakeLez::new(&s.0, stack::stagenet_lez_deployment_dir(&l), s.0.join("stg home").join("sequencer"), 18840);
-    assert!(lez.dir.starts_with(&s.0));
-    // The operator's own sequencer, running before the pilot starts.
+    // This version's stagenet setup: epoch 202, on the test base (the chain on B+90).
+    let mut st = setup([1; 32]);
+    st.registry = xmr_attest_protocol::Registry::new(3, st.registry.observers().to_vec(), stack::set_epoch(Mode::Stagenet)).unwrap();
+    st.deployment = xmr_pilot_json::registry_json(&st.registry);
+    write_json_atomic(
+        &md.setup_file(),
+        &json!({"format": stack::SETUP_FORMAT, "mode": "stagenet", "deployment": st.deployment,
+                "api_pins": vec![hex32(&[1; 32]); OBSERVERS],
+                "node_pins": NODES.iter().map(|n| (n.0.to_string(), json!(hex32(&[9; 32])))).collect::<serde_json::Map<_, _>>(),
+                "port_base": base()}),
+    )
+    .unwrap();
+    let dir = stack::stagenet_lez_deployment_dir(&l);
+    assert!(dir.starts_with(&l.data) && !dir.starts_with(&l.alpha));
+    let port = crate::layout::lez_ports(Mode::Stagenet, base()).0;
+
+    // An operator's sequencer on a home outside <data>, running before the pilot starts.
+    let lez = FakeLez::new(&s.0, dir.clone(), s.0.join("stg home").join("sequencer"), port);
     let out = Command::new("/usr/bin/python3")
         .arg("-I")
         .arg(&l.programs.lez_standalone)
@@ -669,22 +689,24 @@ fn a_stagenet_sequencer_not_started_here_is_left_running_and_ours_is_stopped() {
         .unwrap();
     assert!(out.status.success());
     let operators = lez.pid().unwrap();
-    let run = Run::new(&l, md.clone(), &setup([1; 32])).unwrap();
-    let seq = stack::start_stagenet_sequencer(&l, &md).unwrap();
-    assert_eq!((seq.pid, seq.ours), (operators, false));
-    run.set_sequencer(Some(seq));
+    let e = stack::start_stagenet_sequencer(&l, &md).unwrap_err();
+    assert!(e.contains("not in this data folder"), "{e}");
+    let run = Run::new(&l, md.clone(), &st).unwrap();
     assert!(run.children_pgids().is_empty(), "not ours: not a child");
     let report = stack::stop_run_for(&run, StopCause::Shutdown, &nothing);
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     thread::sleep(Duration::from_millis(300));
     assert!(procs::running(operators), "the operator's sequencer is left running");
-    assert!(!lez.verbs().contains(&"stop".to_string()));
+    assert_eq!(lez.verbs(), ["start"], "nothing was run on it");
     procs::kill(operators, libc::SIGTERM);
     assert!(gone_within(operators, Duration::from_secs(5)));
-    fs::remove_file(lez.home.join("sequencer.pid")).unwrap();
+    drop(lez);
+    fs::remove_dir_all(&dir).unwrap();
 
-    // One the pilot starts is its own: stopped on stop.
-    let run = Run::new(&l, md.clone(), &setup([1; 32])).unwrap();
+    // The install's own chain, its home under <data>: started (ours), and
+    // stopped with the stack.
+    let own = FakeLez::new(&s.0, dir.clone(), md.root.join("lez").join("secrets").join("stagenet").join("sequencer"), port);
+    let run = Run::new(&l, md.clone(), &st).unwrap();
     let seq = stack::start_stagenet_sequencer(&l, &md).unwrap();
     assert!(seq.ours);
     run.set_sequencer(Some(seq.clone()));
@@ -692,8 +714,12 @@ fn a_stagenet_sequencer_not_started_here_is_left_running_and_ours_is_stopped() {
     let report = stack::stop_run_for(&run, StopCause::Stop, &nothing);
     assert!(report.problems.is_empty(), "{:?}", report.problems);
     assert!(gone_within(seq.pid, Duration::from_secs(1)));
-    assert_eq!(lez.verbs().last().map(String::as_str), Some("stop"));
+    assert_eq!(own.verbs().last().map(String::as_str), Some("stop"));
     assert_eq!(stack::read_sequencer_record(&md), None);
+}
+
+fn hex32(b: &[u8; 32]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Start `program args` as an orphan (ppid 1) through the fake child's

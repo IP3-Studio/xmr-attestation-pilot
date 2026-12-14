@@ -1,0 +1,33 @@
+;; The macOS sandbox of the headless end-to-end run (design T6, W02).
+;;
+;; scripts/ci/e2e.sh runs the extracted pilot, and so every program it starts,
+;; under this profile:
+;;   sandbox-exec -f macos-deny.sb -D DATA=<data> -D NIX=<path> <pilot> serve ...
+;;
+;; - Writes: only inside DATA (the run's --data) and /dev (null, tty,
+;;   dtracehelper). The empty HOME and TMPDIR of the run, the extracted
+;;   package (the plugin folder, design D4) and everything else stay
+;;   unwritten, so no file can appear outside --data (design D4, RS L1).
+;;   e2e.sh also checks afterwards that HOME and TMPDIR are still empty.
+;; - Reads and writes under NIX are denied. With --deny-nix, NIX is "/nix",
+;;   so /nix/store is unreadable (design 3.4: the installed app must not need
+;;   the Nix store). Without it, NIX names a path that does not exist.
+;; - /bin/ps is set-uid root, and a sandboxed process may not exec a set-uid
+;;   program ("Operation not permitted"). The pilot and LEZ's identity check
+;;   (xmr-lez-standalone run.rs, xmr-lez-client identity.rs) and the process
+;;   sweeps read process lists with /bin/ps, so /bin/ps alone runs outside the
+;;   sandbox. It only reads the process table and writes nothing.
+;;
+;; Both parameters must be real paths (no symlinks: /tmp is /private/tmp);
+;; e2e.sh resolves them with `pwd -P`. Later rules win over earlier ones.
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath (param "DATA"))
+  (subpath "/dev"))
+(deny file-read* file-write*
+  (subpath (param "NIX")))
+(allow process-exec
+  (literal "/bin/ps")
+  (with no-sandbox))

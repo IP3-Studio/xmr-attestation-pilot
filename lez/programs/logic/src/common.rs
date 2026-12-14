@@ -23,18 +23,19 @@ pub type Exit = ExitCode;
 /// What every handler returns.
 pub type Outcome = Result<Response, Exit>;
 
-/// P's compiled-in parameters (design 2.5): the admin and the policy.
+/// P's compiled-in parameter (ABI v2, phase G design 2.1 D6): the policy
+/// only. P's admin is P's own header account ([`require_admin`], A1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttestParams {
-    pub admin: [u8; 32],
     pub policy: Policy,
 }
 
-/// C's compiled-in parameters (design 2.5): the admin, P's address and the policy.
+/// C's compiled-in parameter (ABI v2): the policy only. C's admin is C's own
+/// header account (A1). P's address is not compiled in: the first
+/// `SetConfig` for an app fixes it in that app's `CFG`, and `Consume` names
+/// it (B1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConsumerParams {
-    pub admin: [u8; 32],
-    pub attest_program: [u8; 32],
     pub policy: Policy,
 }
 
@@ -150,12 +151,17 @@ pub fn require_actor_sender(input: &ReceiveInput) -> Result<Actor, Exit> {
     input.from.ok_or(ExitCode::BadSender)
 }
 
-/// The admin check of design 2.5: `from == None` and the delivery carries the
-/// grant `Actor(admin, own program)`, else `NotAdmin`. The root's grants are
+/// The admin check (ABI v2, A1): `from == None` and the delivery carries the
+/// grant `Actor(own, own)`, where `own = input.receiver.program_account_id`,
+/// else `NotAdmin`. So each program's admin is its own header account: an
+/// admin transaction declares `<own>@<own>:sign`. The root's grants are
 /// exactly the declared `Signer` actors whose accounts signed
-/// (`execution_state.rs:1125-1157`).
-pub fn require_admin(input: &ReceiveInput, admin: &[u8; 32]) -> Result<(), Exit> {
-    let grant = Actor::new(AccountId::new(*admin), input.receiver.program_account_id);
+/// (`execution_state.rs:1125-1157`), so only the holder of the header's key
+/// can produce this grant, and only at the root (`from == None`, kept from
+/// v1: P and C never pass a grant on).
+pub fn require_admin(input: &ReceiveInput) -> Result<(), Exit> {
+    let own = input.receiver.program_account_id;
+    let grant = Actor::new(own, own);
     if input.from.is_none() && input.grants.contains(&grant) {
         Ok(())
     } else {
@@ -355,16 +361,41 @@ mod tests {
         let foreign = Actor::new(other.account_id, AccountId::new([0x43; 32]));
         let k = input(me, Some(foreign), vec![], vec![]);
         assert_eq!(require_sender(&k, &other), Err(ExitCode::BadSender));
-        // Admin: root and the grant Actor(ADMIN, own program).
-        let admin = [0xAD; 32];
+        // Admin (A1): the root, holding the grant Actor(own, own) of the
+        // receiving program's own header account.
+        let c = [0x43; 32];
+        let old_admin = [0xAD; 32];
         let mut a = input(me, None, vec![], vec![]);
-        assert_eq!(require_admin(&a, &admin), Err(ExitCode::NotAdmin));
-        a.grants.insert(Actor::new(AccountId::new(admin), AccountId::new([0x43; 32])));
-        assert_eq!(require_admin(&a, &admin), Err(ExitCode::NotAdmin), "grant under another program");
-        a.grants.insert(Actor::new(AccountId::new(admin), AccountId::new(P)));
-        assert_eq!(require_admin(&a, &admin), Ok(()));
+        assert_eq!(require_admin(&a), Err(ExitCode::NotAdmin), "no grant");
+        for (account, program, why) in [
+            (old_admin, P, "v1's compiled-in admin under P"),
+            (old_admin, c, "an account under another program"),
+            (P, c, "P's header under another program"),
+            (c, P, "another program's header under P"),
+            (c, c, "another program's own header grant"),
+        ] {
+            a.grants = BTreeSet::from([Actor::new(AccountId::new(account), AccountId::new(program))]);
+            assert_eq!(require_admin(&a), Err(ExitCode::NotAdmin), "{why}");
+        }
+        a.grants = BTreeSet::from([Actor::new(AccountId::new(P), AccountId::new(P))]);
+        assert_eq!(require_admin(&a), Ok(()));
+        // Among other grants, too.
+        a.grants.insert(Actor::new(AccountId::new(old_admin), AccountId::new(P)));
+        assert_eq!(require_admin(&a), Ok(()));
+        a.grants = BTreeSet::from([Actor::new(AccountId::new(P), AccountId::new(P))]);
+        // The same delivery at another of P's actors passes: the grant names
+        // the program, not the receiving account.
+        a.receiver = other;
+        assert_eq!(require_admin(&a), Ok(()));
+        // The same grant at C's actor is not C's admin.
+        a.receiver = pda_actor(&c, &seed);
+        assert_eq!(require_admin(&a), Err(ExitCode::NotAdmin), "P's header at C");
+        // Not at the root (from == None is kept, review-security 4).
+        a.receiver = me;
         a.from = Some(other);
-        assert_eq!(require_admin(&a, &admin), Err(ExitCode::NotAdmin), "not at the root");
+        assert_eq!(require_admin(&a), Err(ExitCode::NotAdmin), "not at the root");
+        a.from = Some(Actor::new(AccountId::new(P), AccountId::new(P)));
+        assert_eq!(require_admin(&a), Err(ExitCode::NotAdmin), "sent by P's header actor");
     }
 
     #[test]

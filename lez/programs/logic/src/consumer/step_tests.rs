@@ -12,8 +12,8 @@ use xmr_attest_protocol::Network;
 use xmr_lez_wire::clock::{read_block_id, ClockReply, StateReply};
 use xmr_lez_wire::pda;
 use xmr_lez_wire::records::{
-    ActRecord, AgrPending, AgrRecord, CfgRecord, UsedBlocked, UsedPending, UsedRecord, VpPending, USED_STAGE_AGREEMENT,
-    USED_STAGE_CLOCK, USED_STAGE_PUBLICATION,
+    ActRecord, AgrPending, AgrRecord, CfgRecord, UsedBlocked, UsedPending, UsedRecord, VpPending, TAG_CFG, TAG_USED_PENDING,
+    USED_STAGE_AGREEMENT, USED_STAGE_CLOCK, USED_STAGE_PUBLICATION,
 };
 use xmr_lez_wire::{ConsumerMsg, Record};
 
@@ -143,7 +143,7 @@ fn consume_root_each_step() {
         (bytes(&xmr_attest_protocol::Statement { xmr_chain_id: DEV_GENESIS, ..st.clone() }), ExitCode::PolicyChainId),
     ];
     for (bytes, expected) in cases {
-        let i = input(used_actor(&st), None, vec![], ConsumerMsg::Consume { statement: bytes, action_reference: action }.encode());
+        let i = input(used_actor(&st), None, vec![], ConsumerMsg::Consume { statement: bytes, action_reference: action, attest_program: P }.encode());
         assert_eq!(code(c(&i)), expected);
     }
     // C3: the USED account of another agreement, and the right account
@@ -166,7 +166,7 @@ fn consume_root_each_step() {
         assert_eq!(code(c(&i)), expected);
     }
     // Order: C1 before C2, C2 before C3, C3 before C4.
-    let mut i = input(used_actor(&st), Some(clock_actor()), vec![], ConsumerMsg::Consume { statement: vec![1], action_reference: action }.encode());
+    let mut i = input(used_actor(&st), Some(clock_actor()), vec![], ConsumerMsg::Consume { statement: vec![1], action_reference: action, attest_program: P }.encode());
     assert_eq!(code(c(&i)), ExitCode::BadSender);
     i.from = None;
     i.receiver = used_actor(&other_agreement());
@@ -202,7 +202,7 @@ fn reply(stage: u8, from: Actor, message: Vec<u8>) -> lee_core::program::Receive
 fn continuation_record_and_sender() {
     let st = s();
     // The pending record decodes, else BadRecord (before the sender check).
-    for state in [vec![0x23], vec![0x23, 9, 9], enc(&UsedPending { stage: 5, ..pending(&st) }), enc(&UsedPending { stage: 0, ..pending(&st) })] {
+    for state in [vec![TAG_USED_PENDING], vec![TAG_USED_PENDING, 9, 9], enc(&UsedPending { stage: 5, ..pending(&st) }), enc(&UsedPending { stage: 0, ..pending(&st) })] {
         assert_eq!(code(c(&input(used_actor(&st), None, state, vec![]))), ExitCode::BadRecord);
     }
     // A stored statement that no longer decodes: BadRecord.
@@ -252,7 +252,9 @@ fn config_reply_c7_to_c10() {
     // C8: absent, or not a CFG record.
     assert_eq!(code(c(&reply(1, from, state_reply(vec![])))), ExitCode::NotConfigured);
     assert_eq!(code(c(&reply(1, from, state_reply(enc(&AgrRecord(agreement(&s(), 5))))))), ExitCode::BadRecord);
-    assert_eq!(code(c(&reply(1, from, state_reply(vec![0x20, 1])))), ExitCode::BadRecord);
+    assert_eq!(code(c(&reply(1, from, state_reply(vec![TAG_CFG, 1])))), ExitCode::BadRecord);
+    // A v1 CFG (tag 0x20, no P address) is not a v2 CFG.
+    assert_eq!(code(c(&reply(1, from, state_reply(v1_cfg(false))))), ExitCode::BadRecord);
     // C9: paused; amount above the cap (equal passes); set not allowed.
     assert_eq!(code(c(&ok(&cfg(true)))), ExitCode::Paused);
     assert_eq!(code(c(&ok(&CfgRecord { max_amount_atomic: AMOUNT - 1, ..cfg(false) }))), ExitCode::AmountAboveCap);
@@ -444,17 +446,39 @@ fn complete_c24_to_c26() {
 
 // ------------------------------------------------------------- admin (4.6)
 
-/// The admin check's failures for a root admin delivery `ok`.
+/// The admin check's failures for a root admin delivery `ok` (ABI v2, A1:
+/// only C's own header grant `Actor(C, C)`, at the root, passes).
 fn not_admin_cases(ok: &lee_core::program::ReceiveInput) -> Vec<lee_core::program::ReceiveInput> {
     let mut none = ok.clone();
     none.grants.clear();
-    let mut mallory = none.clone();
-    mallory.grants.insert(Actor::new(AccountId::new(MALLORY), AccountId::new(C)));
-    let mut under_p = none.clone();
-    under_p.grants.insert(Actor::new(AccountId::new(ADMIN), AccountId::new(P)));
+    let with = |account: [u8; 32], program: [u8; 32]| {
+        let mut i = none.clone();
+        i.grants.insert(Actor::new(AccountId::new(account), AccountId::new(program)));
+        i
+    };
     let mut from_actor = ok.clone();
     from_actor.from = Some(pda_actor(&C, &[1; 32]));
-    vec![none, mallory, under_p, from_actor]
+    vec![
+        with(MALLORY, C),
+        // The deployment's admin account: v1's admin grant, refused in v2.
+        with(ADMIN, C),
+        with(ADMIN, P),
+        // P's own header grant administers P, not C; nor do mixed pairs.
+        with(P, P),
+        with(P, C),
+        with(C, P),
+        none,
+        from_actor,
+    ]
+}
+
+/// A v1 `CFG` (tag 0x20, without `attest_program`), as the frozen v1
+/// programs wrote it.
+fn v1_cfg(paused: bool) -> Vec<u8> {
+    let mut v1 = enc(&cfg(paused));
+    v1.truncate(v1.len() - 32);
+    v1[0] = 0x20;
+    v1
 }
 
 #[test]
@@ -487,9 +511,13 @@ fn set_config_each_step() {
         let sets: Vec<[u8; 32]> = (1..=n).map(|k| [k; 32]).collect();
         assert!(c(&admin_input(cfg_actor(APP_ID), vec![], set_config_msg(APP_ID, min, max, sets))).is_ok());
     }
-    // Existing CFG: it must decode; equal values are NoChange; new values keep the stored flag.
+    // Existing CFG: it must decode (a v1 CFG does not); equal values are
+    // NoChange; new values keep the stored flag.
     let mut i = ok();
-    i.pre_state = vec![0x20, 0].into();
+    i.pre_state = vec![TAG_CFG, 0].into();
+    assert_eq!(code(c(&i)), ExitCode::BadRecord);
+    let mut i = ok();
+    i.pre_state = v1_cfg(true).into();
     assert_eq!(code(c(&i)), ExitCode::BadRecord);
     let mut i = ok();
     i.pre_state = enc(&AgrRecord(agreement(&s(), 5))).into();
@@ -502,15 +530,87 @@ fn set_config_each_step() {
         assert_eq!(CfgRecord::decode(&post(c(&i)).post_state.unwrap()).unwrap(), CfgRecord { min_threshold: 4, ..cfg(paused) });
     }
     // Order: NotAdmin, app id, receiver, BadConfig, BadRecord, NoChange.
-    let mut i = admin_input(cfg_actor("another-app"), vec![0x20], set_config_msg("bad app", 0, 0, vec![]));
+    let mut i = admin_input(cfg_actor("another-app"), vec![TAG_CFG], set_config_msg("bad app", 0, 0, vec![]));
     i.grants.clear();
     assert_eq!(code(c(&i)), ExitCode::NotAdmin);
-    let i = admin_input(cfg_actor("another-app"), vec![0x20], set_config_msg("bad app", 0, 0, vec![]));
+    let i = admin_input(cfg_actor("another-app"), vec![TAG_CFG], set_config_msg("bad app", 0, 0, vec![]));
     assert_eq!(code(c(&i)), ExitCode::BadAppIdChars);
-    let i = admin_input(cfg_actor("another-app"), vec![0x20], set_config_msg(APP_ID, 0, 0, vec![]));
+    let i = admin_input(cfg_actor("another-app"), vec![TAG_CFG], set_config_msg(APP_ID, 0, 0, vec![]));
     assert_eq!(code(c(&i)), ExitCode::BadAccount);
-    let i = admin_input(cfg_actor(APP_ID), vec![0x20], set_config_msg(APP_ID, 0, 0, vec![]));
+    let i = admin_input(cfg_actor(APP_ID), vec![TAG_CFG], set_config_msg(APP_ID, 0, 0, vec![]));
     assert_eq!(code(c(&i)), ExitCode::BadConfig);
+}
+
+/// B1: the first `SetConfig` for an app stores the P address it names in
+/// `CFG`; a later `SetConfig` naming another address exits `BadConfig`,
+/// whatever its other values, and changes nothing.
+#[test]
+fn set_config_stores_p_once() {
+    // The first SetConfig stores the address it names, whichever it is.
+    for named in [P, OTHER] {
+        let first = admin_input(cfg_actor(APP_ID), vec![], set_config_msg_with(APP_ID, 3, CAP, vec![SET], named));
+        let stored = CfgRecord::decode(&post(c(&first)).post_state.unwrap()).unwrap();
+        assert_eq!(stored, CfgRecord { attest_program: named, ..cfg(true) });
+    }
+    for paused in [true, false] {
+        let stored = enc(&cfg(paused));
+        // Another address: BadConfig, with the stored values or new ones.
+        for other in [OTHER, C, ADMIN, [0; 32]] {
+            for (min, sets) in [(3u8, vec![SET]), (4, vec![SET]), (3, vec![SET, SET_2])] {
+                let i = admin_input(cfg_actor(APP_ID), stored.clone(), set_config_msg_with(APP_ID, min, CAP, sets.clone(), other));
+                assert_eq!(code(c(&i)), ExitCode::BadConfig, "paused {paused}, P {:02x}, min {min}, {} sets", other[0], sets.len());
+            }
+        }
+        // The stored address: equal values are NoChange; new values are
+        // written with the stored address and flag.
+        let same = admin_input(cfg_actor(APP_ID), stored.clone(), set_config_msg(APP_ID, 3, CAP, vec![SET]));
+        assert_eq!(code(c(&same)), ExitCode::NoChange);
+        let new = admin_input(cfg_actor(APP_ID), stored.clone(), set_config_msg_with(APP_ID, 4, CAP, vec![SET_2], P));
+        let written = CfgRecord::decode(&post(c(&new)).post_state.unwrap()).unwrap();
+        assert_eq!(written, CfgRecord { min_threshold: 4, allowed_sets: vec![SET_2], ..cfg(paused) });
+    }
+    // Order: the range check, then the stored record (BadRecord), then the
+    // address, then NoChange.
+    let stored = enc(&cfg(true));
+    let i = admin_input(cfg_actor(APP_ID), vec![TAG_CFG, 0], set_config_msg_with(APP_ID, 3, CAP, vec![SET], OTHER));
+    assert_eq!(code(c(&i)), ExitCode::BadRecord);
+    let i = admin_input(cfg_actor(APP_ID), v1_cfg(true), set_config_msg_with(APP_ID, 3, CAP, vec![SET], OTHER));
+    assert_eq!(code(c(&i)), ExitCode::BadRecord);
+    let i = admin_input(cfg_actor(APP_ID), stored.clone(), set_config_msg_with(APP_ID, 3, CAP, vec![SET], OTHER));
+    assert_eq!(code(c(&i)), ExitCode::BadConfig, "another P before NoChange");
+    // Each app has its own binding.
+    let other_app = admin_input(cfg_actor("another-app"), vec![], set_config_msg_with("another-app", 3, CAP, vec![SET], OTHER));
+    assert_eq!(CfgRecord::decode(&post(c(&other_app)).post_state.unwrap()).unwrap().attest_program, OTHER);
+    // NotAdmin comes first: neither the deployment's admin account nor P's
+    // header can rebind (or bind) an app.
+    for signer in [Actor::new(AccountId::new(ADMIN), AccountId::new(C)), Actor::new(AccountId::new(P), AccountId::new(P))] {
+        for pre in [vec![], stored.clone()] {
+            let mut i = admin_input(cfg_actor(APP_ID), pre, set_config_msg_with(APP_ID, 3, CAP, vec![SET], OTHER));
+            i.grants = std::collections::BTreeSet::from([signer]);
+            assert_eq!(code(c(&i)), ExitCode::NotAdmin);
+        }
+    }
+}
+
+/// B1 through the simulator: C's header binds P once; rebinding is refused
+/// and leaves the state as it was; new values keep the address.
+#[test]
+fn set_config_binds_p_once_in_a_transaction() {
+    let mut sim = new_sim();
+    run_ok(&mut sim, &set_config_tx(APP_ID, 3, CAP, vec![SET]));
+    assert_eq!(sim.record::<CfgRecord>(&cfg_actor(APP_ID)).unwrap().unwrap(), cfg(true));
+    run_exit(&mut sim, &set_config_tx_with(APP_ID, 3, CAP, vec![SET], OTHER), ExitCode::BadConfig, 0);
+    run_exit(&mut sim, &set_config_tx_with(APP_ID, 4, CAP, vec![SET_2], OTHER), ExitCode::BadConfig, 0);
+    run_ok(&mut sim, &set_config_tx(APP_ID, 4, CAP, vec![SET]));
+    assert_eq!(sim.record::<CfgRecord>(&cfg_actor(APP_ID)).unwrap().unwrap(), CfgRecord { min_threshold: 4, ..cfg(true) });
+    // Signed by the deployment's admin account, or by P's header: NotAdmin.
+    for signer in [Actor::new(AccountId::new(ADMIN), AccountId::new(C)), Actor::new(AccountId::new(P), AccountId::new(P))] {
+        run_exit(&mut sim, &signed_by(set_config_tx_with(APP_ID, 5, CAP, vec![SET], OTHER), signer), ExitCode::NotAdmin, 0);
+    }
+    // The Consume shape still declares the named P's VP (B1 changes no actor list).
+    let st = s();
+    let tx = consume_tx_with(&st, pda::action_reference(&st.agreement_id), OTHER);
+    assert!(tx.declared.contains(&vp_actor_of(&OTHER, &st)) && !tx.declared.contains(&vp_actor(&st)));
 }
 
 #[test]
@@ -602,7 +702,7 @@ fn create_agreement_steps_1_to_5() {
     assert_eq!(code(c(&ok(&Agreement { xmr_network: 1, amount_atomic: 1, confirmations_required: 1, ..bad }))), ExitCode::PolicyChainId);
     // The development policy accepts what stage-a refuses, and the reverse.
     let dev = Agreement { xmr_network: DEV_NETWORK.code(), xmr_chain_id: DEV_GENESIS, ..good.clone() };
-    let dev_params = crate::common::ConsumerParams { policy: xmr_attest_protocol::Policy::Development, ..PARAMS };
+    let dev_params = crate::common::ConsumerParams { policy: xmr_attest_protocol::Policy::Development };
     assert!(crate::consumer::handle(&ok(&dev), &dev_params).is_ok());
     assert_eq!(code(crate::consumer::handle(&ok(&good), &dev_params)), ExitCode::PolicyNetwork);
     // Step 3: the AGR account of another agreement.
@@ -665,14 +765,16 @@ fn message_and_record_sizes_match_design_2_2_and_3_3() {
     let st = s();
     let big_app = "a".repeat(128);
     let big = xmr_attest_protocol::Statement { app_id: big_app.clone(), ..st.clone() };
-    assert_eq!(consume_msg(&st, [0; 32]).len(), 301);
-    assert_eq!(consume_msg(&big, [0; 32]).len(), 402);
+    // ABI v2 (B1): Consume, USED-pending and CFG each carry P's 32 bytes.
+    assert_eq!(consume_msg(&st, [0; 32]).len(), 333);
+    assert_eq!(consume_msg(&big, [0; 32]).len(), 434);
     let alpha_pending = pending(&st);
     let big_pending = pending(&big);
-    assert_eq!((enc(&alpha_pending).len(), enc(&big_pending).len()), (375, 476));
+    assert_eq!((enc(&alpha_pending).len(), enc(&big_pending).len()), (407, 508));
     assert_eq!((enc(&AgrRecord(agreement(&st, 5))).len(), enc(&AgrRecord(agreement(&big, 5))).len()), (253, 354));
     let big_cfg = CfgRecord { app_id: big_app.clone(), allowed_sets: vec![[1; 32], [2; 32], [3; 32], [4; 32]], ..cfg(false) };
-    assert_eq!((enc(&cfg(false)).len(), enc(&big_cfg).len()), (78, 275));
+    assert_eq!((enc(&cfg(false)).len(), enc(&big_cfg).len()), (110, 307));
+    assert_eq!(v1_cfg(false).len(), 78);
     assert_eq!(enc(&UsedRecord { statement_hash: [0; 32], action_reference: [0; 32], consumed_at_lez_height: 0 }).len(), 73);
     assert_eq!(enc(&UsedBlocked).len(), 1);
     let act = |app: &str| ActRecord {
@@ -687,7 +789,7 @@ fn message_and_record_sizes_match_design_2_2_and_3_3() {
     // The admin messages for the alpha's app_id (what the admin tool sends),
     // and Consume's first bytes: variant 1, then the statement's u32 length.
     assert_eq!(create_msg(&agreement(&st, 0)).len(), 245);
-    assert_eq!(set_config_msg(APP_ID, 3, CAP, vec![SET]).len(), 77);
+    assert_eq!(set_config_msg(APP_ID, 3, CAP, vec![SET]).len(), 109);
     assert_eq!(set_paused_msg(APP_ID, false).len(), 33);
     assert_eq!(block_msg(APP_ID, AGREEMENT).len(), 64);
     assert_eq!(consume_msg(&st, [0; 32])[..5], [1, 8, 1, 0, 0]);
@@ -696,7 +798,7 @@ fn message_and_record_sizes_match_design_2_2_and_3_3() {
 
 #[test]
 fn consume_under_the_development_policy() {
-    let dev_params = crate::common::ConsumerParams { policy: xmr_attest_protocol::Policy::Development, ..PARAMS };
+    let dev_params = crate::common::ConsumerParams { policy: xmr_attest_protocol::Policy::Development };
     let dev = crate::sim::fixture::statement(AGREEMENT, SET, NOT_AFTER, true);
     let action = pda::action_reference(&dev.agreement_id);
     let i = input(used_actor(&dev), None, vec![], consume_msg(&dev, action));

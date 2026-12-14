@@ -56,6 +56,11 @@ const USAGE: &str =
 const LEZ_AGREEMENT_STRINGS: [&str; 3] = ["deployment", "zone_id", "consumer_program"];
 const LEZ_AGREEMENT_HEIGHTS: [&str; 2] = ["agr_block", "created_at_lez_height"];
 
+/// The wallet RPC's settings beside `coordinator.json`, written by the
+/// pilot: `{"shared_ringdb_dir": ABSOLUTE_PATH}` ([`Coordinator::ringdb_dir`]).
+/// Optional; `coordinator.json` itself keeps its fixed keys.
+const WALLET_RPC_FILE: &str = "wallet-rpc.json";
+
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -243,10 +248,37 @@ impl Coordinator {
         Ok(info.height)
     }
 
+    /// The wallet RPC's shared ring database (`--shared-ringdb-dir`, review
+    /// RS L1): `shared_ringdb_dir` of [`WALLET_RPC_FILE`] beside
+    /// `coordinator.json` when that file exists (the pilot writes it with
+    /// its mode's `<data>/<mode>/secrets/ringdb`), else `wallets/ringdb` in
+    /// this folder. Never `~/.shared-ringdb`. A file that is there but not
+    /// exactly `{"shared_ringdb_dir": ABSOLUTE_PATH}` is refused.
+    fn ringdb_dir(&self, wallet_cfg: &WalletRpcConfig) -> Result<PathBuf, String> {
+        let path = self.dir.join(WALLET_RPC_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(wallet_cfg.fallback_ringdb_dir(None)),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let bad = |why: &str| format!("{}: {why}", path.display());
+        let v = xmr_pilot_json::strict_json::parse(&bytes).map_err(|e| bad(&e.0))?;
+        let o = v.as_object().ok_or_else(|| bad("expected a JSON object"))?;
+        if o.len() != 1 {
+            return Err(bad("expected exactly the key \"shared_ringdb_dir\""));
+        }
+        let dir = o.get("shared_ringdb_dir").and_then(Value::as_str).ok_or_else(|| bad("shared_ringdb_dir: expected a string"))?;
+        let dir = PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(bad("shared_ringdb_dir: expected an absolute path"));
+        }
+        Ok(dir)
+    }
+
     fn wallet_rpc(&self) -> Result<WalletRpc, String> {
         private_dir(&self.dir.join("wallets"))?;
         private_dir(&self.dir.join("logs"))?;
-        let mut rpc = WalletRpc::spawn(&WalletRpcConfig {
+        let cfg = WalletRpcConfig {
             binary: self.cfg.wallet_rpc_binary.clone(),
             network: match self.cfg.network {
                 xmr_attest_protocol::Network::Stagenet => WalletNetwork::Stagenet,
@@ -258,8 +290,9 @@ impl Coordinator {
             wallet_dir: self.dir.join("wallets"),
             port: self.cfg.wallet_rpc_port,
             log_file: self.dir.join("logs").join("wallet-rpc.log"),
-        })
-        .map_err(|e| format!("wallet RPC: {e:?}"))?;
+        };
+        let ringdb = self.ringdb_dir(&cfg)?;
+        let mut rpc = WalletRpc::spawn_with(&cfg, None, &ringdb).map_err(|e| format!("wallet RPC: {e:?}"))?;
         let _ = rpc.disable_auto_refresh();
         Ok(rpc)
     }
@@ -852,5 +885,72 @@ mod tests {
             assert!(err.starts_with("lez_agreement_required: ") && err.contains("lez-agreement.json"), "{name}: {err}");
         }
         assert_eq!(bootstrapped(&d, &id), json!({}));
+    }
+}
+
+#[cfg(test)]
+mod ringdb_tests {
+    //! Review RS L1 (F01): the wallet RPC the coordinator starts gets
+    //! `--shared-ringdb-dir` from `wallet-rpc.json` (written by the pilot),
+    //! else a folder inside its own data. A stand-in for `monero-wallet-rpc`
+    //! records its arguments and exits; binds 127.0.0.1:19706 for the port
+    //! check only (F01's block).
+
+    use std::io::Write as _;
+
+    use super::*;
+    use xmr_attest_protocol::bip340;
+
+    fn coordinator(tag: &str) -> (PathBuf, Coordinator, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xmr-coordinator-f01-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        private_dir(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let out = dir.join("args");
+        let bin = dir.join("monero-wallet-rpc");
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&bin).unwrap();
+        f.write_all(format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{0}.tmp' && mv '{0}.tmp' '{0}'\n", out.display()).as_bytes()).unwrap();
+        drop(f);
+        let registry = Registry::new(1, vec![Observer { observer_id: "observer-1".into(), public_key: bip340::public_key(&[1; 32]).unwrap() }], 1).unwrap();
+        let cfg = json!({
+            "network": "stagenet",
+            "daemon": {"url": "http://127.0.0.1:19707", "tls_fingerprint": ""},
+            "wallet_rpc_binary": bin.display().to_string(), "wallet_rpc_port": 19706,
+            "app_id": "xmr-attestation-pilot-test", "confirmations_required": "10", "not_after_lez_height": "100",
+            "deployment": registry_json(&registry),
+            "observers": [{"observer_id": "observer-1", "api_url": "https://127.0.0.1:19708", "tls_fingerprint": hex::encode(&[1; 32]), "token_file": dir.join("token").display().to_string()}],
+        });
+        fs::write(dir.join("coordinator.json"), cfg.to_string()).unwrap();
+        let c = Coordinator::open(&dir).unwrap();
+        (dir, c, out)
+    }
+
+    fn ringdb_arg(c: &Coordinator, out: &Path) -> Vec<String> {
+        let _ = fs::remove_file(out);
+        let e = c.wallet_rpc().err().expect("the stand-in never answers");
+        assert!(e.contains("wallet RPC"), "{e}");
+        let args: Vec<String> = fs::read_to_string(out).expect("the stand-in ran").lines().map(str::to_string).collect();
+        args.iter().enumerate().filter(|(_, a)| *a == "--shared-ringdb-dir").map(|(i, _)| args[i + 1].clone()).collect()
+    }
+
+    #[test]
+    fn the_wallet_rpc_gets_the_pilots_ringdb_or_one_inside_its_own_data() {
+        let (dir, c, out) = coordinator("ringdb");
+        // No file (a coordinator run by hand): inside its own folder.
+        assert_eq!(ringdb_arg(&c, &out), vec![dir.join("wallets/ringdb").display().to_string()]);
+        // The pilot's file: the mode's ring database, made 0700.
+        let ringdb = dir.join("data/stagenet/secrets/ringdb");
+        fs::write(dir.join(WALLET_RPC_FILE), json!({"shared_ringdb_dir": ringdb.display().to_string()}).to_string()).unwrap();
+        assert_eq!(ringdb_arg(&c, &out), vec![ringdb.display().to_string()]);
+        assert_eq!(fs::metadata(&ringdb).unwrap().permissions().mode() & 0o777, 0o700);
+        // A file that is there but wrong is refused before anything starts.
+        for bad in [r#"{"shared_ringdb_dir":"relative/ringdb"}"#, r#"{"shared_ringdb_dir":"/r","x":1}"#, r#"{"shared_ringdb_dir":7}"#, "[]", "not json"] {
+            fs::write(dir.join(WALLET_RPC_FILE), bad).unwrap();
+            let _ = fs::remove_file(&out);
+            let e = c.wallet_rpc().err().expect("refused");
+            assert!(e.contains(WALLET_RPC_FILE), "{bad}: {e}");
+            assert!(!out.exists(), "{bad}: nothing started");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

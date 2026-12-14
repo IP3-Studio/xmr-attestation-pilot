@@ -9,3 +9,9 @@ publish = false
 [dependencies]
 # The version LEZ v0.4.1 pins (lez-src/Cargo.toml) and the guests' risc0-zkvm uses.
 risc0-binfmt = "=3.0.6"
+
+# A one-crate workspace with its own Cargo.lock (review-feasibility M6; phase
+# G design 3.7): it needs nothing from gate/ or lez/programs' patches, so a
+# clean checkout builds it with `cargo build --locked` here, and so can the
+# Nix build's image-id check.
+[workspace]

@@ -1,24 +1,28 @@
 //! Whole flows of C through the simulator (design 9.1), with P stood in by a
-//! program that answers `Read` with pre-seeded `VP` records, and the no-panic
-//! test for C.
+//! program that answers `Read` with pre-seeded `VP` records, the B1 binding
+//! of ABI v2 (a `Consume` names P; stage 1 checks the name against `CFG`,
+//! C15 checks P's reply against it), and the no-panic test for C.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use lee_core::account::{AccountId, Actor};
+use lee_core::program::{ReceiveInput, Response};
 use xmr_attest_protocol::Statement;
 use xmr_lez_wire::clock::{read_block_id, ClockReply, StateReply};
 use xmr_lez_wire::pda;
 use xmr_lez_wire::records::{
-    ActRecord, AgrPending, AgrRecord, Agreement, CfgRecord, UsedBlocked, UsedPending, UsedRecord, VpRecord, USED_STAGE_AGREEMENT,
+    ActRecord, AgrPending, AgrRecord, Agreement, CfgRecord, UsedBlocked, UsedPending, UsedRecord, VpRecord, TAG_CFG, USED_STAGE_AGREEMENT,
     USED_STAGE_CLOCK, USED_STAGE_PUBLICATION,
 };
 use xmr_lez_wire::{ConsumerMsg, Record};
 
 use super::step_tests::mismatched_agreements;
 use super::testkit::*;
-use crate::common::{clock_actor, ExitCode};
+use crate::common::{clock_actor, ExitCode, Outcome};
 use crate::sim::{find_panic, random_input, Corpus, Rng, Sim, SimError};
 
 /// 0-based delivery indices of `Consume` (design 4.5 numbers them from 1).
@@ -87,6 +91,10 @@ fn consumption_writes_used_and_act_in_ten_deliveries() {
         .map(|i| UsedPending::decode(receipt.deliveries[*i].post_state.as_ref().unwrap()).unwrap().stage)
         .collect();
     assert_eq!(stages, vec![1, 2, 3, 4]);
+    // ... and carries the P the Consume named (B1).
+    for i in [0usize, 2, 4, 6] {
+        assert_eq!(UsedPending::decode(receipt.deliveries[i].post_state.as_ref().unwrap()).unwrap().attest_program, P);
+    }
     // USED and ACT read back; h = 10 (clock 9).
     let action = pda::action_reference(&st.agreement_id);
     let used_rec: UsedRecord = sim.record(&used).unwrap().unwrap();
@@ -408,14 +416,18 @@ fn set_config_creates_cfg_paused_and_never_changes_the_flag() {
     run_exit(&mut sim, &set_paused_tx(APP_ID, true), ExitCode::NoChange, ROOT);
 }
 
-/// Every refusal shared by the admin instructions: no signer, the wrong
-/// signer, the admin's signature for P instead of C.
+/// Every refusal shared by the admin instructions, whose admin is C's own
+/// header `Actor(C, C)` (A1): no signer, the wrong signer, v1's admin grant
+/// for C, the admin's signature for P instead of C, and P's header (P's
+/// admin, not C's).
 fn not_admin(sim: &mut Sim, tx: &crate::sim::Tx) {
     let mut unsigned = tx.clone();
     unsigned.signers.clear();
     run_exit(sim, &unsigned, ExitCode::NotAdmin, ROOT);
-    run_exit(sim, &signed_by(tx.clone(), Actor::new(AccountId::new(MALLORY), AccountId::new(C))), ExitCode::NotAdmin, ROOT);
-    run_exit(sim, &signed_by(tx.clone(), Actor::new(AccountId::new(ADMIN), AccountId::new(P))), ExitCode::NotAdmin, ROOT);
+    for (signer, program) in [(MALLORY, C), (ADMIN, C), (ADMIN, P), (P, P)] {
+        let grant = Actor::new(AccountId::new(signer), AccountId::new(program));
+        run_exit(sim, &signed_by(tx.clone(), grant), ExitCode::NotAdmin, ROOT);
+    }
 }
 
 #[test]
@@ -428,7 +440,7 @@ fn set_config_refusals() {
         run_exit(&mut sim, &set_config_tx(app, 3, CAP, vec![SET]), code, ROOT);
     }
     // The root at another app's CFG.
-    let wrong = crate::sim::Tx::root_pda(&C, &pda::cfg_seed("another-app"), set_config_msg(APP_ID, 3, CAP, vec![SET])).admin(&ADMIN, &C);
+    let wrong = crate::sim::Tx::root_pda(&C, &pda::cfg_seed("another-app"), set_config_msg(APP_ID, 3, CAP, vec![SET])).admin(&C, &C);
     run_exit(&mut sim, &wrong, ExitCode::BadAccount, ROOT);
     for (min, max, sets) in [
         (0u8, CAP, vec![SET]),
@@ -457,13 +469,15 @@ fn set_paused_refusals() {
     not_admin(&mut sim, &tx);
     run_exit(&mut sim, &set_paused_tx("", false), ExitCode::BadAppIdLength, ROOT);
     run_exit(&mut sim, &set_paused_tx("A", false), ExitCode::BadAppIdChars, ROOT);
-    let wrong = crate::sim::Tx::root_pda(&C, &pda::cfg_seed("another-app"), set_paused_msg(APP_ID, false)).admin(&ADMIN, &C);
+    let wrong = crate::sim::Tx::root_pda(&C, &pda::cfg_seed("another-app"), set_paused_msg(APP_ID, false)).admin(&C, &C);
     run_exit(&mut sim, &wrong, ExitCode::BadAccount, ROOT);
     run_exit(&mut sim, &set_paused_tx(APP_ID, true), ExitCode::NoChange, ROOT);
     run_ok(&mut sim, &tx);
     run_exit(&mut sim, &tx, ExitCode::NoChange, ROOT);
-    sim.seed_state(cfg_actor(APP_ID), vec![0x20]);
-    run_exit(&mut sim, &tx, ExitCode::BadRecord, ROOT);
+    for state in [vec![TAG_CFG], vec![0x20]] {
+        sim.seed_state(cfg_actor(APP_ID), state);
+        run_exit(&mut sim, &tx, ExitCode::BadRecord, ROOT);
+    }
 }
 
 #[test]
@@ -474,7 +488,7 @@ fn block_agreement_refusals() {
     not_admin(&mut sim, &tx);
     run_exit(&mut sim, &block_tx("", st.agreement_id), ExitCode::BadAppIdLength, ROOT);
     run_exit(&mut sim, &block_tx("x\u{e9}", st.agreement_id), ExitCode::BadAppIdChars, ROOT);
-    let wrong = crate::sim::Tx::root_pda(&C, &pda::used_seed(APP_ID, &[0xEE; 32]), block_msg(APP_ID, st.agreement_id)).admin(&ADMIN, &C);
+    let wrong = crate::sim::Tx::root_pda(&C, &pda::used_seed(APP_ID, &[0xEE; 32]), block_msg(APP_ID, st.agreement_id)).admin(&C, &C);
     run_exit(&mut sim, &wrong, ExitCode::BadAccount, ROOT);
     run_ok(&mut sim, &tx);
     run_exit(&mut sim, &tx, ExitCode::NoChange, ROOT);
@@ -499,7 +513,7 @@ fn create_agreement_refusals_and_write_once() {
     ] {
         run_exit(&mut sim, &create_tx(&a), code, ROOT);
     }
-    let wrong = crate::sim::Tx::root_pda(&C, &pda::agr_seed(APP_ID, &[0xEE; 32]), create_msg(&good)).clock().admin(&ADMIN, &C);
+    let wrong = crate::sim::Tx::root_pda(&C, &pda::agr_seed(APP_ID, &[0xEE; 32]), create_msg(&good)).clock().admin(&C, &C);
     run_exit(&mut sim, &wrong, ExitCode::BadAccount, ROOT);
     // Created at h = 1 (clock 0); a second CreateAgreement, even with other
     // values, is AgreementExists (CON-007) and changes nothing.
@@ -554,6 +568,184 @@ fn read_of_c_records_by_another_program() {
     run_exit(&mut sim, &wrong, ExitCode::BadAccount, ROOT);
 }
 
+// ------------------------------------------------------------- B1 binding
+
+/// A program id no program runs at.
+const UNDEPLOYED: [u8; 32] = [0x11; 32];
+
+/// The response of a delivery that must pass.
+fn passes(outcome: Outcome) -> Response {
+    outcome.unwrap_or_else(|code| panic!("expected a response, got {code:?}"))
+}
+
+/// The receivers of every delivery to C, P or OTHER, in order (the clock is
+/// the simulator's own and is not logged).
+type Log = Rc<RefCell<Vec<Actor>>>;
+
+fn logged(log: &Log, handler: fn(&ReceiveInput) -> Outcome) -> impl Fn(&ReceiveInput) -> Outcome + 'static {
+    let log = Rc::clone(log);
+    move |input| {
+        log.borrow_mut().push(input.receiver);
+        handler(input)
+    }
+}
+
+/// [`ready`] with `CFG` bound to `bound` by the first `SetConfig`, and P and
+/// OTHER both running P's stand-in, each holding a `VP` for `st` that passes
+/// C15-C20. The log is empty on return.
+fn ready_bound_to(st: &Statement, bound: [u8; 32]) -> (Sim, Log) {
+    let log: Log = Rc::default();
+    let mut sim = Sim::new();
+    sim.add_program(C, logged(&log, c));
+    sim.add_program(P, logged(&log, stub_p));
+    sim.add_program(OTHER, logged(&log, stub_p));
+    run_ok(&mut sim, &set_config_tx_with(APP_ID, 3, CAP, vec![SET], bound));
+    run_ok(&mut sim, &set_paused_tx(APP_ID, false));
+    sim.set_clock(4);
+    run_ok(&mut sim, &create_tx(&agreement(st, 0)));
+    for program in [P, OTHER] {
+        sim.seed_record(vp_actor_of(&program, st), &vp(st, 6));
+    }
+    sim.set_clock(9);
+    log.borrow_mut().clear();
+    (sim, log)
+}
+
+/// B1, spec 4.5 C9a: a `Consume` naming a program other than the one `CFG`
+/// binds exits 83 `AttestProgramMismatch` in delivery 3 (the config reply).
+/// P's `Read` would be delivery 6, so the named program is never delivered
+/// to and runs no code, although here it answers `Read` as P does and holds
+/// a `VP` that would pass every later check. Nothing changes.
+#[test]
+fn consume_naming_another_program_exits_83_at_stage_1_with_no_delivery_to_it() {
+    assert_eq!(ExitCode::AttestProgramMismatch.code(), 83);
+    let st = s();
+    let action = pda::action_reference(&st.agreement_id);
+    let used = used_actor(&st);
+    // CFG binds P. Named: another instance of P's stand-in, C itself, a
+    // program id nothing runs at, and the zero id.
+    for named in [OTHER, C, UNDEPLOYED, [0; 32]] {
+        let (mut sim, log) = ready_bound_to(&st, P);
+        let before = sim.snapshot();
+        match sim.execute(&consume_tx_with(&st, action, named)) {
+            Err(SimError::Exit { code: ExitCode::AttestProgramMismatch, delivery: CONFIG_REPLY, actor }) => assert_eq!(actor, used),
+            other => panic!("{named:?}: expected AttestProgramMismatch at the config reply, got {other:?}"),
+        }
+        // Deliveries 1-3 only: USED, CFG's Read, USED. No delivery to the
+        // named program's VP actor, or to any actor of P or OTHER.
+        assert_eq!(*log.borrow(), vec![used, cfg_actor(APP_ID), used], "{named:?}");
+        assert_eq!(sim.snapshot(), before, "{named:?}: a refused Consume changed state");
+        // The same world consumes with the bound name.
+        run_ok(&mut sim, &consume_tx_with(&st, action, P));
+    }
+    // B1 binds per app, not per build: with CFG bound to OTHER, OTHER's VP is
+    // read and P is refused at stage 1 with no delivery to P, and the reverse.
+    for (bound, refused) in [(P, OTHER), (OTHER, P)] {
+        let (mut sim, log) = ready_bound_to(&st, bound);
+        run_exit(&mut sim, &consume_tx_with(&st, action, refused), ExitCode::AttestProgramMismatch, CONFIG_REPLY);
+        assert_eq!(*log.borrow(), vec![used, cfg_actor(APP_ID), used]);
+        let receipt = run_ok(&mut sim, &consume_tx_with(&st, action, bound));
+        assert_eq!(receipt.deliveries.len(), 10);
+        assert_eq!(receipt.deliveries[5].to, vp_actor_of(&bound, &st));
+        assert_eq!(receipt.deliveries[PUBLICATION_REPLY].from, Some(vp_actor_of(&bound, &st)));
+        for i in [0usize, 2, 4, 6] {
+            assert_eq!(UsedPending::decode(receipt.deliveries[i].post_state.as_ref().unwrap()).unwrap().attest_program, bound);
+        }
+        assert!(log.borrow().iter().all(|a| a.program_account_id != AccountId::new(refused)), "a delivery reached {refused:?}");
+        let act: ActRecord = sim.record(&act_actor(&st)).unwrap().unwrap();
+        assert_eq!((act.statement_hash, act.completed_at_lez_height), (hash(&st), 10));
+    }
+}
+
+/// C6 under B1: the root stages the named P in `USED-pending` and sends P's
+/// `Read` to the named program's `VP` actor, without a seed. The root does
+/// not judge the name; C has not read `CFG` yet.
+#[test]
+fn the_root_stages_the_named_p_and_reads_its_vp() {
+    let st = s();
+    let action = pda::action_reference(&st.agreement_id);
+    for named in [P, OTHER, [0; 32]] {
+        let r = passes(c(&input(used_actor(&st), None, vec![], consume_msg_with(&st, action, named))));
+        assert_eq!(UsedPending::decode(&r.post_state.unwrap()).unwrap(), UsedPending { attest_program: named, ..pending(&st) });
+        let to: Vec<Actor> = r.sync_messages.iter().map(|m| m.to).collect();
+        assert_eq!(to, vec![cfg_actor(APP_ID), agr_actor(&st), vp_actor_of(&named, &st), clock_actor()]);
+        assert!(r.sync_messages[2].pda_seeds.is_empty());
+    }
+}
+
+/// C9a's place in stage 1 (spec 4.5): after the sender and the reply (C7),
+/// the `CFG` record (C8) and C9's three checks; before C10. Either side of
+/// the comparison can be the odd one.
+#[test]
+fn c9a_compares_the_pending_p_with_cfg_after_c7_to_c9() {
+    let st = s();
+    let at_stage_1 = |named: [u8; 32], cfg_state: Vec<u8>| {
+        let pending = UsedPending { attest_program: named, ..pending(&st) };
+        input(used_actor(&st), Some(cfg_actor(APP_ID)), enc(&pending), StateReply { state: cfg_state }.encode())
+    };
+    let bound_to = |program: [u8; 32]| enc(&CfgRecord { attest_program: program, ..cfg(false) });
+    assert_eq!(c(&at_stage_1(OTHER, bound_to(P))).err(), Some(ExitCode::AttestProgramMismatch));
+    assert_eq!(c(&at_stage_1(P, bound_to(OTHER))).err(), Some(ExitCode::AttestProgramMismatch));
+    // Equal names pass to stage 2 (C10) and keep the name, whichever it is.
+    for named in [P, OTHER] {
+        let staged = passes(c(&at_stage_1(named, bound_to(named)))).post_state.unwrap();
+        let expected = UsedPending { stage: USED_STAGE_AGREEMENT, min_threshold: 3, attest_program: named, ..pending(&st) };
+        assert_eq!(UsedPending::decode(&staged).unwrap(), expected);
+    }
+    // Every earlier refusal comes first.
+    let mut wrong_sender = at_stage_1(OTHER, bound_to(P));
+    wrong_sender.from = Some(vp_actor_of(&OTHER, &st));
+    assert_eq!(c(&wrong_sender).err(), Some(ExitCode::BadSender));
+    let mut not_a_reply = at_stage_1(OTHER, bound_to(P));
+    not_a_reply.message = ClockReply::BlockId(9).encode();
+    assert_eq!(c(&not_a_reply).err(), Some(ExitCode::BadMessage));
+    for (cfg_state, expected) in [
+        (vec![], ExitCode::NotConfigured),
+        (vec![TAG_CFG, 1], ExitCode::BadRecord),
+        (enc(&CfgRecord { paused: true, ..cfg(false) }), ExitCode::Paused),
+        (enc(&CfgRecord { max_amount_atomic: AMOUNT - 1, ..cfg(false) }), ExitCode::AmountAboveCap),
+        (enc(&CfgRecord { allowed_sets: vec![SET_2], ..cfg(false) }), ExitCode::SetNotAllowed),
+    ] {
+        assert_eq!(c(&at_stage_1(OTHER, cfg_state)).err(), Some(expected));
+    }
+}
+
+/// C15 (spec 4.5): at stage 3 the one sender `USED` accepts is the `VP`
+/// actor of the P its pending record names. The fixtures' P gets no special
+/// treatment (nothing is compiled in, ABI v2), and stage 3 does not read
+/// `CFG`: C9a made the two equal at stage 1.
+#[test]
+fn c15_compares_the_reply_sender_with_the_pending_p() {
+    let st = s();
+    let another = statement([0xA2; 32], NOT_AFTER);
+    let names = [P, OTHER, UNDEPLOYED];
+    for named in names {
+        let pending = UsedPending {
+            stage: USED_STAGE_PUBLICATION,
+            min_threshold: 3,
+            created_at_lez_height: 5,
+            beneficiary: BENEFICIARY,
+            attest_program: named,
+            ..pending(&st)
+        };
+        let reply_from = |from: Actor| input(used_actor(&st), Some(from), enc(&pending), StateReply { state: enc(&vp(&st, 6)) }.encode());
+        // From the named program's VP actor: C15 passes, and so does the rest
+        // of stage 3 (C16-C20): stage 4, with the name kept.
+        let staged = passes(c(&reply_from(vp_actor_of(&named, &st)))).post_state.unwrap();
+        assert_eq!(UsedPending::decode(&staged).unwrap(), UsedPending { stage: USED_STAGE_CLOCK, ..pending.clone() });
+        // From the same VP account of any other program, the fixtures' P
+        // included; from the named VP account under C; from the named
+        // program's VP of another agreement; from its header: BadSender.
+        let mut wrong: Vec<Actor> = names.into_iter().filter(|o| *o != named).map(|o| vp_actor_of(&o, &st)).collect();
+        wrong.push(Actor::new(vp_actor_of(&named, &st).account_id, AccountId::new(C)));
+        wrong.push(vp_actor_of(&named, &another));
+        wrong.push(Actor::new(AccountId::new(named), AccountId::new(named)));
+        for from in wrong {
+            assert_eq!(c(&reply_from(from)).err(), Some(ExitCode::BadSender), "pending {named:?}, from {from:?}");
+        }
+    }
+}
+
 // ------------------------------------------------------------- with real P
 
 /// The one flow that runs P's real handler instead of the stand-in (it
@@ -568,15 +760,15 @@ fn publish_with_the_real_p_then_consume() {
     use crate::sim::{fixture, Tx};
     use xmr_attest_protocol::Policy;
     use xmr_lez_wire::AttestMsg;
-    let attest_params = AttestParams { admin: ADMIN, policy: Policy::StageA };
+    let attest_params = AttestParams { policy: Policy::StageA };
     let mut sim = Sim::new();
     sim.add_program(P, move |i| crate::attest::handle(i, &attest_params));
     sim.add_program(C, c);
     let reg = fixture::registry(3, 5, 0);
     let set = reg.observer_set_id();
-    run_ok(&mut sim, &Tx::root_pda(&P, &pda::set_seed(&set), AttestMsg::RegisterSet { registry: reg.encode() }.encode()).admin(&ADMIN, &P));
+    run_ok(&mut sim, &Tx::root_pda(&P, &pda::set_seed(&set), AttestMsg::RegisterSet { registry: reg.encode() }.encode()).admin(&P, &P));
     let allow = AttestMsg::AllowSet { app_id: APP_ID.into(), observer_set_id: set }.encode();
-    run_ok(&mut sim, &Tx::root_pda(&P, &pda::set_seed(&set), allow).pda(&P, &pda::app_seed(APP_ID)).admin(&ADMIN, &P));
+    run_ok(&mut sim, &Tx::root_pda(&P, &pda::set_seed(&set), allow).pda(&P, &pda::app_seed(APP_ID)).admin(&P, &P));
     run_ok(&mut sim, &set_config_tx(APP_ID, 3, CAP, vec![set]));
     run_ok(&mut sim, &set_paused_tx(APP_ID, false));
     let publish_tx = |st: &Statement, signers: &[u8]| {
@@ -621,9 +813,10 @@ fn no_input_panics_c() {
     let other = statement([0xA2; 32], u64::MAX);
     let good_agr = agreement(&st, 5);
     let used = used_actor(&st);
-    let p = |stage: u8| {
+    let p_named = |stage: u8, named: [u8; 32]| {
         let mut x = pending(&st);
         x.stage = stage;
+        x.attest_program = named;
         if stage >= USED_STAGE_AGREEMENT {
             x.min_threshold = 3;
         }
@@ -633,6 +826,7 @@ fn no_input_panics_c() {
         }
         enc(&x)
     };
+    let p = |stage: u8| p_named(stage, P);
     let all_states = vec![
         p(1),
         p(2),
@@ -645,10 +839,14 @@ fn no_input_panics_c() {
         enc(&UsedRecord { statement_hash: hash(&st), action_reference: [1; 32], consumed_at_lez_height: 10 }),
         enc(&UsedBlocked),
         enc(&vp(&st, 6)),
+        p_named(1, OTHER),
+        p_named(3, OTHER),
+        enc(&CfgRecord { attest_program: OTHER, ..cfg(false) }),
         vec![],
     ];
     let replies = vec![
         StateReply { state: enc(&cfg(false)) }.encode(),
+        StateReply { state: enc(&CfgRecord { attest_program: OTHER, ..cfg(false) }) }.encode(),
         StateReply { state: enc(&AgrRecord(good_agr.clone())) }.encode(),
         StateReply { state: enc(&vp(&st, 6)) }.encode(),
         StateReply { state: vec![] }.encode(),
@@ -675,17 +873,44 @@ fn no_input_panics_c() {
         completed_at_lez_height: 10,
     }
     .encode();
-    let consume_msgs = vec![consume_msg(&st, pda::action_reference(&st.agreement_id)), consume_msg(&other, [0; 32]), bytes(&st)];
-    let actors = vec![used, cfg_actor(APP_ID), agr_actor(&st), vp_actor(&st), act_actor(&st), clock_actor(), used_actor(&other)];
-    let grants = vec![admin_grant(), Actor::new(AccountId::new(ADMIN), AccountId::new(P))];
+    let consume_msgs = vec![
+        consume_msg(&st, pda::action_reference(&st.agreement_id)),
+        consume_msg_with(&st, pda::action_reference(&st.agreement_id), OTHER),
+        consume_msg(&other, [0; 32]),
+        bytes(&st),
+    ];
+    let actors = vec![
+        used,
+        cfg_actor(APP_ID),
+        agr_actor(&st),
+        vp_actor(&st),
+        vp_actor_of(&OTHER, &st),
+        act_actor(&st),
+        clock_actor(),
+        used_actor(&other),
+    ];
+    let grant = |signer: [u8; 32], program: [u8; 32]| Actor::new(AccountId::new(signer), AccountId::new(program));
+    let grants = vec![admin_grant(), grant(ADMIN, C), grant(ADMIN, P), grant(P, P)];
     let corpora: Vec<(&str, Corpus)> = vec![
         (
             "root Consume",
             Corpus { receivers: vec![used, used_actor(&other)], senders: vec![], messages: consume_msgs.clone(), states: all_states.clone(), grants: vec![] },
         ),
-        ("config reply", Corpus { receivers: vec![used], senders: vec![cfg_actor(APP_ID)], messages: replies.clone(), states: vec![p(1)], grants: vec![] }),
+        (
+            "config reply",
+            Corpus { receivers: vec![used], senders: vec![cfg_actor(APP_ID)], messages: replies.clone(), states: vec![p(1), p_named(1, OTHER)], grants: vec![] },
+        ),
         ("agreement reply", Corpus { receivers: vec![used], senders: vec![agr_actor(&st)], messages: replies.clone(), states: vec![p(2)], grants: vec![] }),
-        ("publication reply", Corpus { receivers: vec![used], senders: vec![vp_actor(&st)], messages: replies.clone(), states: vec![p(3)], grants: vec![] }),
+        (
+            "publication reply",
+            Corpus {
+                receivers: vec![used],
+                senders: vec![vp_actor(&st), vp_actor_of(&OTHER, &st)],
+                messages: replies.clone(),
+                states: vec![p(3), p_named(3, OTHER)],
+                grants: vec![],
+            },
+        ),
         ("clock reply", Corpus { receivers: vec![used], senders: vec![clock_actor()], messages: replies.clone(), states: vec![p(4)], grants: vec![] }),
         (
             "Complete",

@@ -1,11 +1,11 @@
 {
   "name": "xmr_attestation_alpha",
   "display_name": "XMR Attestation (Alpha)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "ui_qml",
   "interface": "universal",
   "category": "example",
-  "description": "Not an official Logos app. Demo and research only, test coins only, no guarantees: use at your own risk. Runs the XMR attestation pilot alpha on this Mac through xmr-pilot: five observers, a coordinator and a 3-of-5 package pre-checked here, then publish and consume on LEZ, one standalone sequencer on this Mac. Stagenet and a local regtest chain only; test coins only.",
+  "description": "Not an official Logos app. Demo and research only, test coins only, no guarantees: use at your own risk. Runs the XMR attestation pilot alpha on this computer through xmr-pilot: five observers, a coordinator and a 3-of-5 package pre-checked here, then publish and consume on LEZ, one standalone sequencer on this computer. Stagenet and a local regtest chain only; test coins only.",
   "main": "xmr_attestation_alpha_plugin",
   "backend": "module",
   "icon": "src/icons/icon.png",

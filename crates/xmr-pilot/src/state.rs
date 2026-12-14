@@ -3,7 +3,9 @@
 //!
 //! Nothing here may hold a secret, a Monero address, an absolute path or
 //! a user name: the JSON goes to the backend, which copies it into the
-//! Basecamp UI process. The stagenet funder's address is kept in [`Funder`]
+//! Basecamp UI process. The one exception is stagenet's `lez.admin`
+//! (R3-D5): the installed `xmr-lez-admin` and the install's own deployment,
+//! so that the view can show operator commands that run as shown. The stagenet funder's address is kept in [`Funder`]
 //! for the engine but never written to state: it goes out only in a
 //! `funder_details` reply.
 //!
@@ -379,11 +381,54 @@ impl SetupPhase {
     }
 }
 
+/// The trusted image ids of the prebuilt guests (EXPECTED_IDS, P05): the
+/// admin tool's own generated file, compiled in here as well, so the two
+/// can never disagree. `install-programs` checks the installed MANIFEST
+/// against the same ids.
+#[allow(dead_code)]
+#[path = "../../xmr-lez-admin/src/expected_images.rs"]
+mod expected_images;
+
+/// The trusted image id (64 lowercase hex) of `program` (`xmr_attest` or
+/// `xmr_consumer`) for the policy of `mode`'s own chain (R3-D8).
+pub fn expected_image_id(mode: Mode, program: &str) -> Option<&'static str> {
+    expected_images::expected(crate::layout::policy(mode), program).map(|e| e.image_id)
+}
+
+/// The operator's commands for the install's own stagenet deployment
+/// (R3-D5): a command is `prefix + " " + subcommand + " " + args + " " +
+/// its own options`, and runs as shown from any folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LezAdmin {
+    /// The shell-quoted environment and absolute path of the installed
+    /// `xmr-lez-admin`.
+    pub prefix: String,
+    /// The shell-quoted options that select the deployment and the app id.
+    pub args: String,
+}
+
+impl LezAdmin {
+    pub fn to_json(&self) -> Value {
+        json!({"prefix": self.prefix, "args": self.args})
+    }
+}
+
+/// `s` as one word for `sh`: as is when it holds only characters that are
+/// never special, else in single quotes (a `'` becomes `'\''`).
+pub fn sh_quote(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    if !s.is_empty() && s.chars().all(plain) {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
 /// The LEZ setup steps, dev's in order (`APP` section 4, "LEZ setup").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SetupStep {
     Init,
-    BuildPrograms,
+    InstallPrograms,
     Deploy,
     RegisterSet,
     AllowSet,
@@ -395,7 +440,7 @@ pub enum SetupStep {
 impl SetupStep {
     pub const ALL: [SetupStep; 8] = [
         SetupStep::Init,
-        SetupStep::BuildPrograms,
+        SetupStep::InstallPrograms,
         SetupStep::Deploy,
         SetupStep::RegisterSet,
         SetupStep::AllowSet,
@@ -408,7 +453,7 @@ impl SetupStep {
     pub fn name(self) -> &'static str {
         match self {
             SetupStep::Init => "init",
-            SetupStep::BuildPrograms => "build-programs",
+            SetupStep::InstallPrograms => "install-programs",
             SetupStep::Deploy => "deploy",
             SetupStep::RegisterSet => "register-set",
             SetupStep::AllowSet => "allow-set",
@@ -418,10 +463,16 @@ impl SetupStep {
         }
     }
 
+    /// Also reads step 2's old name, `build-programs`, which 0.1.x data
+    /// and test runs wrote (R3-D7); it is written as `install-programs`.
     pub fn parse(s: &str) -> Option<SetupStep> {
+        let s = if s == OLD_INSTALL_PROGRAMS { "install-programs" } else { s };
         SetupStep::ALL.into_iter().find(|st| st.name() == s)
     }
 }
+
+/// Step 2's name before 0.2.0 (R3-D7): read, never written.
+pub const OLD_INSTALL_PROGRAMS: &str = "build-programs";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LezSetupView {
@@ -476,6 +527,9 @@ pub struct LezView {
     /// `APP.paused`: publication paused.
     pub app_paused: bool,
     pub consumer: ConsumerView,
+    /// Stagenet only: how to run the operator's commands (R3-D5). Dev has
+    /// none: Start dev over resets dev.
+    pub admin: Option<LezAdmin>,
 }
 
 impl LezView {
@@ -497,6 +551,7 @@ impl LezView {
             set: LezSetView::default(),
             app_paused: false,
             consumer: ConsumerView::default(),
+            admin: None,
         }
     }
 
@@ -512,16 +567,25 @@ impl LezView {
     }
 
     /// The `lez` object of state, and the result of `lez_status` without an
-    /// agreement id.
+    /// agreement id. `programs` carries the deployed programs' image ids in
+    /// the fake pilot's format (R3-D8): the mode's trusted ids, once the
+    /// program is deployed (the admin tool deploys no other image).
+    /// `admin` is written only when set (stagenet, R3-D5).
     pub fn to_json(&self) -> Value {
-        json!({
+        let image = |deployed: &Option<String>, program: &str| deployed.as_ref().and_then(|_| expected_image_id(self.deployment, program));
+        let mut v = json!({
             "deployment": self.deployment.name(),
             "sequencer": self.sequencer.name(),
             "started_here": self.started_here,
             "height": dec(self.height),
             "block_interval": self.block_interval,
             "zone_id": self.zone_id,
-            "programs": {"attest": self.attest_program, "consumer": self.consumer_program},
+            "programs": {
+                "attest": self.attest_program,
+                "consumer": self.consumer_program,
+                "attest_image": image(&self.attest_program, "xmr_attest"),
+                "consumer_image": image(&self.consumer_program, "xmr_consumer"),
+            },
             "accounts": {"admin": self.admin_account, "relayer": self.relayer_account, "relayer_balance": dec(self.relayer_balance)},
             "setup": {
                 "phase": self.setup.phase.name(),
@@ -544,7 +608,11 @@ impl LezView {
                 "max_amount_atomic": dec(self.consumer.max_amount_atomic),
             },
             "ready": self.ready(),
-        })
+        });
+        if let Some(a) = &self.admin {
+            v["admin"] = a.to_json();
+        }
+        v
     }
 }
 
@@ -939,7 +1007,7 @@ mod tests {
     "zone_id": "64 hex",
     "programs": {"attest": "base58", "consumer": "base58"},
     "accounts": {"admin": "base58", "relayer": "base58", "relayer_balance": "999991394776"},
-    "setup": {"phase": "not_started|running|done|failed", "step": "init|build-programs|deploy|register-set|allow-set|consumer-config|consumer-unpause|show|null",
+    "setup": {"phase": "not_started|running|done|failed", "step": "init|install-programs|deploy|register-set|allow-set|consumer-config|consumer-unpause|show|null",
               "code_name": "null or a name", "detail": "short sentence"},
     "set": {"observer_set_id": "64 hex", "registered": true, "allowed": true, "in_consumer": true,
             "ledger": "before_send|already_listed|null"},
@@ -974,6 +1042,16 @@ mod tests {
     }
   ]
 }"#;
+
+    /// The key paths 0.2.0 adds to the example's (R3-D5, R3-D8), until the
+    /// spec's example shows them: spec 4's prose names the image ids;
+    /// `lez.admin` is stagenet's only. A spec example that already has them
+    /// also matches (`the_copy_matches_the_spec`).
+    const ADDED_0_2_0: [&str; 5] = ["lez.programs.attest_image", "lez.programs.consumer_image", "lez.admin", "lez.admin.prefix", "lez.admin.args"];
+
+    fn without_added(p: BTreeSet<String>) -> BTreeSet<String> {
+        p.into_iter().filter(|x| !ADDED_0_2_0.contains(&x.as_str())).collect()
+    }
 
     /// Every key path of a JSON value: `a.b`, with `[]` for an array's first
     /// element.
@@ -1064,7 +1142,7 @@ mod tests {
             can_send: false,
             ..LezStep::not_submitted("")
         };
-        let mut consume = step(LezStage::Consumed, "accepted by LEZ (one sequencer on this Mac), block 67", 67, 1_542_072);
+        let mut consume = step(LezStage::Consumed, "accepted by LEZ (one sequencer on this computer), block 67", 67, 1_542_072);
         consume.act = Some(ActView { action_reference: hex("ac"), beneficiary: "Admin111".into(), statement_hash: hex("cd"), completed_at_lez_height: 67 });
         let extra = AgreementExtra {
             pay: PayView { state: PayState::Sent, txid: Some(hex("12")) },
@@ -1072,10 +1150,11 @@ mod tests {
             lez: AgreementLez {
                 read_at_height: Some(67),
                 agreement: LezAgreementStep { stage: LezStage::Applied, code: None, code_name: None, block: Some(57), created_at_lez_height: Some(57) },
-                publish: step(LezStage::Published, "accepted by LEZ (one sequencer on this Mac), block 61", 61, 8_662_400),
+                publish: step(LezStage::Published, "accepted by LEZ (one sequencer on this computer), block 61", 61, 8_662_400),
                 consume,
             },
         };
+        lez.admin = Some(LezAdmin { prefix: "env -i PATH=/usr/bin:/bin /x/xmr-lez-admin".into(), args: "--deployment stagenet --root /d/stagenet/lez --app-id xmr-attestation-pilot-alpha".into() });
         let mut x = StateExtra::new(Mode::Stagenet);
         x.lez = lez;
         x.agreements.insert(id, extra);
@@ -1090,10 +1169,18 @@ mod tests {
         let spec: Value = serde_json::from_str(SPEC_STATE_EXAMPLE).expect("the example is JSON");
         let (st, x) = full();
         let v = st.to_json_with(&x);
-        let (ours, theirs) = (all_paths(&v), all_paths(&spec));
+        // 0.2.0's additions are all there (a full stagenet state), and
+        // beside them exactly the example's paths.
+        let all = all_paths(&v);
+        assert!(ADDED_0_2_0.iter().all(|p| all.contains(*p)), "{all:?}");
+        let (ours, theirs) = (without_added(all), without_added(all_paths(&spec)));
         let missing: Vec<_> = theirs.difference(&ours).collect();
         let extra: Vec<_> = ours.difference(&theirs).collect();
         assert!(missing.is_empty() && extra.is_empty(), "missing {missing:?}; extra {extra:?}");
+        // R3-D8: the deployed programs' trusted image ids (stagenet: stage-a).
+        assert_eq!(v["lez"]["programs"]["attest_image"], "43da885271bb591eda273dd1abd75412dbdd1ad9d2127382d82b39ae01b80403");
+        assert_eq!(v["lez"]["programs"]["consumer_image"], "a14676a555d42e0db2e576c4390a4fdb01a686a880d0c0766e2605a6be1dd25e");
+        assert_eq!(v["lez"]["admin"]["args"], "--deployment stagenet --root /d/stagenet/lez --app-id xmr-attestation-pilot-alpha");
         // The parts the acceptance names.
         assert_eq!(keys(&v["stack"]["funder"]), set(&["unlocked_xmr", "ok_to_pay"]));
         assert!(!v.to_string().contains("5abc"), "the funder's address is never in state");
@@ -1126,9 +1213,14 @@ mod tests {
         let (mut st, _) = full();
         let v = st.to_json();
         let spec: Value = serde_json::from_str(SPEC_STATE_EXAMPLE).unwrap();
-        // act is null until consumed; every other path is there.
-        let theirs: BTreeSet<String> = all_paths(&spec).into_iter().filter(|p| !p.contains(".act.")).collect();
-        assert_eq!(all_paths(&v), theirs);
+        // act is null until consumed; every other path is there. The image
+        // ids are null until deployed, and dev or an unset view has no
+        // `lez.admin`.
+        let theirs: BTreeSet<String> = without_added(all_paths(&spec)).into_iter().filter(|p| !p.contains(".act.")).collect();
+        let ours = all_paths(&v);
+        assert!(ours.contains("lez.programs.attest_image") && !ours.contains("lez.admin"), "{ours:?}");
+        assert_eq!(without_added(ours), theirs);
+        assert_eq!((&v["lez"]["programs"]["attest_image"], &v["lez"]["programs"]["consumer_image"]), (&Value::Null, &Value::Null));
         assert_eq!(v["missing"], json!([]));
         assert_eq!(v["lez"]["ready"], false);
         assert_eq!(v["lez"]["sequencer"], "down");
@@ -1148,6 +1240,34 @@ mod tests {
         assert_eq!(v["stack"]["funder"], Value::Null);
         assert_eq!(v["stack"]["chain"], json!({"network": "regtest", "height": null}));
         assert_eq!(v["lez"]["deployment"], "dev");
+    }
+
+    /// R3-D8: once deployed, the programs carry the trusted image ids of
+    /// the mode's policy (EXPECTED_IDS), in the fake pilot's format; R3-D5:
+    /// `lez.admin` only when set, and the shell quoting it uses.
+    #[test]
+    fn image_ids_are_the_modes_trusted_ones_and_words_are_quoted_for_sh() {
+        let mut l = LezView::new(Mode::Dev);
+        let v = l.to_json();
+        assert_eq!((&v["programs"]["attest_image"], &v["programs"]["consumer_image"]), (&Value::Null, &Value::Null));
+        assert!(v.get("admin").is_none());
+        l.attest_program = Some("A".into());
+        l.consumer_program = Some("C".into());
+        let v = l.to_json();
+        assert_eq!(v["programs"]["attest_image"], "0c2f9544e9b84112e17aa580a1cecf6223fb641b7e9d32604afc3a1ccafe8787");
+        assert_eq!(v["programs"]["consumer_image"], "5e96f320fcc54c40b5e9253eef7a6112f8bd27d92f36e14b100b156a9238ece2");
+        for (mode, prog, policy) in [(Mode::Dev, "xmr_attest", "development"), (Mode::Stagenet, "xmr_consumer", "stage-a")] {
+            let e = expected_images::expected(policy, prog).unwrap();
+            assert_eq!(expected_image_id(mode, prog), Some(e.image_id));
+            assert!(e.image_id.len() == 64 && e.image_id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        }
+        assert_eq!(expected_image_id(Mode::Dev, "other"), None);
+        assert_eq!(sh_quote("/a/b-c_d.e/xmr-lez-admin"), "/a/b-c_d.e/xmr-lez-admin");
+        assert_eq!(sh_quote("PATH=/usr/bin:/bin"), "PATH=/usr/bin:/bin");
+        assert_eq!(sh_quote("/a/Application Support/x"), "'/a/Application Support/x'");
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        assert_eq!(sh_quote("$HOME"), "'$HOME'");
+        assert_eq!(sh_quote(""), "''");
     }
 
     #[test]
@@ -1177,7 +1297,7 @@ mod tests {
         let k = spec[j..].find("```").expect("the example's end") + j;
         let ours: Value = serde_json::from_str(SPEC_STATE_EXAMPLE).unwrap();
         let theirs: Value = serde_json::from_str(&spec[j..k]).expect("the spec's example is JSON");
-        assert_eq!(all_paths(&ours), all_paths(&theirs), "spec/APP-v1-alpha.md section 4's example changed; update the copy");
+        assert_eq!(all_paths(&ours), without_added(all_paths(&theirs)), "spec/APP-v1-alpha.md section 4's example changed; update the copy");
     }
 
     #[test]
@@ -1192,6 +1312,10 @@ mod tests {
         for s in SetupStep::ALL {
             assert_eq!(SetupStep::parse(s.name()), Some(s));
         }
+        // R3-D7: step 2 is written `install-programs`; the old name still reads.
+        assert_eq!(SetupStep::InstallPrograms.name(), "install-programs");
+        assert_eq!(SetupStep::parse("build-programs"), Some(SetupStep::InstallPrograms));
+        assert!(SetupStep::ALL.iter().all(|s| s.name() != OLD_INSTALL_PROGRAMS));
         for s in PayState::ALL {
             assert_eq!(PayState::parse(s.name()), Some(s));
         }

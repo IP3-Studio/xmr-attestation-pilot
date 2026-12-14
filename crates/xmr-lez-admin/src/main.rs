@@ -4,11 +4,18 @@
 //! blocks. Every command prints one JSON object and exits 0 when the
 //! requested state holds, 2 when LEZ or a local check refused, 3 when the
 //! outcome is still open, 1 on any other error (design 7.1).
+//!
+//! Program ABI v2 only (phase G design 2.3, review-security M5): every
+//! command but `init` refuses a deployment whose `deployment.json` lacks
+//! `"programs_abi": "v2"`, before anything else (fail closed; an absent
+//! field is not v1). v1 deployments are operated only with the frozen v1
+//! binaries built from commit 4e6c29a (design 2.5, 2.6).
 
 mod admin;
 mod args;
 mod checks;
 mod coord;
+mod expected_images;
 mod layout;
 mod rjson;
 mod run;
@@ -26,6 +33,11 @@ use xmr_lez_client::wallet::Wallet;
 use crate::args::Args;
 use crate::checks::Refusal;
 use crate::layout::Layout;
+
+/// The program ABI these tools operate (design 2.3), and its key in
+/// `deployment.json`.
+pub const PROGRAMS_ABI: &str = "v2";
+pub const PROGRAMS_ABI_KEY: &str = "programs_abi";
 
 /// Why a command stopped.
 #[derive(Debug)]
@@ -65,11 +77,11 @@ impl From<Refusal> for Fail {
 pub type Out = Result<(Value, i32), Fail>;
 
 pub const USAGE: &str = "\
-xmr-lez-admin <command> --deployment NAME [--root DIR] …
-  init            --port P [--kind stagenet|dev|app-dev|throwaway] [--block-interval 15s] [--bin-dir DIR] [--copy-binaries]
+xmr-lez-admin <command> --deployment NAME [--root DIR | --alpha DIR] …
+  init            --port P [--kind stagenet|dev|app-dev|app-stagenet|throwaway] [--block-interval 15s] [--bin-dir DIR] [--copy-binaries]
                   [--policy stage-a|development] [--app-id ID] [--genesis-balance N] [--relayer-funding N]
-  build-programs  [--build-root DIR]
-  deploy          [--immutable]
+  install-programs --from DIR      (DIR holds MANIFEST.json and <policy>/*.bin; DIR=<that>/<policy> also works)
+  deploy          --immutable
   fund            --initial-key HEX --amount N
   register-set    --observers FILE
   allow-set       --app-id ID --set-id HEX
@@ -81,7 +93,9 @@ xmr-lez-admin <command> --deployment NAME [--root DIR] …
   create-agreement --coordinator-data DIR --agreement HEX [--beneficiary ACCOUNT]
   block-agreement  --app-id ID --agreement HEX --reason TEXT
   show            [--app-id ID]
---root DIR: throwaway (under $TMPDIR) and app-dev (absolute, never under alpha/run) only; stagenet and dev live in alpha/run/lez.";
+--root DIR: throwaway (under $TMPDIR), app-dev and app-stagenet (absolute, never under alpha/run) only.
+stagenet and dev take no --root: they live in <alpha>/run/lez and need --alpha DIR or $XMR_ALPHA_DIR (no default).
+Every command but init refuses a deployment without \"programs_abi\": \"v2\" (v1 deployments: the frozen v1 tools).";
 
 /// The deployment's layout from `--deployment`, `--root` and `--alpha`.
 pub fn layout(a: &Args) -> Result<Layout, Fail> {
@@ -96,6 +110,31 @@ pub fn open(l: &Layout) -> Result<(Connection<HttpTransport>, Vec<String>), Fail
     let (c, warnings) = open_any(l)?;
     require_init(&c.deployment)?;
     Ok((c, warnings))
+}
+
+/// Refuses a deployment whose `deployment.json` does not say
+/// `"programs_abi": "v2"` (design 2.3, review-security M5): absent, another
+/// value or another type are all refused, never read as v1.
+pub fn require_abi(d: &xmr_lez_client::files::Deployment) -> Result<(), Fail> {
+    match d.extra.get(PROGRAMS_ABI_KEY) {
+        Some(Value::String(s)) if s == PROGRAMS_ABI => Ok(()),
+        other => Err(checks::refusal(
+            "UnsupportedProgramsAbi",
+            format!(
+                "deployment.json has programs_abi {}; this tool operates only ABI v2 deployments (\"programs_abi\": \"v2\"). A v1 deployment is operated only with the frozen v1 binaries built from 4e6c29a (design 2.5, 2.6)",
+                other.map(Value::to_string).unwrap_or_else(|| "absent".into())
+            ),
+        )
+        .into()),
+    }
+}
+
+/// [`require_abi`] on `--deployment`'s `deployment.json`, read from disk
+/// only (no port is reached first).
+pub fn require_abi_of(a: &Args) -> Result<(), Fail> {
+    let l = layout(a)?;
+    let d = xmr_lez_client::files::Deployment::load(&l.dep_dir()).map_err(|e| Fail::Error(e.to_string()))?;
+    require_abi(&d)
 }
 
 /// Refuses a deployment whose `init` did not complete (8.2 step 1).
@@ -115,8 +154,10 @@ pub fn open_any(l: &Layout) -> Result<(Connection<HttpTransport>, Vec<String>), 
     // The kind, root, port, policy and homes are checked before anything
     // reaches the port deployment.json names (fix-pilot, review-tools M1).
     let d = xmr_lez_client::files::Deployment::load(&l.dep_dir()).map_err(|e| Fail::Error(e.to_string()))?;
+    require_abi(&d)?;
     l.check_deployment(&d)?;
     let c = connect(&l.dep_dir()).map_err(|e| Fail::Error(e.to_string()))?;
+    require_abi(&c.deployment)?;
     l.check_deployment(&c.deployment)?;
     let warnings = xmr_lez_client::modes::check_and_fix_tree(&l.secrets())
         .map_err(|e| Fail::Error(format!("{}: {e}", l.secrets().display())))?
@@ -138,25 +179,56 @@ pub fn admin_wallet(c: &Connection<HttpTransport>) -> Result<Wallet, Fail> {
     Ok(c.wallet(PathBuf::from(home)))
 }
 
+type Command = fn(&Args) -> Out;
+
+fn pause_app(a: &Args) -> Out {
+    admin::app_paused(a, true)
+}
+fn unpause_app(a: &Args) -> Out {
+    admin::app_paused(a, false)
+}
+fn consumer_pause(a: &Args) -> Out {
+    admin::consumer_paused(a, true)
+}
+fn consumer_unpause(a: &Args) -> Out {
+    admin::consumer_paused(a, false)
+}
+
+/// Every command. All but `init` (which creates the deployment) operate an
+/// existing one, so [`dispatch`] checks its ABI first.
+const COMMANDS: [(&str, Command); 15] = [
+    ("init", setup::init),
+    ("install-programs", setup::install_programs),
+    ("deploy", setup::deploy),
+    ("fund", setup::fund),
+    ("register-set", admin::register_set),
+    ("allow-set", admin::allow_set),
+    ("disallow-set", admin::disallow_set),
+    ("pause-app", pause_app),
+    ("unpause-app", unpause_app),
+    ("consumer-config", admin::consumer_config),
+    ("consumer-pause", consumer_pause),
+    ("consumer-unpause", consumer_unpause),
+    ("create-agreement", admin::create_agreement),
+    ("block-agreement", admin::block_agreement),
+    ("show", show::show),
+];
+
 fn dispatch(a: &Args) -> Out {
-    match a.command.as_str() {
-        "init" => setup::init(a),
-        "build-programs" => setup::build_programs(a),
-        "deploy" => setup::deploy(a),
-        "fund" => setup::fund(a),
-        "register-set" => admin::register_set(a),
-        "allow-set" => admin::allow_set(a),
-        "disallow-set" => admin::disallow_set(a),
-        "pause-app" => admin::app_paused(a, true),
-        "unpause-app" => admin::app_paused(a, false),
-        "consumer-config" => admin::consumer_config(a),
-        "consumer-pause" => admin::consumer_paused(a, true),
-        "consumer-unpause" => admin::consumer_paused(a, false),
-        "create-agreement" => admin::create_agreement(a),
-        "block-agreement" => admin::block_agreement(a),
-        "show" => show::show(a),
-        other => Err(Fail::usage(format!("unknown command {other:?}"))),
+    let Some((name, run)) = COMMANDS.iter().find(|(n, _)| *n == a.command) else {
+        if a.command == "build-programs" {
+            return Err(Fail::usage(
+                "build-programs is gone: ABI v2 guests are prebuilt and verified by install-programs --from DIR (design 2.3)",
+            ));
+        }
+        return Err(Fail::usage(format!("unknown command {:?}", a.command)));
+    };
+    if *name != "init" {
+        // RS M5: fail closed on anything but an ABI v2 deployment, before
+        // the command reaches its sequencer, wallets or files.
+        require_abi_of(a)?;
     }
+    run(a)
 }
 
 fn failure_json(command: &str, deployment: Option<&str>, f: &Fail) -> (Value, i32) {
@@ -223,4 +295,90 @@ fn main() {
     };
     println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()));
     std::process::exit(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xmr_lez_client::files::{Deployment, DEPLOYMENT_FORMAT};
+    use xmr_lez_client::wire::ids;
+
+    fn args(v: &[&str]) -> Args {
+        Args::parse(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    /// A complete-init throwaway deployment.json under `$TMPDIR` with `abi`.
+    fn on_disk(tag: &str, abi: Option<Value>) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("xmr-a01-main-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        xmr_lez_client::modes::create_private_dir(&dir).unwrap();
+        let root = dir.canonicalize().unwrap().join("lez");
+        let root_s = root.to_str().unwrap().to_owned();
+        let l = Layout::new(layout::alpha_dir(None), Some(&root_s), "t").unwrap();
+        let mut v = json!({
+            "format": DEPLOYMENT_FORMAT, "name": "t", "kind": "throwaway", "port": 18856,
+            "zone_id": "ab".repeat(32), "policy": "stage-a", "app_id": setup::DEFAULT_APP_ID, "lez_commit": setup::LEZ_COMMIT,
+            "block_interval": "2s", "sequencer_home": l.sequencer_home().display().to_string(), "bin_dir": "/nonexistent/bin",
+            "admin": {"account_id": ids::to_base58(&[0xAD; 32]), "initial_key": format!("00{}", "11".repeat(32))},
+            "relayer": {"account_id": ids::to_base58(&[0xBE; 32]), "initial_key": format!("00{}", "22".repeat(32))},
+            "init": {"complete": true, "at": "t"},
+        });
+        if let Some(abi) = abi {
+            v[PROGRAMS_ABI_KEY] = abi;
+        }
+        let d: Deployment = serde_json::from_value(v).unwrap();
+        xmr_lez_client::modes::create_private_dir(&l.dep_dir()).unwrap();
+        d.save(&l.dep_dir()).unwrap();
+        (dir, root_s)
+    }
+
+    /// RS M5: every command but init refuses a deployment without
+    /// `"programs_abi": "v2"` before it reaches anything (no sequencer runs
+    /// here: a command that got further would fail differently).
+    #[test]
+    fn every_command_but_init_refuses_a_deployment_without_abi_v2() {
+        assert_eq!(COMMANDS.len(), 15);
+        for abi in [None, Some(json!("v1")), Some(json!(2)), Some(json!(null))] {
+            let (dir, root) = on_disk("abi", abi.clone());
+            for (name, _) in COMMANDS.iter().filter(|(n, _)| *n != "init") {
+                match dispatch(&args(&[name, "--deployment", "t", "--root", &root])) {
+                    Err(Fail::Refused(r)) => {
+                        assert_eq!(r.name, "UnsupportedProgramsAbi", "{name} {abi:?}");
+                        let (v, status) = failure_json(name, Some("t"), &Fail::Refused(r));
+                        assert_eq!((status, v["stage"].as_str()), (2, Some("refused_locally")));
+                    }
+                    other => panic!("{name} {abi:?}: {other:?}"),
+                }
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // With v2 the gate passes, and the command goes on to its own checks
+        // (install-programs: its --from).
+        let (dir, root) = on_disk("v2", Some(json!("v2")));
+        match dispatch(&args(&["install-programs", "--deployment", "t", "--root", &root, "--from", "/nonexistent/programs"])) {
+            Err(Fail::Usage(why)) => assert!(why.contains("no MANIFEST.json"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        match dispatch(&args(&["deploy", "--deployment", "t", "--root", &root])) {
+            Err(Fail::Refused(r)) => assert_eq!(r.name, "ImmutableRequired"),
+            other => panic!("{other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// build-programs is gone; the usage names install-programs and no
+    /// build-programs line.
+    #[test]
+    fn build_programs_is_gone() {
+        match dispatch(&args(&["build-programs", "--deployment", "t"])) {
+            Err(Fail::Usage(why)) => assert!(why.contains("install-programs"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!USAGE.contains("build-programs") && USAGE.contains("install-programs --from DIR") && USAGE.contains("deploy          --immutable"));
+        assert!(USAGE.contains("app-dev|app-stagenet|throwaway") && USAGE.contains("--alpha DIR or $XMR_ALPHA_DIR"));
+        for (name, _) in COMMANDS {
+            assert!(USAGE.contains(name), "{name} is not in the usage");
+        }
+        assert!(matches!(dispatch(&args(&["nonsense"])), Err(Fail::Usage(_))));
+    }
 }

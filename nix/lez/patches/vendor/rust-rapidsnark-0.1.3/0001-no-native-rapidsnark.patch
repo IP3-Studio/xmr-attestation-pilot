@@ -1,0 +1,273 @@
+XMR attestation pilot, N06 (design R12, T5): no rapidsnark in sequencer_service.
+
+Applied by nix/lez.nix to the vendored rust-rapidsnark 0.1.3 (git rev
+e91187f8ccb5bbfc7bb00dac88169112428da78f, LEZ 3478211's Cargo.lock), with
+`patch -p1` inside the crate folder. It is not a LEZ source patch, so it lives
+outside the nix/lez/patches/*.patch glob.
+
+- build.rs links nothing: no librapidsnark, libfr, libfq or libgmp, and no
+  RAPIDSNARK_LIB_DIR or download. LEZ reaches this crate only through
+  logos-blockchain-circuits-prover (bedrock PoC/PoL proving), which the
+  in-process standalone sequencer never calls.
+- src/lib.rs: the five groth16_* FFI declarations become Rust stubs with the
+  same signatures. Each writes "rapidsnark is not linked in this build" into
+  the error buffer and returns an error code, so every public wrapper returns
+  Err instead of proving or verifying.
+
+diff -ru a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -1,123 +1,9 @@
+-use std::env;
+-use std::fs;
+-use std::path::Path;
+-use std::process::Command;
++// XMR attestation pilot (nix/lez.nix, design R12/T5): this build links no
++// native rapidsnark, ffiasm field library or GMP. The groth16_* entry points
++// in src/lib.rs are Rust stubs that return an error, so a proving or
++// verifying call fails cleanly. The in-process LEZ sequencer never proves.
+ 
+-const RAPIDSNARK_DOWNLOAD_SCRIPT: &str = include_str!("./download_rapidsnark.sh");
+-const RAPIDSNARK_LIB_DIR_ENV_VAR: &str = "RAPIDSNARK_LIB_DIR";
+-const RAPIDSNARK_VERSION_FILE: &str = "../RAPIDSNARK_VERSION";
+-
+ fn main() {
+-    let target = env::var("TARGET").unwrap();
+-    let out_dir = env::var("OUT_DIR").unwrap();
+-    let arch = target.split('-').next().unwrap();
+-
+     // See: https://github.com/zkmopro/chkstk_stub
+     chkstk_stub::build();
+-
+-    println!("cargo:rerun-if-changed={RAPIDSNARK_VERSION_FILE}");
+-    println!("cargo:rerun-if-env-changed={RAPIDSNARK_LIB_DIR_ENV_VAR}");
+-
+-    let rapidsnark_lib_dir = if let Ok(lib_dir) = env::var(RAPIDSNARK_LIB_DIR_ENV_VAR) {
+-        println!("cargo:warning=rapidsnark: using pre-supplied libs from {RAPIDSNARK_LIB_DIR_ENV_VAR}={lib_dir}");
+-        Path::new(&lib_dir).to_path_buf()
+-    } else {
+-        println!("cargo:warning=rapidsnark: {RAPIDSNARK_LIB_DIR_ENV_VAR} not set, downloading...");
+-        provide_rapidsnark(&out_dir, arch)
+-    }
+-    .canonicalize()
+-    .unwrap_or_else(|error| panic!("{RAPIDSNARK_LIB_DIR_ENV_VAR} is not a valid path: {error}"));
+-
+-    let compiler = cc::Build::new().get_compiler();
+-    let cpp_stdlib = if compiler.is_like_clang() {
+-        "c++"
+-    } else {
+-        "stdc++"
+-    };
+-
+-    println!(
+-        "cargo:rustc-link-search=native={}",
+-        rapidsnark_lib_dir.display()
+-    );
+-
+-    // The shared rapidsnark artifact is already linked with its fr/fq/gmp implementation.
+-    // Linking those helper libraries again is redundant and can accidentally pull static archives
+-    // into downstream binaries, exporting generic Fr_* / Fq_* symbols that collide with other
+-    // native ZK libraries.
+-    //
+-    // The static rapidsnark archive is different: it leaves Fr_*, Fq_*, and GMP symbols unresolved,
+-    // so static/mobile builds must link the helper archives.
+-    if is_static_rapidsnark() || is_mobile_target() {
+-        println!("cargo:rustc-link-lib=static=rapidsnark");
+-        println!("cargo:rustc-link-lib=static=fr");
+-        println!("cargo:rustc-link-lib=static=fq");
+-        println!("cargo:rustc-link-lib=static=gmp");
+-    } else {
+-        println!("cargo:rustc-link-lib=dylib=rapidsnark");
+-    }
+-
+-    println!("cargo:rustc-link-lib={cpp_stdlib}");
+-
+-    // Android bundles pthread into libc
+-    let thread_lib = if is_android_target() { "c" } else { "pthread" };
+-    println!("cargo:rustc-link-lib={thread_lib}");
+-}
+-
+-fn rapidsnark_version() -> String {
+-    let manifest_dir = env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
+-    let version_file = Path::new(&manifest_dir).join(RAPIDSNARK_VERSION_FILE);
+-    fs::read_to_string(&version_file)
+-        .unwrap_or_else(|e| panic!("Failed to read {}: {e}", version_file.display()))
+-        .trim()
+-        .to_string()
+-}
+-
+-fn provide_rapidsnark(out_dir: &str, arch: &str) -> std::path::PathBuf {
+-    let rapidsnark_path = Path::new(out_dir).join("rapidsnark");
+-    if !is_rapidsnark_downloaded(&rapidsnark_path, arch) {
+-        let version = rapidsnark_version();
+-        let rapidsnark_script_path = Path::new(out_dir).join("download_rapidsnark.sh");
+-        fs::write(&rapidsnark_script_path, RAPIDSNARK_DOWNLOAD_SCRIPT)
+-            .expect("Failed to write build script");
+-        let child_process = Command::new("sh")
+-            .arg(rapidsnark_script_path.to_str().unwrap())
+-            .env("RAPIDSNARK_VERSION", &version)
+-            .spawn();
+-        if let Err(e) = child_process {
+-            panic!("Failed to spawn rapidsnark download: {e}");
+-        }
+-        let status = child_process.unwrap().wait();
+-        if let Err(e) = status {
+-            panic!("Failed to wait for rapidsnark download: {e}");
+-        } else if !status.unwrap().success() {
+-            panic!("Failed to wait for rapidsnark download");
+-        }
+-    }
+-    rapidsnark_path.join(arch)
+-}
+-
+-/// Checks whether the arch-specific subdirectory exists, not just the parent directory.
+-///
+-/// The download script creates the parent via `mkdir -p` before fetching, so checking the parent
+-/// would silently skip re-downloads after a previously interrupted build.
+-///
+-/// The `arch` subdirectory (e.g. `x86_64/`) is itself unnecessary for isolation: `OUT_DIR` is
+-/// already scoped to the full target triple by Cargo. A cleaner future refactor (option B) would
+-/// have the script copy libs directly into `$OUT_DIR/rapidsnark/lib/` and sentinel on the presence
+-/// of `librapidsnark.a` — eliminating the extra directory level.
+-fn is_rapidsnark_downloaded(rapidsnark_path: &Path, arch: &str) -> bool {
+-    rapidsnark_path.join(arch).exists()
+-}
+-
+-fn is_static_rapidsnark() -> bool {
+-    env::var_os("CARGO_FEATURE_STATIC_RAPIDSNARK").is_some()
+-}
+-
+-fn is_mobile_target() -> bool {
+-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+-    target_os.contains("ios") || target_os.contains("android")
+-}
+-
+-fn is_android_target() -> bool {
+-    env::var("CARGO_CFG_TARGET_OS").unwrap().contains("android")
+ }
+diff -ru a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -37,49 +37,83 @@
+ const PROVER_OK: i32 = 0;
+ const PROVER_ERROR_SHORT_BUFFER: i32 = 2;
+ 
+-extern "C" {
+-    pub fn groth16_public_size_for_zkey_buf(
+-        zkey_buffer: *const c_void,
+-        zkey_size: c_ulonglong,
+-        public_size: *mut c_ulonglong,
+-        error_msg: *mut c_char,
+-        error_msg_maxsize: c_ulonglong,
+-    ) -> i32;
++// XMR attestation pilot (nix/lez.nix, design R12/T5): rapidsnark is not
++// linked. These Rust stubs keep the C signatures; each writes a message into
++// the error buffer and returns an error code, so every wrapper below returns
++// Err. They never touch the zkey, witness or proof buffers.
++const NOT_LINKED: &[u8] = b"rapidsnark is not linked in this build\0";
++const PROVER_ERROR: i32 = 1;
++const VERIFIER_ERROR: i32 = 2;
+ 
+-    pub fn groth16_proof_size(proof_size: *mut c_ulonglong);
++unsafe fn write_not_linked(error_msg: *mut c_char, error_msg_maxsize: u64) {
++    if error_msg.is_null() || error_msg_maxsize == 0 {
++        return;
++    }
++    let n = core::cmp::min(NOT_LINKED.len() as u64, error_msg_maxsize) as usize;
++    core::ptr::copy_nonoverlapping(NOT_LINKED.as_ptr() as *const c_char, error_msg, n);
++    *error_msg.add(n - 1) = 0;
++}
+ 
+-    pub fn groth16_prover(
+-        zkey_buffer: *const c_void,
+-        zkey_size: c_ulonglong,
+-        wtns_buffer: *const c_void,
+-        wtns_size: c_ulonglong,
+-        proof_buffer: *mut c_char,
+-        proof_size: *mut c_ulonglong,
+-        public_buffer: *mut c_char,
+-        public_size: *mut c_ulonglong,
+-        error_msg: *mut c_char,
+-        error_msg_maxsize: c_ulonglong,
+-    ) -> i32;
++pub unsafe fn groth16_public_size_for_zkey_buf(
++    _zkey_buffer: *const c_void,
++    _zkey_size: c_ulonglong,
++    public_size: *mut c_ulonglong,
++    error_msg: *mut c_char,
++    error_msg_maxsize: c_ulonglong,
++) -> i32 {
++    if !public_size.is_null() {
++        *public_size = 0;
++    }
++    write_not_linked(error_msg, error_msg_maxsize as u64);
++    PROVER_ERROR
++}
+ 
+-    pub fn groth16_prover_zkey_file(
+-        zkey_file_path: *const std::os::raw::c_char,
+-        wtns_buffer: *const std::os::raw::c_void,
+-        wtns_size: c_ulonglong,
+-        proof_buffer: *mut std::os::raw::c_char,
+-        proof_size: *mut c_ulonglong,
+-        public_buffer: *mut std::os::raw::c_char,
+-        public_size: *mut c_ulonglong,
+-        error_msg: *mut std::os::raw::c_char,
+-        error_msg_maxsize: c_ulonglong,
+-    ) -> i32;
++pub unsafe fn groth16_proof_size(proof_size: *mut c_ulonglong) {
++    if !proof_size.is_null() {
++        *proof_size = 0;
++    }
++}
+ 
+-    pub fn groth16_verify(
+-        proof: *const std::os::raw::c_char,
+-        inputs: *const std::os::raw::c_char,
+-        verification_key: *const std::os::raw::c_char,
+-        error_msg: *mut std::os::raw::c_char,
+-        error_msg_maxsize: std::ffi::c_ulong,
+-    ) -> i32;
++pub unsafe fn groth16_prover(
++    _zkey_buffer: *const c_void,
++    _zkey_size: c_ulonglong,
++    _wtns_buffer: *const c_void,
++    _wtns_size: c_ulonglong,
++    _proof_buffer: *mut c_char,
++    _proof_size: *mut c_ulonglong,
++    _public_buffer: *mut c_char,
++    _public_size: *mut c_ulonglong,
++    error_msg: *mut c_char,
++    error_msg_maxsize: c_ulonglong,
++) -> i32 {
++    write_not_linked(error_msg, error_msg_maxsize as u64);
++    PROVER_ERROR
++}
++
++pub unsafe fn groth16_prover_zkey_file(
++    _zkey_file_path: *const std::os::raw::c_char,
++    _wtns_buffer: *const std::os::raw::c_void,
++    _wtns_size: c_ulonglong,
++    _proof_buffer: *mut std::os::raw::c_char,
++    _proof_size: *mut c_ulonglong,
++    _public_buffer: *mut std::os::raw::c_char,
++    _public_size: *mut c_ulonglong,
++    error_msg: *mut std::os::raw::c_char,
++    error_msg_maxsize: c_ulonglong,
++) -> i32 {
++    write_not_linked(error_msg, error_msg_maxsize as u64);
++    PROVER_ERROR
++}
++
++pub unsafe fn groth16_verify(
++    _proof: *const std::os::raw::c_char,
++    _inputs: *const std::os::raw::c_char,
++    _verification_key: *const std::os::raw::c_char,
++    error_msg: *mut std::os::raw::c_char,
++    error_msg_maxsize: std::ffi::c_ulong,
++) -> i32 {
++    write_not_linked(error_msg, error_msg_maxsize as u64);
++    VERIFIER_ERROR
+ }
+ 
+ use num_traits::ops::bytes::ToBytes;

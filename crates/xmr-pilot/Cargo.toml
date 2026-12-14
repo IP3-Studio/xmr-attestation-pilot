@@ -14,6 +14,10 @@ xmr-pilot-json = { path = "../xmr-pilot-json" }
 # readback and identity checks of spec/LEZ-PROGRAMS-v1-alpha.md 8.4. A
 # workspace member; it adds no external crate.
 xmr-lez-client = { path = "../xmr-lez-client" }
+# Starting, stopping and asking the install's own LEZ sequencers without
+# Python (phase G design 3.6, D11; X02). A workspace member; it adds no
+# external crate.
+xmr-lez-standalone = { path = "../xmr-lez-standalone" }
 serde_json = "1"
 # Observer APIs over TLS pinned to each observer's certificate, and the dev
 # daemon's loopback RPC, as the coordinator reaches them.

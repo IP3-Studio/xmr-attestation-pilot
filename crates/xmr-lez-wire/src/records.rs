@@ -20,10 +20,13 @@ pub const TAG_APP: u8 = 0x02;
 pub const TAG_VP_PENDING: u8 = 0x10;
 pub const TAG_VP: u8 = 0x11;
 pub const TAG_OUT: u8 = 0x12;
-pub const TAG_CFG: u8 = 0x20;
+/// v2 (B1): `CFG` carries `attest_program`. v1's `CFG` was 0x20; that tag is
+/// retired, so a v1 record never decodes as a v2 one (`BadTag`).
+pub const TAG_CFG: u8 = 0x27;
 pub const TAG_AGR_PENDING: u8 = 0x21;
 pub const TAG_AGR: u8 = 0x22;
-pub const TAG_USED_PENDING: u8 = 0x23;
+/// v2 (B1): `USED-pending` carries `attest_program`. v1's was 0x23, retired.
+pub const TAG_USED_PENDING: u8 = 0x28;
 pub const TAG_USED: u8 = 0x24;
 pub const TAG_ACT: u8 = 0x25;
 pub const TAG_USED_BLOCKED: u8 = 0x26;
@@ -177,8 +180,10 @@ impl Record for OutRecord {
     const TAG: u8 = TAG_OUT;
 }
 
-/// `CFG (0x20) { tag, app_id, paused, min_threshold, max_amount_atomic,
-/// allowed_sets: Vec<[u8;32]> }`, 1 to 4 sets.
+/// `CFG (0x27) { tag, app_id, paused, min_threshold, max_amount_atomic,
+/// allowed_sets: Vec<[u8;32]>, attest_program: [u8;32] }`, 1 to 4 sets.
+/// `attest_program` is P's program id, written by the first `SetConfig` for
+/// the app and fixed after that (B1).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct CfgRecord {
     pub app_id: String,
@@ -186,6 +191,7 @@ pub struct CfgRecord {
     pub min_threshold: u8,
     pub max_amount_atomic: u64,
     pub allowed_sets: Vec<[u8; 32]>,
+    pub attest_program: [u8; 32],
 }
 
 impl Record for CfgRecord {
@@ -238,9 +244,11 @@ impl Record for AgrRecord {
     }
 }
 
-/// `USED-pending (0x23) { tag, stage (1 config, 2 agreement, 3 publication,
+/// `USED-pending (0x28) { tag, stage (1 config, 2 agreement, 3 publication,
 /// 4 clock), statement: Vec<u8>, statement_hash, action_reference,
-/// min_threshold, created_at_lez_height, beneficiary }`.
+/// min_threshold, created_at_lez_height, beneficiary, attest_program }`.
+/// `attest_program` is the P named in `Consume`, checked against
+/// `CFG.attest_program` at stage 1 and against P's reply sender (B1).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct UsedPending {
     pub stage: u8,
@@ -250,6 +258,7 @@ pub struct UsedPending {
     pub min_threshold: u8,
     pub created_at_lez_height: u64,
     pub beneficiary: [u8; 32],
+    pub attest_program: [u8; 32],
 }
 
 impl Record for UsedPending {

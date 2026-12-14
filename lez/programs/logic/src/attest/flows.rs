@@ -42,7 +42,7 @@ fn chain() -> Sim {
 // ------------------------------------------------------- transactions (3.4)
 
 fn register_tx(registry: &[u8], set_id: &[u8; 32]) -> Tx {
-    Tx::root_pda(&P, &set_seed(set_id), AttestMsg::RegisterSet { registry: registry.to_vec() }.encode()).admin(&ADMIN, &P)
+    Tx::root_pda(&P, &set_seed(set_id), AttestMsg::RegisterSet { registry: registry.to_vec() }.encode()).admin(&P, &P)
 }
 
 fn register(reg: &Registry) -> Tx {
@@ -52,16 +52,16 @@ fn register(reg: &Registry) -> Tx {
 fn allow(app_id: &str, set_id: &[u8; 32]) -> Tx {
     Tx::root_pda(&P, &set_seed(set_id), AttestMsg::AllowSet { app_id: app_id.to_string(), observer_set_id: *set_id }.encode())
         .pda(&P, &app_seed(app_id))
-        .admin(&ADMIN, &P)
+        .admin(&P, &P)
 }
 
 fn disallow(app_id: &str, set_id: &[u8; 32]) -> Tx {
     Tx::root_pda(&P, &app_seed(app_id), AttestMsg::DisallowSet { app_id: app_id.to_string(), observer_set_id: *set_id }.encode())
-        .admin(&ADMIN, &P)
+        .admin(&P, &P)
 }
 
 fn pause(app_id: &str, paused: bool) -> Tx {
-    Tx::root_pda(&P, &app_seed(app_id), AttestMsg::SetAppPaused { app_id: app_id.to_string(), paused }.encode()).admin(&ADMIN, &P)
+    Tx::root_pda(&P, &app_seed(app_id), AttestMsg::SetAppPaused { app_id: app_id.to_string(), paused }.encode()).admin(&P, &P)
 }
 
 /// `Publish` as the relayer sends it: root `pda:<vp_seed>`, actors
@@ -417,7 +417,7 @@ fn malformed_and_misdirected_publications() {
     let verified = AttestMsg::Verified { observer_set_id: reg.observer_set_id(), statement_hash: hash, threshold: 3, approval_count: 3 };
     assert_eq!(refuse(&mut sim, &at_vp(verified.encode()), ExitCode::BadSender, 0), 0);
     let add = AttestMsg::AddSet { app_id: APP_ID.to_string(), observer_set_id: reg.observer_set_id(), registry: reg.encode() };
-    assert_eq!(refuse(&mut sim, &Tx::root_pda(&P, &app_seed(APP_ID), add.encode()).admin(&ADMIN, &P), ExitCode::BadSender, 0), 0);
+    assert_eq!(refuse(&mut sim, &Tx::root_pda(&P, &app_seed(APP_ID), add.encode()).admin(&P, &P), ExitCode::BadSender, 0), 0);
     // ATT-014: a 3 KB message.
     let mut big = AttestMsg::Publish { statement: bytes.clone(), approvals: fixture::approvals(&[1, 2, 3], &hash) }.encode();
     big.resize(3_000, 0);
@@ -517,6 +517,9 @@ fn register_set_and_its_refusals() {
     assert_eq!(refuse(&mut sim, &unsigned, ExitCode::NotAdmin, 0), 0);
     let relayer = unsigned.clone().signer(Actor::new(AccountId::new(RELAYER), AccountId::new(P)));
     assert_eq!(refuse(&mut sim, &relayer, ExitCode::NotAdmin, 0), 0);
+    // ABI v2 (A1): the deployment's admin account (v1's admin) is refused;
+    // only P's own header signs as admin.
+    assert_eq!(refuse(&mut sim, &unsigned.clone().admin(&ADMIN, &P), ExitCode::NotAdmin, 0), 0);
     // Malformed registry; the wrong SET account.
     let bytes = reg.encode();
     assert_eq!(refuse(&mut sim, &register_tx(&bytes[..bytes.len() - 1], &id), ExitCode::Truncated, 0), 0);
@@ -554,7 +557,7 @@ fn allow_set_and_its_refusals() {
     // The wrong SET account (root at another set's account).
     let wrong = Tx::root_pda(&P, &set_seed(&[9; 32]), AttestMsg::AllowSet { app_id: APP_ID.to_string(), observer_set_id: id }.encode())
         .pda(&P, &app_seed(APP_ID))
-        .admin(&ADMIN, &P);
+        .admin(&P, &P);
     assert_eq!(refuse(&mut sim, &wrong, ExitCode::BadAccount, 0), 0);
     // Allowed: two deliveries; APP created unpaused with the registry copy.
     let r = accept(&mut sim, &allow(APP_ID, &id));
@@ -597,9 +600,9 @@ fn disallow_and_pause_and_their_refusals() {
     // Bad app ids; the wrong APP account.
     assert_eq!(refuse(&mut sim, &disallow("", &id), ExitCode::BadAppIdLength, 0), 0);
     assert_eq!(refuse(&mut sim, &pause("x y", true), ExitCode::BadAppIdChars, 0), 0);
-    let wrong = Tx::root_pda(&P, &app_seed("other-app"), AttestMsg::SetAppPaused { app_id: APP_ID.to_string(), paused: true }.encode()).admin(&ADMIN, &P);
+    let wrong = Tx::root_pda(&P, &app_seed("other-app"), AttestMsg::SetAppPaused { app_id: APP_ID.to_string(), paused: true }.encode()).admin(&P, &P);
     assert_eq!(refuse(&mut sim, &wrong, ExitCode::BadAccount, 0), 0);
-    let wrong = Tx::root_pda(&P, &app_seed("other-app"), AttestMsg::DisallowSet { app_id: APP_ID.to_string(), observer_set_id: id }.encode()).admin(&ADMIN, &P);
+    let wrong = Tx::root_pda(&P, &app_seed("other-app"), AttestMsg::DisallowSet { app_id: APP_ID.to_string(), observer_set_id: id }.encode()).admin(&P, &P);
     assert_eq!(refuse(&mut sim, &wrong, ExitCode::BadAccount, 0), 0);
     // ADM-3: an unchanged pause; a set not listed.
     assert_eq!(refuse(&mut sim, &pause(APP_ID, false), ExitCode::NoChange, 0), 0);
@@ -760,7 +763,12 @@ fn no_panics_on_random_and_mutated_inputs() {
             app_rec.encode(),
             AppRecord { paused: true, ..app_rec.clone() }.encode(),
         ],
-        grants: vec![Actor::new(AccountId::new(ADMIN), AccountId::new(P)), Actor::new(AccountId::new(ADMIN), AccountId::new([0x43; 32]))],
+        // P's header (the v2 admin), v1's admin under P, and another program's header.
+        grants: vec![
+            Actor::new(AccountId::new(P), AccountId::new(P)),
+            Actor::new(AccountId::new(ADMIN), AccountId::new(P)),
+            Actor::new(AccountId::new([0x43; 32]), AccountId::new([0x43; 32])),
+        ],
     };
     let handler = |input: &ReceiveInput| handle(input, &params());
     for seed in [0x5EED_0001_u64, 0x5EED_0002, 0x5EED_0003] {
@@ -794,17 +802,25 @@ fn the_consumer_consumes_what_this_p_published() {
 
     const C: [u8; 32] = [0x43; 32];
     const BENEFICIARY: [u8; 32] = [0xBE; 32];
-    let c_params = common::ConsumerParams { admin: ADMIN, attest_program: P, policy: xmr_attest_protocol::Policy::StageA };
+    let c_params = common::ConsumerParams { policy: xmr_attest_protocol::Policy::StageA };
     let (mut sim, reg) = ready();
     sim.add_program(C, move |input| crate::consumer::handle(input, &c_params));
     let s = statement(1, &reg, 1_000);
     let bytes = s.encode().unwrap();
     let hash = xmr_attest_protocol::statement_hash(&bytes);
     let action = action_reference(&s.agreement_id);
-    let c_admin = |tx: Tx| tx.admin(&ADMIN, &C);
+    // C's admin is C's own header (A1).
+    let c_admin = |tx: Tx| tx.admin(&C, &C);
     // Configure, open, and create the agreement before publication (C19).
     sim.set_clock(10);
-    let set_config = ConsumerMsg::SetConfig { app_id: APP_ID.to_string(), min_threshold: 3, max_amount_atomic: 10_000_000_000_000, allowed_sets: vec![reg.observer_set_id()] };
+    // B1: the first SetConfig binds the app to this P.
+    let set_config = ConsumerMsg::SetConfig {
+        app_id: APP_ID.to_string(),
+        min_threshold: 3,
+        max_amount_atomic: 10_000_000_000_000,
+        allowed_sets: vec![reg.observer_set_id()],
+        attest_program: P,
+    };
     sim.execute(&c_admin(Tx::root_pda(&C, &cfg_seed(APP_ID), set_config.encode()))).unwrap();
     sim.execute(&c_admin(Tx::root_pda(&C, &cfg_seed(APP_ID), ConsumerMsg::SetPaused { app_id: APP_ID.to_string(), paused: false }.encode()))).unwrap();
     let create = ConsumerMsg::CreateAgreement {
@@ -827,7 +843,8 @@ fn the_consumer_consumes_what_this_p_published() {
     // Consume: root pda:<used_seed>; pda:<cfg_seed>, pda:<agr_seed>,
     // pda:<P>/<vp_seed>@<P>, pda:<act_seed>, the clock (design 3.4).
     sim.set_clock(30);
-    let consume = Tx::root_pda(&C, &used_seed(APP_ID, &s.agreement_id), ConsumerMsg::Consume { statement: bytes.clone(), action_reference: action }.encode())
+    let consume_msg = ConsumerMsg::Consume { statement: bytes.clone(), action_reference: action, attest_program: P };
+    let consume = Tx::root_pda(&C, &used_seed(APP_ID, &s.agreement_id), consume_msg.encode())
         .pda(&C, &cfg_seed(APP_ID))
         .pda(&C, &agr_seed(APP_ID, &s.agreement_id))
         .pda(&P, &vp_seed(APP_ID, &s.agreement_id))

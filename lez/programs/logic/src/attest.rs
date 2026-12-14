@@ -91,11 +91,11 @@ fn on_message(input: &ReceiveInput, params: &AttestParams, message: AttestMsg) -
             verify(input, &app_id, &agreement_id, observer_set_id, statement_hash, &approvals)
         }
         AttestMsg::Verified { .. } => stray_verified(input),
-        AttestMsg::RegisterSet { registry } => register_set(input, params, registry),
-        AttestMsg::AllowSet { app_id, observer_set_id } => allow_set(input, params, app_id, observer_set_id),
+        AttestMsg::RegisterSet { registry } => register_set(input, registry),
+        AttestMsg::AllowSet { app_id, observer_set_id } => allow_set(input, app_id, observer_set_id),
         AttestMsg::AddSet { app_id, observer_set_id, registry } => add_set(input, app_id, observer_set_id, registry),
-        AttestMsg::DisallowSet { app_id, observer_set_id } => disallow_set(input, params, &app_id, &observer_set_id),
-        AttestMsg::SetAppPaused { app_id, paused } => set_app_paused(input, params, &app_id, paused),
+        AttestMsg::DisallowSet { app_id, observer_set_id } => disallow_set(input, &app_id, &observer_set_id),
+        AttestMsg::SetAppPaused { app_id, paused } => set_app_paused(input, &app_id, paused),
     }
 }
 
@@ -285,11 +285,14 @@ fn verify(
 }
 
 // --------------------------------------------------------- admin (4.4)
+//
+// Step 1 of each is the admin check of ABI v2 (A1): a root call holding the
+// grant of P's own header account, `<P>@<P>:sign` ([`common::require_admin`]).
 
 /// `RegisterSet { registry }`, root at `SET` (design 4.4 steps 1-6).
-fn register_set(input: &ReceiveInput, params: &AttestParams, registry_bytes: Vec<u8>) -> Outcome {
+fn register_set(input: &ReceiveInput, registry_bytes: Vec<u8>) -> Outcome {
     // 1. Admin.
-    common::require_admin(input, &params.admin)?;
+    common::require_admin(input)?;
     // 2. The registry decodes (codes 10, 11, 26-33). Decoding is canonical,
     // so the bytes stored are the bytes the set id hashes.
     let registry = common::decode_registry(&registry_bytes)?;
@@ -308,9 +311,9 @@ fn register_set(input: &ReceiveInput, params: &AttestParams, registry_bytes: Vec
 }
 
 /// `AllowSet { app_id, observer_set_id }`, root at `SET` (design 4.4 steps 1-5).
-fn allow_set(input: &ReceiveInput, params: &AttestParams, app_id: String, observer_set_id: [u8; 32]) -> Outcome {
+fn allow_set(input: &ReceiveInput, app_id: String, observer_set_id: [u8; 32]) -> Outcome {
     // 1. Admin.
-    common::require_admin(input, &params.admin)?;
+    common::require_admin(input)?;
     // 2. The statement's app_id rules.
     common::check_app_id(&app_id)?;
     // 3. The receiver is the set's account.
@@ -347,8 +350,8 @@ fn add_set(input: &ReceiveInput, app_id: String, observer_set_id: [u8; 32], regi
 }
 
 /// `DisallowSet { app_id, observer_set_id }`, root at `APP` (design 4.4).
-fn disallow_set(input: &ReceiveInput, params: &AttestParams, app_id: &str, observer_set_id: &[u8; 32]) -> Outcome {
-    common::require_admin(input, &params.admin)?;
+fn disallow_set(input: &ReceiveInput, app_id: &str, observer_set_id: &[u8; 32]) -> Outcome {
+    common::require_admin(input)?;
     common::check_app_id(app_id)?;
     common::require_receiver(input, &app_seed(app_id))?;
     let mut app: AppRecord = common::load_required(input, ExitCode::UnknownApp)?;
@@ -361,8 +364,8 @@ fn disallow_set(input: &ReceiveInput, params: &AttestParams, app_id: &str, obser
 }
 
 /// `SetAppPaused { app_id, paused }`, root at `APP` (design 4.4).
-fn set_app_paused(input: &ReceiveInput, params: &AttestParams, app_id: &str, paused: bool) -> Outcome {
-    common::require_admin(input, &params.admin)?;
+fn set_app_paused(input: &ReceiveInput, app_id: &str, paused: bool) -> Outcome {
+    common::require_admin(input)?;
     common::check_app_id(app_id)?;
     common::require_receiver(input, &app_seed(app_id))?;
     let mut app: AppRecord = common::load_required(input, ExitCode::UnknownApp)?;

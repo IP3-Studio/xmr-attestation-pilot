@@ -1031,6 +1031,7 @@ dependencies = [
  "ureq",
  "xmr-attest-protocol",
  "xmr-lez-client",
+ "xmr-lez-standalone",
  "xmr-lez-wire",
  "xmr-pilot-json",
 ]
@@ -1061,6 +1062,14 @@ dependencies = [
  "xmr-lez-client",
  "xmr-lez-wire",
  "xmr-pilot-json",
+]
+
+[[package]]
+name = "xmr-lez-standalone"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sha2",
 ]
 
 [[package]]
@@ -1121,6 +1130,7 @@ dependencies = [
  "ureq",
  "xmr-attest-protocol",
  "xmr-lez-client",
+ "xmr-lez-standalone",
  "xmr-monero",
  "xmr-pilot-json",
  "zeroize",

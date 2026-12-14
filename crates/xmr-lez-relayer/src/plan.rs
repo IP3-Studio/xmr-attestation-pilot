@@ -211,7 +211,7 @@ pub fn plan_consume<T: Transport, W: WalletExec>(env: &Env<'_, T, W>, path: &Pat
     });
     let action = match read {
         Ok(Consistent::Ok { value: (cfg, agr_rec, vp), .. }) => {
-            match check_records(st, &pkg.statement_hash, cfg.as_ref(), agr_rec.as_ref(), vp.as_ref(), requested) {
+            match check_records(st, &pkg.statement_hash, &ids_.programs.attest, cfg.as_ref(), agr_rec.as_ref(), vp.as_ref(), requested) {
                 Ok(a) => {
                     prechecks.push(check("records", true, Value::Null));
                     Some(a)
@@ -314,7 +314,7 @@ mod tests {
         let bytes = xmr_attest_protocol::hex::decode(r.json["message_hex"].as_str().unwrap()).unwrap();
         assert_eq!(
             ConsumerMsg::decode(&bytes).unwrap(),
-            ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: [5; 32] }
+            ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: [5; 32], attest_program: testkit::P }
         );
         assert_eq!(r.json["actors"][2]["owner"], ids::to_base58(&testkit::P));
         assert!(w.wallet.runs().is_empty());

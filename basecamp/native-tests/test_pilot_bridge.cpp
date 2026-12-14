@@ -3,13 +3,17 @@
 // check, restart with backoff, the reply timeout, the children event and the
 // shutdown kill, the curated environment and the redaction of what is logged.
 //
-// Each test runs the fake in its own scratch root (data/, alpha/, home/, tmp/)
-// under $TMPDIR, with a short tick, and checks afterwards that no process it
-// started is left.
+// Each test runs the fake in its own scratch root (data/, plugin/, home/,
+// tmp/) under $TMPDIR, with a short tick, and checks afterwards that no
+// process it started is left. plugin/ stands for the installed package's
+// folder (modulePath(), design phase G, D10): its xmr-pilot is a small script
+// that records its arguments and runs the fake, so the default lookup is the
+// one under test, with no XMR_* override.
 
 #include "pilot_bridge.h"
 #include "pilot_protocol.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -88,6 +92,37 @@ QJsonValue readJson(const QString& path)
     return doc.isArray() && !doc.array().isEmpty() ? doc.array().at(0) : QJsonValue();
 }
 
+// Whether the fake pilot takes PILOT_CLI's --resources itself. Until it does
+// (it is the view task's to change), the stand-in below turns --resources
+// into the fake's --alpha.
+bool fakeTakesResources()
+{
+    QFile f(fakePilot());
+    return f.open(QIODevice::ReadOnly) && f.readAll().contains("--resources");
+}
+
+// The package's xmr-pilot for these tests: writes its arguments, one per
+// line, to <data>/pilot-argv, then runs the fake in its place (same pid).
+bool writePackagePilot(const QString& path)
+{
+    const QString fake = fakePilot();
+    if (fake.contains(QLatin1Char('\'')))
+        return false;
+    QByteArray script = "#!/bin/sh\n"
+                        "printf '%s\\n' \"$@\" > \"$3/pilot-argv\"\n";
+    if (fakeTakesResources()) {
+        script += "exec '" + QFile::encodeName(fake) + "' \"$@\"\n";
+    } else {
+        script += "[ $# -eq 5 ] && [ \"$1 $2 $4\" = 'serve --data --resources' ] || { echo 'unexpected arguments' >&2; exit 64; }\n"
+                  "exec '" + QFile::encodeName(fake) + "' serve --data \"$3\" --alpha \"$5\"\n";
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(script) != script.size())
+        return false;
+    f.close();
+    return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+
 } // namespace
 
 class TestPilotBridge : public QObject
@@ -100,6 +135,7 @@ class TestPilotBridge : public QObject
 
     QString data() const { return m_rootPath + "/data"; }
     QString home() const { return m_rootPath + "/home"; }
+    QString plugin() const { return m_rootPath + "/plugin"; }
 
     // The fake with the given knobs, through the backend's own curation: the
     // test environment also carries variables the backend must drop.
@@ -119,13 +155,10 @@ class TestPilotBridge : public QObject
         for (auto it = knobs.begin(); it != knobs.end(); ++it)
             from.insert(it.key(), it.value());
 
-        QProcessEnvironment lookup;
-        lookup.insert("XMR_PILOT_BIN", fakePilot());
-        lookup.insert("XMR_ALPHA_DIR", m_rootPath + "/alpha");
-
+        // No XMR_* override: the package's own pilot in plugin/.
         PilotBridge::Options o;
         o.dataDir = data();
-        o.paths = resolvePilotPaths(lookup, home());
+        o.paths = resolvePilotPaths(QProcessEnvironment(), home(), plugin());
         o.environment = curatedEnvironment(from);
         o.homeDir = home();
         o.helloTimeoutMs = 10000;
@@ -177,8 +210,9 @@ private Q_SLOTS:
         QVERIFY(m_root->isValid());
         // Canonical: the fake reports getcwd(), which resolves /var to /private/var.
         m_rootPath = QFileInfo(m_root->path()).canonicalFilePath();
-        for (const char* sub : { "home", "alpha", "tmp" })
+        for (const char* sub : { "home", "plugin", "tmp" })
             QVERIFY(QDir().mkpath(m_rootPath + "/" + sub));
+        QVERIFY(writePackagePilot(plugin() + "/xmr-pilot"));
         m_pids.clear();
         QMutexLocker lock(&g_logMutex);
         g_log.clear();
@@ -225,10 +259,16 @@ private Q_SLOTS:
 
         // How the pilot was started: argv, working folder, its own session and
         // group, and only the allowed environment.
+        // PILOT_CLI: serve --data <data> --resources <plugin folder>, as the
+        // package's xmr-pilot received them (design phase G, D10).
+        QFile argvFile(data() + "/pilot-argv");
+        QVERIFY(argvFile.open(QIODevice::ReadOnly));
+        QCOMPARE(QString::fromUtf8(argvFile.readAll()).split('\n', Qt::SkipEmptyParts),
+                 (QStringList { "serve", "--data", data(), "--resources", plugin() }));
         const QJsonObject dump = readJson(data() + "/fake-dump.json").toObject();
         QVERIFY2(!dump.isEmpty(), "no fake-dump.json");
         QCOMPARE(dump.value("argv").toArray(),
-                 (QJsonArray { "serve", "--data", data(), "--alpha", m_rootPath + "/alpha" }));
+                 (QJsonArray { "serve", "--data", data(), fakeTakesResources() ? "--resources" : "--alpha", plugin() }));
         QCOMPARE(QFileInfo(dump.value("cwd").toString()).canonicalFilePath(), data());
         const qint64 pid = dump.value("pid").toInteger();
         QCOMPARE(dump.value("sid").toInteger(), pid);
@@ -275,16 +315,19 @@ private Q_SLOTS:
         QProcessEnvironment lookup;
         lookup.insert("XMR_PILOT_BIN", silent);
         auto o = options({});
-        o.paths = resolvePilotPaths(lookup, home());
-        o.helloTimeoutMs = 600;
+        o.paths = resolvePilotPaths(lookup, home(), plugin());
+        // 1.5 s, not less: the silent pilot must have written its pid before
+        // the hello timeout kills it, also on a loaded machine (U02 saw a
+        // 0.6 s timeout lose that race once while other builds ran).
+        o.helloTimeoutMs = 1500;
         o.restartBaseMs = 400;
         o.shutdownGraceMs = 1000;   // it ignores shutdown, too
         PilotBridge bridge(o);
         QElapsedTimer t;
         t.start();
         bridge.start();
-        QTRY_VERIFY_WITH_TIMEOUT(bridge.error().contains("did not say hello within 0.6 s. Restarting in 0.4 s."), 10000);
-        QVERIFY2(t.elapsed() >= 560, qPrintable(QString::number(t.elapsed())));
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.error().contains("did not say hello within 1.5 s. Restarting in 0.4 s."), 10000);
+        QVERIFY2(t.elapsed() >= 1460, qPrintable(QString::number(t.elapsed())));
         QVERIFY(!bridge.isRunning());
         // The silent pilot was killed, and started again after the delay.
         auto startPids = [&] {
@@ -314,6 +357,10 @@ private Q_SLOTS:
         PilotBridge bridge(options({ { "XMR_FAKE_PROTOCOL", "1" } }));
         bridge.start();
         QTRY_VERIFY_WITH_TIMEOUT(bridge.error().contains("speaks protocol 1 and this app speaks protocol 2"), 10000);
+        // VR2-5: advice that fits an installed app; no alpha folder.
+        QVERIFY2(bridge.error().contains("Reinstall XMR Attestation (Alpha); in a developer checkout, rebuild xmr-pilot and this app together."),
+                 qPrintable(bridge.error()));
+        QVERIFY(!bridge.error().contains("alpha folder"));
         QVERIFY(!bridge.isRunning());
         QVERIFY(bridge.stateJson().isEmpty());
         QCOMPARE(countLog("said hello: protocol 1"), 1);
@@ -337,6 +384,8 @@ private Q_SLOTS:
         PilotBridge bridge(options({ { "XMR_FAKE_FIRST_LINE", "garbage" } }));
         bridge.start();
         QTRY_VERIFY_WITH_TIMEOUT(bridge.error().contains("did not start with its hello line"), 10000);
+        QVERIFY2(bridge.error().contains("Reinstall XMR Attestation (Alpha); in a developer checkout"), qPrintable(bridge.error()));
+        QVERIFY(!bridge.error().contains("alpha folder"));
         QVERIFY(!bridge.isRunning());
         QCOMPARE(countLog("ignored a line that is not a JSON object from xmr-pilot"), 1);
         QCOMPARE(countLog("this is not json"), 0);   // never the line itself
@@ -421,7 +470,7 @@ private Q_SLOTS:
         QProcessEnvironment lookup;
         lookup.insert("XMR_PILOT_BIN", home() + "/bin/xmr-pilot");
         auto o = options({});
-        o.paths = resolvePilotPaths(lookup, home());
+        o.paths = resolvePilotPaths(lookup, home(), plugin());
         PilotBridge bridge(o);
         bridge.start();
         QCOMPARE(bridge.error(), QStringLiteral("xmr-pilot was not found at ~/bin/xmr-pilot. Check XMR_PILOT_BIN. "
@@ -430,7 +479,28 @@ private Q_SLOTS:
         QTest::qWait(500);
         QVERIFY(!bridge.isRunning());
         QVERIFY(QDir().mkpath(home() + "/bin"));
-        QVERIFY(QFile::link(fakePilot(), home() + "/bin/xmr-pilot"));
+        // The package's stand-in: it speaks PILOT_CLI's --resources.
+        QVERIFY(QFile::link(plugin() + "/xmr-pilot", home() + "/bin/xmr-pilot"));
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        QVERIFY(bridge.error().isEmpty());
+        track(fakePid());
+        shutDown(bridge);
+    }
+
+    void missingPackagePilotNamesThePackage()
+    {
+        // The package's own xmr-pilot missing: the card names the package
+        // (design phase G, 3.2), and the pilot starts once it is back.
+        QVERIFY(QFile::remove(plugin() + "/xmr-pilot"));
+        PilotBridge bridge(options({}));
+        bridge.start();
+        QCOMPARE(bridge.error(), QStringLiteral("xmr-pilot is missing from the app's package, xmr_attestation_alpha. "
+                                                "Reinstall the xmr_attestation_alpha package from the catalogue in Basecamp. "
+                                                "The app checks again every few seconds."));
+        QVERIFY(!bridge.isRunning());
+        QTest::qWait(500);
+        QVERIFY(!bridge.isRunning());
+        QVERIFY(writePackagePilot(plugin() + "/xmr-pilot"));
         QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
         QVERIFY(bridge.error().isEmpty());
         track(fakePid());
@@ -539,6 +609,197 @@ private Q_SLOTS:
         shutDown(bridge);
     }
 
+    // ------------------------------------------- node certificates (R3-D3)
+    QJsonObject stateOf(const PilotBridge& bridge)
+    {
+        return QJsonDocument::fromJson(bridge.stateJson().toUtf8()).object();
+    }
+
+    static QString renewed(const char* node)
+    {
+        // The fake's new certificate for a node (xmr-pilot-fake new_certificate).
+        return QString::fromLatin1(QCryptographicHash::hash(QByteArray("fake renewed certificate ") + node,
+                                                            QCryptographicHash::Sha256).toHex());
+    }
+
+    void nodePinMismatchIsAskedAndAnsweredOnlyByTheUser()
+    {
+        // A stagenet start finds monerodevs-2 with a new certificate: the
+        // question reaches stateJson as node_pins; nothing is accepted by
+        // itself; only exactly the certificate shown is sent; the reply drops
+        // the question and says to start again; the next start runs.
+        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "monerodevs-2" } }));
+        QSignalSpy notices(&bridge, &PilotBridge::notice);
+        bridge.start();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        track(fakePid());
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.stateJson().isEmpty(), 10000);
+        QVERIFY(!stateOf(bridge).contains("node_pins"));
+        bridge.command("start");
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
+        const NodePin pin = bridge.nodePins().at(0);
+        QCOMPARE(pin.mode, QStringLiteral("stagenet"));
+        QCOMPARE(pin.node, QStringLiteral("monerodevs-2"));
+        QCOMPARE(pin.host, QStringLiteral("node2.monerodevs.org:38089"));
+        QCOMPARE(pin.expected, QStringLiteral("bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5"));
+        QCOMPARE(pin.got, renewed("monerodevs-2"));
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("error"), 5000);
+        QJsonArray inState = stateOf(bridge).value("node_pins").toArray();
+        QCOMPARE(inState.size(), 1);
+        QCOMPARE(inState.at(0).toObject().value("got").toString(), pin.got);
+        QCOMPARE(inState.at(0).toObject().value("host").toString(), pin.host);
+        // It stays through later states until answered.
+        bridge.command("status");
+        QTest::qWait(300);
+        QCOMPARE(stateOf(bridge).value("node_pins").toArray().size(), 1);
+        const QString accepted = data() + "/stagenet/node-pins-accepted.json";
+        QVERIFY(!QFile::exists(accepted));
+        // Not the certificate shown, or not a node shown: refused here, nothing sent.
+        int errors = 0;
+        for (const auto& [node, fp] : { std::pair<QString, QString> { "monerodevs-2", QString(64, 'a') },
+                                        { "kernal", pin.got }, { "Monerodevs-2", pin.got }, { "monerodevs-2", pin.got.toUpper() } }) {
+            const int before = notices.count();
+            bridge.acceptNodePin(node, fp);
+            QCOMPARE(notices.count(), before + 1);
+            QCOMPARE(notices.last().at(0).toString(), QStringLiteral("error"));
+            QVERIFY(notices.last().at(1).toString().contains("not a node certificate the app is asking about"));
+            ++errors;
+        }
+        QCOMPARE(errors, 4);
+        QTest::qWait(300);
+        QVERIFY(!QFile::exists(accepted));
+        QCOMPARE(bridge.nodePins().size(), 1);
+        // The user's answer.
+        bridge.acceptNodePin(pin.node, pin.got);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(notices.count() > 0 && notices.last().at(0).toString() == "info"
+                                 && notices.last().at(1).toString().contains("monerodevs-2 is trusted now"), 5000);
+        QVERIFY(notices.last().at(1).toString().contains("Start the stack again"));
+        QVERIFY(!stateOf(bridge).contains("node_pins"));
+        QCOMPARE(readJson(accepted).toObject().value("monerodevs-2").toString(), pin.got);
+        QCOMPARE(countLog("trusts the new certificate of the node monerodevs-2"), 1);
+        // Start again: pinned silently, the stack runs, no new question.
+        bridge.command("start");
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("running"), 10000);
+        QVERIFY(bridge.nodePins().isEmpty());
+        shutDown(bridge);
+    }
+
+    void vr2SeveralMismatchesStoppedAndDoubleAccept()
+    {
+        // VR2-1: one question per mode, the newest. Start 1 stops on kernal;
+        // the network changes; start 2 passes kernal and stops on boldsuck.
+        // Only boldsuck is asked; the stale kernal question is gone and an
+        // answer to it is refused here, so nothing is sent or recorded.
+        const QString control = m_rootPath + "/control.json";
+        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "kernal" },
+                                     { "XMR_FAKE_CONTROL", control } }));
+        QSignalSpy notices(&bridge, &PilotBridge::notice);
+        bridge.start();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        track(fakePid());
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.stateJson().isEmpty(), 10000);
+        bridge.command("start");
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
+        QCOMPARE(bridge.nodePins().at(0).node, QStringLiteral("kernal"));
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("error"), 5000);
+        const NodePin stale = bridge.nodePins().at(0);
+        {
+            QFile f(control);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"({"XMR_FAKE_NODE_PIN":"boldsuck"})");
+        }
+        QTest::qWait(600);
+        // The start itself drops the mode's question: it asks every node again.
+        bridge.command("start");
+        QVERIFY(bridge.nodePins().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("error"), 5000);
+        QCOMPARE(bridge.nodePins().at(0).node, QStringLiteral("boldsuck"));
+        QJsonArray inState = stateOf(bridge).value("node_pins").toArray();
+        QCOMPARE(inState.size(), 1);
+        QCOMPARE(inState.at(0).toObject().value("node").toString(), QStringLiteral("boldsuck"));
+        QVERIFY(stateOf(bridge).value("stack").toObject().value("detail").toString().contains("boldsuck"));
+        // Stopped while asked: the newest question stays.
+        bridge.command("stop");
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("stopped"), 10000);
+        QTest::qWait(300);
+        QCOMPARE(bridge.nodePins().size(), 1);
+        QCOMPARE(stateOf(bridge).value("node_pins").toArray().size(), 1);
+        // An answer to the stale question: refused here, nothing sent or recorded.
+        const QString accepted = data() + "/stagenet/node-pins-accepted.json";
+        int before = int(notices.count());
+        bridge.acceptNodePin(stale.node, stale.got);
+        QCOMPARE(notices.count(), before + 1);
+        QCOMPARE(notices.last().at(0).toString(), QStringLiteral("error"));
+        QVERIFY(notices.last().at(1).toString().contains("not a node certificate the app is asking about"));
+        QCOMPARE(countLog("trusts the new certificate of the node kernal"), 0);
+        QTest::qWait(300);
+        QVERIFY(!QFile::exists(accepted));
+        // The newest question, answered while stopped: the pilot takes it.
+        const NodePin b = bridge.nodePins().at(0);
+        bridge.acceptNodePin(b.node, b.got);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
+        const QJsonObject file = readJson(accepted).toObject();
+        QCOMPARE(file.value("boldsuck").toString(), b.got);
+        QVERIFY(!file.contains("kernal"));
+        // A second answer to an answered question: refused here.
+        before = int(notices.count());
+        bridge.acceptNodePin(b.node, b.got);
+        QCOMPARE(notices.count(), before + 1);
+        QCOMPARE(notices.last().at(0).toString(), QStringLiteral("error"));
+        QCOMPARE(countLog("trusts the new certificate of the node boldsuck"), 1);
+        bridge.command("start");
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("running"), 10000);
+        QVERIFY(bridge.nodePins().isEmpty());
+        shutDown(bridge);
+    }
+
+    void nodePinQuestionGoesWithARunningStackOrThePilot()
+    {
+        // The question is dropped once a stagenet stack runs (every node
+        // passed its check) and when the pilot that showed it is gone.
+        const QString control = m_rootPath + "/control.json";
+        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "kernal" },
+                                     { "XMR_FAKE_CONTROL", control } }));
+        bridge.start();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        track(fakePid());
+        bridge.command("start");
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
+        QCOMPARE(bridge.nodePins().at(0).host, QStringLiteral("stagenet.xmr.kernal.eu:38089"));
+        // The node shows the shipped certificate again: the next start runs.
+        {
+            QFile f(control);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"({"XMR_FAKE_NODE_PIN":"none"})");
+        }
+        QTest::qWait(600);
+        bridge.command("start");
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("running"), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
+        QVERIFY(!stateOf(bridge).contains("node_pins"));
+        // Asked again, then the pilot dies: the question goes with it.
+        bridge.command("stop");
+        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("stopped"), 10000);
+        {
+            QFile f(control);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(R"({"XMR_FAKE_NODE_PIN":"kernal"})");
+        }
+        QTest::qWait(600);
+        bridge.command("start");
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
+        const qint64 first = fakePid();
+        QVERIFY(::kill(pid_t(first), SIGKILL) == 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.isRunning(), 5000);
+        QVERIFY(bridge.nodePins().isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        track(fakePid());
+        QVERIFY(bridge.nodePins().isEmpty());
+        shutDown(bridge);
+    }
+
     // ---------------------------------------------------------- redaction
     void stderrAndNoticesAreRedacted()
     {
@@ -601,7 +862,7 @@ private Q_SLOTS:
         QProcessEnvironment lookup;
         lookup.insert("XMR_PILOT_BIN", script);
         auto o = options({});
-        o.paths = resolvePilotPaths(lookup, home());
+        o.paths = resolvePilotPaths(lookup, home(), plugin());
         PilotBridge bridge(o);
         QSignalSpy notices(&bridge, &PilotBridge::notice);
         bridge.start();

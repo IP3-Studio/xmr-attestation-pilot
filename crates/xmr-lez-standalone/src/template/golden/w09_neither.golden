@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case w09_neither (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet"]
+== exit 1
+== stdout
+== stderr
+error: give --port, or --home with the sequencer home
+== tree
+== end

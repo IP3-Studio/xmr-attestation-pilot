@@ -37,7 +37,10 @@ use super::handle;
 use crate::common::{self, clock_actor, pda_actor, AttestParams, ExitCode, Outcome};
 use crate::sim::fixture::{self, APP_ID};
 
+/// P's address, which is also P's header account: P's admin (ABI v2, A1).
 pub(super) const P: [u8; 32] = [0x50; 32];
+/// The deployment's admin account, v1's compiled-in admin. In ABI v2 it only
+/// pays; its grant `Actor(ADMIN, P)` is refused (`NotAdmin`).
 pub(super) const ADMIN: [u8; 32] = [0xAD; 32];
 const OTHER_PROGRAM: [u8; 32] = [0x43; 32];
 const RELAYER: [u8; 32] = [0x7E; 32];
@@ -45,7 +48,7 @@ const AGREEMENT: [u8; 32] = [0x0A; 32];
 const NOT_AFTER: u64 = 1_000;
 
 pub(super) fn params() -> AttestParams {
-    AttestParams { admin: ADMIN, policy: Policy::StageA }
+    AttestParams { policy: Policy::StageA }
 }
 
 fn run(case: &Case) -> Outcome {
@@ -59,9 +62,9 @@ fn ok(case: &Case) -> Response {
     }
 }
 
-/// The admin's grant at the root: `Actor(ADMIN, P)`.
+/// The admin's grant at the root (ABI v2, A1): P's own header, `Actor(P, P)`.
 fn admin_grant() -> Actor {
-    Actor::new(AccountId::new(ADMIN), AccountId::new(P))
+    Actor::new(AccountId::new(P), AccountId::new(P))
 }
 
 /// The shared material: a 3-of-5 set, a stage-a statement bound to it, its
@@ -282,16 +285,24 @@ fn app_id_steps() -> Vec<Step> {
     ]
 }
 
-/// The admin check (design 2.5): no grant, a grant of another account, the
-/// admin's account under another program, or not the root.
+/// The admin check (ABI v2, A1): no grant, a grant of another account (the
+/// relayer's, or the deployment's admin account that v1 compiled in), P's
+/// header under another program, another program's own header, or not the
+/// root.
 fn not_admin_steps(other: Actor) -> Vec<Step> {
     vec![
         step("no grant", &["grants"], ExitCode::NotAdmin, |c| c.grants.clear()),
         step("relayer's grant", &["grants"], ExitCode::NotAdmin, |c| {
             c.grants = BTreeSet::from([Actor::new(AccountId::new(RELAYER), AccountId::new(P))]);
         }),
-        step("admin under another program", &["grants"], ExitCode::NotAdmin, |c| {
-            c.grants = BTreeSet::from([Actor::new(AccountId::new(ADMIN), AccountId::new(OTHER_PROGRAM))]);
+        step("v1 admin's grant", &["grants"], ExitCode::NotAdmin, |c| {
+            c.grants = BTreeSet::from([Actor::new(AccountId::new(ADMIN), AccountId::new(P))]);
+        }),
+        step("P's header under another program", &["grants"], ExitCode::NotAdmin, |c| {
+            c.grants = BTreeSet::from([Actor::new(AccountId::new(P), AccountId::new(OTHER_PROGRAM))]);
+        }),
+        step("another program's header", &["grants"], ExitCode::NotAdmin, |c| {
+            c.grants = BTreeSet::from([Actor::new(AccountId::new(OTHER_PROGRAM), AccountId::new(OTHER_PROGRAM))]);
         }),
         step("not the root", &["from"], ExitCode::NotAdmin, move |c| c.from = Some(other)),
     ]
@@ -520,7 +531,7 @@ fn publish_steps_p1_to_p8() {
     let dev = fixture::statement(AGREEMENT, w.set_id, NOT_AFTER, true).encode().unwrap();
     let mut c = base.clone();
     set_statement(&mut c, dev);
-    let dev_params = AttestParams { admin: ADMIN, policy: Policy::Development };
+    let dev_params = AttestParams { policy: Policy::Development };
     assert!(handle(&c.input(), &dev_params).is_ok());
     assert_eq!(handle(&base.input(), &dev_params).err(), Some(ExitCode::PolicyNetwork));
 }

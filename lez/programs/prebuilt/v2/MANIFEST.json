@@ -1,0 +1,214 @@
+{
+  "format": "xmr-lez-prebuilt/v2",
+  "programs_abi": "v2",
+  "lez_commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+  "note": "The trusted image ids are crates/xmr-lez-admin/src/expected_images.rs (reviewed source), generated from this file by gen_expected_images.py; a .bin and this manifest swapped together must still fail there (review-security H1).",
+  "build": {
+    "script": "lez/programs/build.sh (v2; XMR_LEZ_POLICY only)",
+    "host": "macOS aarch64 (aarch64-apple-darwin toolchains; no Linux rebuild, review-feasibility M5)",
+    "reproduced": "each policy built twice: two build roots, and a second HOME, RISC0_HOME and CARGO_HOME (fresh rzup install, fresh cargo fetch --locked); .elf and .bin byte-identical"
+  },
+  "build_inputs": {
+    "guest_source_tree": {
+      "sha256": "dd94a61be4df91711f88275313c82e9764f06e8ed91537bfc1828229069e698d",
+      "files": 56,
+      "method": "lez/programs/prebuilt/v2/source_tree_hash.py"
+    },
+    "rzup": {
+      "rzup_version": "0.6.0",
+      "rust": {
+        "version": "1.94.1",
+        "archive": "rust-toolchain-aarch64-apple-darwin.tar.gz",
+        "archive_sha256": "98e3a91ff4a709814e04aaeb92757731a01bd0e8f0f864a5ec19b528a22f7955",
+        "files": 794,
+        "url": "https://github.com/risc0/rust/releases/download/r0.1.94.1/rust-toolchain-aarch64-apple-darwin.tar.gz"
+      },
+      "cpp": {
+        "version": "2024.1.5",
+        "archive": "riscv32im-osx-arm64.tar.xz",
+        "archive_sha256": "d4f985fba0d7de315750168453cffaa4db9bea344e7e2bc3163b07e6d113ccd6",
+        "files": 1710,
+        "url": "https://github.com/risc0/toolchain/releases/download/2024.01.05/riscv32im-osx-arm64.tar.xz"
+      }
+    },
+    "risc0_crates": {
+      "lez/programs/Cargo.lock": {
+        "risc0-bigint2": "1.4.14",
+        "risc0-binfmt": "3.0.6",
+        "risc0-circuit-keccak": "4.1.0",
+        "risc0-circuit-recursion": "4.1.0",
+        "risc0-circuit-rv32im": "4.1.0",
+        "risc0-core": "3.0.2",
+        "risc0-groth16": "3.0.6",
+        "risc0-zkos-v1compat": "2.2.3",
+        "risc0-zkp": "3.0.6",
+        "risc0-zkvm": "3.1.0",
+        "risc0-zkvm-platform": "2.2.3"
+      },
+      "lez/programs/image-id/Cargo.lock": {
+        "risc0-binfmt": "3.0.6",
+        "risc0-core": "3.0.2",
+        "risc0-zkp": "3.0.6",
+        "risc0-zkvm-platform": "2.2.3"
+      }
+    },
+    "v1compat_kernel": {
+      "crate": "risc0-zkos-v1compat 2.2.3",
+      "file": "elfs/v1compat.elf",
+      "sha256": "7ffd942e4e8babd771094f549ad080cfea8ecb2c05c986e275c011f41979d921"
+    },
+    "third_party_sources": [
+      {
+        "name": "lez-src",
+        "github": "logos-blockchain/logos-execution-zone",
+        "commit": "347821138182b9daf09b5a8472ef003d959f51b2",
+        "tree_sha256": "cb470555bfee4b1407f4b0369b4b44ad9cd7ac3ac1583b7acbbcc081a06534ce",
+        "tarball_sha256": null,
+        "destinations": [
+          "gate/lez-bench/lez-src"
+        ]
+      },
+      {
+        "name": "sponges",
+        "github": "logos-blockchain/sponges",
+        "commit": "3a56e99771beedf04946eab21a4a62adc2951377",
+        "tree_sha256": "076966e3b6e55502620e50453e409ca8f0450a4f7663015e2d88eaa191de07e2",
+        "tarball_sha256": null,
+        "destinations": [
+          "gate/lez-bench/vendor/sponges"
+        ]
+      },
+      {
+        "name": "curve25519-dalek",
+        "github": "risc0/curve25519-dalek",
+        "commit": "385adda1fa3b66d9aaa8b8fcc99ddc324d33ba32",
+        "tree_sha256": "70ed70f17cfc02e5a5e29262373d740a20127e7bd1f48eaa90061b14a4353b02",
+        "tarball_sha256": null,
+        "destinations": [
+          "gate/lez-bench/vendor/curve25519-dalek"
+        ]
+      },
+      {
+        "name": "crypto-bigint",
+        "github": "risc0/RustCrypto-crypto-bigint",
+        "commit": "3ab63a6f1048833f7047d5a50532e4a4cc789384",
+        "tree_sha256": "12b993a27c6e4e05757d05d55f48bb81b91d1f6a60d02295c66b5063a67f1a7d",
+        "tarball_sha256": "730a60cab7cafab391f146078df74b0ad2bcbb6d56bc1ae7fc26d13753b919bd",
+        "destinations": [
+          "gate/lez-bench/vendor/crypto-bigint"
+        ]
+      },
+      {
+        "name": "elliptic-curves",
+        "github": "risc0/RustCrypto-elliptic-curves",
+        "commit": "7d4a8d6477e258ce4169ee4669cf92aee0582c39",
+        "tree_sha256": "300f58f93831990dbbdb193d93d7e397505e8873869b279d7f1c6e32a7a9e026",
+        "tarball_sha256": "800d05a46291b0dc1b8cfeb8d25b74c71925969c477a9df7e27f3c074dded153",
+        "destinations": [
+          "gate/lez-bench/vendor/elliptic-curves"
+        ]
+      },
+      {
+        "name": "hashes",
+        "github": "risc0/RustCrypto-hashes",
+        "commit": "8631fabdea7bdffa97b11868e04e73491d8e5bcf",
+        "tree_sha256": "ed317f832e8eff616674f916543407bda75dfc47a1cac921a5c5a0e35f08fa73",
+        "tarball_sha256": "f31a5b008bb68ceffaf9cc9400a3c8717fa88603bdef4b3ca3682a1d91c82eb9",
+        "destinations": [
+          "gate/lez-bench/vendor/hashes",
+          "gate/risc0-bench/vendor/sha2-v0.10.9-risczero.0"
+        ]
+      }
+    ]
+  },
+  "programs": {
+    "development": {
+      "xmr_attest": {
+        "file": "development/xmr_attest.bin",
+        "sha256": "ef06891eb43a1caeb61a8f72a18a162bd10efa202294c3054484aee7ce6b03e1",
+        "bytes": 358592,
+        "image_id": "0c2f9544e9b84112e17aa580a1cecf6223fb641b7e9d32604afc3a1ccafe8787",
+        "image_id_words": [
+          1150627596,
+          306297065,
+          2158328545,
+          1657786017,
+          459602723,
+          1613929854,
+          473627722,
+          2273836746
+        ],
+        "user_elf_bytes": 326168,
+        "user_elf_sha256": "d1db7768c8ffe764b035f8782f5561ef1c556c9a3d674cf3a93962ee642813d7",
+        "segments": 4,
+        "mark": "XMR-LEZ-PARAMS/2D",
+        "mark_hex": "584d522d4c455a2d504152414d532f3244"
+      },
+      "xmr_consumer": {
+        "file": "development/xmr_consumer.bin",
+        "sha256": "1c940355830be277d41a590f8a3bc736cd2f5c6531609f6eea3007df48f3949b",
+        "bytes": 346644,
+        "image_id": "5e96f320fcc54c40b5e9253eef7a6112f8bd27d92f36e14b100b156a9238ece2",
+        "image_id_words": [
+          552834654,
+          1078773244,
+          1042672053,
+          308378351,
+          3643260408,
+          1273050671,
+          1779763984,
+          3807131794
+        ],
+        "user_elf_bytes": 314220,
+        "user_elf_sha256": "e94c91fdc34a3a7d390abd0314085ce1eb6e789b9d73a9e0beed5bc7875796e2",
+        "segments": 4,
+        "mark": "XMR-LEZ-PARAMS/2D",
+        "mark_hex": "584d522d4c455a2d504152414d532f3244"
+      }
+    },
+    "stage-a": {
+      "xmr_attest": {
+        "file": "stage-a/xmr_attest.bin",
+        "sha256": "2466e6c2b98589ab7799564f07b9ab32ad3d37a7996a7957ed1f8b490e9bebbd",
+        "bytes": 358592,
+        "image_id": "43da885271bb591eda273dd1abd75412dbdd1ad9d2127382d82b39ae01b80403",
+        "image_id_words": [
+          1384700483,
+          509197169,
+          3510446042,
+          307550123,
+          3642416603,
+          2188579538,
+          2922982360,
+          50640897
+        ],
+        "user_elf_bytes": 326168,
+        "user_elf_sha256": "8e2af0e9d8375cd4367b1fce13df87034c3e32061a35391784968d94850ba8ec",
+        "segments": 4,
+        "mark": "XMR-LEZ-PARAMS/2S",
+        "mark_hex": "584d522d4c455a2d504152414d532f3253"
+      },
+      "xmr_consumer": {
+        "file": "stage-a/xmr_consumer.bin",
+        "sha256": "db988aa25622c44d07dac7856d8dec0e4e39aa1301b194c48179232a9f8de66f",
+        "bytes": 346636,
+        "image_id": "a14676a555d42e0db2e576c4390a4fdb01a686a880d0c0766e2605a6be1dd25e",
+        "image_id_words": [
+          2775991969,
+          221172821,
+          3296126386,
+          3679390265,
+          2827396609,
+          1992347776,
+          2785355374,
+          1590828478
+        ],
+        "user_elf_bytes": 314212,
+        "user_elf_sha256": "85ba407e00b5252956f9a95e3c5b4cb55992d0029bf87788dd8ab802d4a64e8c",
+        "segments": 4,
+        "mark": "XMR-LEZ-PARAMS/2S",
+        "mark_hex": "584d522d4c455a2d504152414d532f3253"
+      }
+    }
+  }
+}

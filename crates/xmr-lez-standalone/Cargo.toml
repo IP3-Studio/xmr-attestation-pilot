@@ -1,0 +1,16 @@
+[package]
+name = "xmr-lez-standalone"
+version = "0.1.0"
+description = "The LEZ v0.4.1 standalone sequencer home in Rust: setup, wallet-config and the embedded local.json template (a port of lez/standalone/lez_standalone.py; phase G design D11)"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# umask for the sequencer's setup child, and the local time with its offset
+# for `set_up_at` (both as lez_standalone.py does them).
+libc = "0.2"
+
+[dev-dependencies]
+# The template's sha256 in a test (already in the lock).
+sha2 = "0.10"

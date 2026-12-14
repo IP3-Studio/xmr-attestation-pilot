@@ -1,5 +1,6 @@
 // Native tests of pilot_protocol (spec/APP-v1-alpha.md section 8, "Backend
-// native tests"): path resolution with XMR_PILOT_BIN and XMR_PILOT_PROGRAMS, the
+// native tests"): the program lookup of design phase G, D10 (the plugin
+// folder, then the overrides), the pilot's arguments and the override flag, the
 // environment allow list, input validation, line parsing and the redaction.
 
 #include "pilot_protocol.h"
@@ -17,6 +18,8 @@ using namespace xmr_alpha;
 namespace {
 
 const QString kHome = QStringLiteral("/Users/alice");
+// Where Basecamp installs the plugin (design phase G, D9).
+const QString kModule = QStringLiteral("/Users/alice/Library/Application Support/Logos/LogosBasecamp/plugins/xmr_attestation_alpha");
 
 QProcessEnvironment envOf(std::initializer_list<std::pair<const char*, const char*>> vars)
 {
@@ -41,55 +44,194 @@ private Q_SLOTS:
     // ---------------------------------------------------------------- paths
     void pathsDefault()
     {
-        const PilotPaths p = resolvePilotPaths(QProcessEnvironment(), kHome);
-        QCOMPARE(p.alphaDir, kHome + "/" + kDefaultAlphaDir);
-        QCOMPARE(p.programsDir, p.alphaDir + "/target/release");
-        QCOMPARE(p.pilotBin, p.alphaDir + "/target/release/xmr-pilot");
+        // No override: the package's own pilot, beside the plugin; no
+        // compiled-in alpha folder anywhere (design phase G, D10).
+        const PilotPaths p = resolvePilotPaths(QProcessEnvironment(), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Bundled);
+        QCOMPARE(p.moduleDir, kModule);
+        QCOMPARE(p.resourcesDir, kModule);
+        QCOMPARE(p.programsDir, kModule);
+        QCOMPARE(p.pilotBin, kModule + "/xmr-pilot");
+        QVERIFY(p.alphaDir.isEmpty());
         QVERIFY(!p.pilotFromEnv);
         QVERIFY(!p.programsFromEnv);
+        QVERIFY(p.overrides.isEmpty());
+        // A trailing slash and "..": cleaned.
+        QCOMPARE(resolvePilotPaths(QProcessEnvironment(), kHome, "/opt/p/x/../plugin/").pilotBin,
+                 QStringLiteral("/opt/p/plugin/xmr-pilot"));
+        // Whatever the home folder: the old default alpha folder is never used.
+        const PilotPaths q = resolvePilotPaths(QProcessEnvironment(), kHome, QString());
+        QVERIFY(q.pilotBin.isEmpty());
+        QVERIFY(q.resourcesDir.isEmpty());
+    }
+
+    void pluginFolderFromFile()
+    {
+        // modulePath() is the folder; a host handing over the plugin file
+        // (or the dladdr fallback, which names the file) gives its folder.
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString folder = QDir::cleanPath(dir.path());
+        const QString file = folder + "/xmr_attestation_alpha_backend_plugin.dylib";
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        QCOMPARE(pluginFolder(file), folder);
+        QCOMPARE(pluginFolder(folder + "/"), folder);
+        QCOMPARE(pluginFolder("  "), QString());
+        QCOMPARE(pluginFolder(QString()), QString());
+        QCOMPARE(resolvePilotPaths(QProcessEnvironment(), kHome, file).pilotBin, folder + "/xmr-pilot");
     }
 
     void pathsAlphaDir()
     {
-        PilotPaths p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "~/a/../alpha/" } }), kHome);
+        // XMR_ALPHA_DIR only when set: its target/release.
+        PilotPaths p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "~/a/../alpha/" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::AlphaDir);
         QCOMPARE(p.alphaDir, QStringLiteral("/Users/alice/alpha"));
         QCOMPARE(p.pilotBin, QStringLiteral("/Users/alice/alpha/target/release/xmr-pilot"));
-        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "  /opt/alpha  " } }), kHome);
+        QCOMPARE(p.resourcesDir, kModule);   // --resources is always the plugin folder
+        QCOMPARE(p.overrides, QStringList { "XMR_ALPHA_DIR" });
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "  /opt/alpha  " } }), kHome, kModule);
         QCOMPARE(p.alphaDir, QStringLiteral("/opt/alpha"));
-        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "~" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "~" } }), kHome, kModule);
         QCOMPARE(p.alphaDir, kHome);
         // Relative: from the current folder, absolute and cleaned.
-        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "rel/x" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "rel/x" } }), kHome, kModule);
         QCOMPARE(p.alphaDir, QDir::cleanPath(QDir::currentPath() + "/rel/x"));
-        // Empty (only spaces) is unset.
-        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "   " } }), kHome);
-        QCOMPARE(p.alphaDir, kHome + "/" + kDefaultAlphaDir);
+        // Empty (only spaces) is unset: the package's own pilot, no override.
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "   " } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Bundled);
+        QVERIFY(p.alphaDir.isEmpty());
+        QCOMPARE(p.pilotBin, kModule + "/xmr-pilot");
+        QVERIFY(p.overrides.isEmpty());
     }
 
     void pathsPrograms()
     {
         const PilotPaths p = resolvePilotPaths(
-            envOf({ { "XMR_ALPHA_DIR", "/opt/alpha" }, { "XMR_PILOT_PROGRAMS", "/tmp/t/release/" } }), kHome);
+            envOf({ { "XMR_ALPHA_DIR", "/opt/alpha" }, { "XMR_PILOT_PROGRAMS", "/tmp/t/release/" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Programs);
         QVERIFY(p.programsFromEnv);
         QVERIFY(!p.pilotFromEnv);
         QCOMPARE(p.programsDir, QStringLiteral("/tmp/t/release"));
         QCOMPARE(p.pilotBin, QStringLiteral("/tmp/t/release/xmr-pilot"));
         QCOMPARE(p.alphaDir, QStringLiteral("/opt/alpha"));
+        QCOMPARE(p.resourcesDir, kModule);
+        QCOMPARE(p.overrides, (QStringList { "XMR_ALPHA_DIR", "XMR_PILOT_PROGRAMS" }));
     }
 
     void pathsPilotBinWins()
     {
         const PilotPaths p = resolvePilotPaths(
-            envOf({ { "XMR_PILOT_PROGRAMS", "/tmp/t/release" }, { "XMR_PILOT_BIN", "~/fake//xmr-pilot-fake" } }), kHome);
+            envOf({ { "XMR_PILOT_PROGRAMS", "/tmp/t/release" }, { "XMR_PILOT_BIN", "~/fake//xmr-pilot-fake" },
+                    { "XMR_ALPHA_DIR", "/opt/alpha" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::PilotBin);
         QVERIFY(p.pilotFromEnv);
         QVERIFY(p.programsFromEnv);
         QCOMPARE(p.pilotBin, QStringLiteral("/Users/alice/fake/xmr-pilot-fake"));
         QCOMPARE(p.programsDir, QStringLiteral("/tmp/t/release"));
+        QCOMPARE(p.resourcesDir, kModule);
+        // Also without a known plugin folder.
+        QCOMPARE(resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "/x/p" } }), kHome, QString()).pilotBin,
+                 QStringLiteral("/x/p"));
+    }
+
+    void overridesAreEveryForwardedVariable()
+    {
+        // Any forwarded XMR_* set to a non-blank value is an override (design
+        // phase G, D5; review-security M5): names only, sorted.
+        const PilotPaths p = resolvePilotPaths(
+            envOf({ { "XMR_PILOT_PORT_BASE", "19000" }, { "XMR_LEZ_BIN_DIR", "/l" }, { "XMR_FAKE_LEZ", "down" },
+                    { "XMR_STRAY", "1" }, { "XMR_PILOT_BIN", " " }, { "HOME", "/Users/alice" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Bundled);
+        QCOMPARE(p.overrides, (QStringList { "XMR_FAKE_LEZ", "XMR_LEZ_BIN_DIR", "XMR_PILOT_PORT_BASE" }));
+        QCOMPARE(xmrOverrides(QProcessEnvironment()), QStringList());
+        QCOMPARE(xmrOverrides(envOf({ { "XMR_OBSERVER_TOKEN", "t" } })), QStringList());
+    }
+
+    void pathsResourcesOverride()
+    {
+        // Round 3 (U02, U01's harness gap): XMR_PILOT_RESOURCES stands in for
+        // the plugin folder: the pilot is looked for there, and it is what
+        // --resources names. An override like the others (D5).
+        PilotPaths p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "~/lgx/variants/darwin-arm64/" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Resources);
+        QVERIFY(p.resourcesFromEnv);
+        QCOMPARE(p.moduleDir, kModule);
+        QCOMPARE(p.resourcesDir, QStringLiteral("/Users/alice/lgx/variants/darwin-arm64"));
+        QCOMPARE(p.programsDir, p.resourcesDir);
+        QCOMPARE(p.pilotBin, QStringLiteral("/Users/alice/lgx/variants/darwin-arm64/xmr-pilot"));
+        QCOMPARE(p.overrides, QStringList { "XMR_PILOT_RESOURCES" });
+        QCOMPARE(pilotArguments("/d/data", p),
+                 (QStringList { "serve", "--data", "/d/data", "--resources", "/Users/alice/lgx/variants/darwin-arm64" }));
+        // Even with no plugin folder known.
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "/v" } }), kHome, QString());
+        QCOMPARE(p.pilotBin, QStringLiteral("/v/xmr-pilot"));
+        QCOMPARE(pilotArguments("/d", p), (QStringList { "serve", "--data", "/d", "--resources", "/v" }));
+        // XMR_PILOT_BIN, XMR_PILOT_PROGRAMS and XMR_ALPHA_DIR still choose the pilot.
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "/v" }, { "XMR_PILOT_BIN", "/x/p" } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::PilotBin);
+        QCOMPARE(p.pilotBin, QStringLiteral("/x/p"));
+        QCOMPARE(p.resourcesDir, QStringLiteral("/v"));
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "/v" }, { "XMR_PILOT_PROGRAMS", "/t" } }), kHome, kModule);
+        QCOMPARE(p.pilotBin, QStringLiteral("/t/xmr-pilot"));
+        QCOMPARE(p.resourcesDir, QStringLiteral("/v"));
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "/v" }, { "XMR_ALPHA_DIR", "/a" } }), kHome, kModule);
+        QCOMPARE(p.pilotBin, QStringLiteral("/a/target/release/xmr-pilot"));
+        QCOMPARE(p.resourcesDir, QStringLiteral("/v"));
+        // Blank is unset.
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "  " } }), kHome, kModule);
+        QCOMPARE(p.source, PilotPaths::Source::Bundled);
+        QCOMPARE(p.resourcesDir, kModule);
+        QVERIFY(!p.resourcesFromEnv);
+        // The error card names it, never a path outside the home folder.
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "/opt/v" } }), kHome, kModule);
+        const QString text = describeMissingPrograms(p, missingPrograms(p), kHome);
+        QVERIFY2(text.contains("the folder XMR_PILOT_RESOURCES names") && !text.contains("/opt"), qPrintable(text));
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_RESOURCES", "~/v" } }), kHome, kModule);
+        QVERIFY(describeMissingPrograms(p, missingPrograms(p), kHome).contains("~/v"));
+    }
+
+    void pilotArgumentsCarryResources()
+    {
+        // PILOT_CLI: serve --data D --resources DIR; never --alpha.
+        PilotPaths p = resolvePilotPaths(QProcessEnvironment(), kHome, kModule);
+        QCOMPARE(pilotArguments("/d/data", p),
+                 (QStringList { "serve", "--data", "/d/data", "--resources", kModule }));
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "/opt/alpha" }, { "XMR_PILOT_BIN", "/x/p" } }), kHome, kModule);
+        QCOMPARE(pilotArguments("/d/data", p),
+                 (QStringList { "serve", "--data", "/d/data", "--resources", kModule }));
+        QVERIFY(!pilotArguments("/d/data", p).contains("--alpha"));
+        // No plugin folder known: no --resources (the pilot then names what it misses).
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "/x/p" } }), kHome, QString());
+        QCOMPARE(pilotArguments("/d/data", p), (QStringList { "serve", "--data", "/d/data" }));
+    }
+
+    void stateCarriesOverride()
+    {
+        const QString state = QStringLiteral(R"({"mode":"dev","fake":true,"lez":{}})");
+        // No override: the state unchanged, byte for byte.
+        QCOMPARE(withOverride(state, {}), state);
+        const QJsonObject o = QJsonDocument::fromJson(withOverride(state, { "XMR_PILOT_BIN" }).toUtf8()).object();
+        QCOMPARE(o.value("override").toBool(), true);
+        QCOMPARE(o.value("overrides").toArray(), (QJsonArray { "XMR_PILOT_BIN" }));
+        QCOMPARE(o.value("mode").toString(), QStringLiteral("dev"));
+        QCOMPARE(o.value("fake").toBool(), true);
+        QVERIFY(o.contains("lez"));
+        // The pilot cannot clear it.
+        const QJsonObject c = QJsonDocument::fromJson(
+            withOverride(R"({"override":false,"overrides":[]})", { "XMR_ALPHA_DIR" }).toUtf8()).object();
+        QCOMPARE(c.value("override").toBool(), true);
+        QCOMPARE(c.value("overrides").toArray(), (QJsonArray { "XMR_ALPHA_DIR" }));
+        // Not an object: unchanged.
+        QCOMPARE(withOverride("[1]", { "XMR_PILOT_BIN" }), QStringLiteral("[1]"));
+        QCOMPARE(withOverride("", { "XMR_PILOT_BIN" }), QString());
     }
 
     void requiredIsOnlyThePilot()
     {
-        const PilotPaths p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "/x" } }), kHome);
+        const PilotPaths p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "/x" } }), kHome, kModule);
         QCOMPARE(requiredPrograms(p), QStringList { QStringLiteral("/x/xmr-pilot") });
     }
 
@@ -110,6 +252,17 @@ private Q_SLOTS:
         QVERIFY(missingPrograms(p).isEmpty());
         p.pilotBin = dir.path();                                    // a directory
         QCOMPARE(missingPrograms(p).size(), 1);
+        p.pilotBin.clear();                                         // no plugin folder known
+        QCOMPARE(missingPrograms(p).size(), 1);
+        // The package's own: found beside the plugin.
+        QVERIFY(QDir().mkpath(dir.filePath("plugin")));
+        const PilotPaths q = resolvePilotPaths(QProcessEnvironment(), kHome, dir.filePath("plugin"));
+        QFile g(q.pilotBin);
+        QVERIFY(g.open(QIODevice::WriteOnly));
+        g.close();
+        QCOMPARE(missingPrograms(q).size(), 1);
+        QFile::setPermissions(q.pilotBin, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        QVERIFY(missingPrograms(q).isEmpty());
     }
 
     void homeRelative()
@@ -126,31 +279,43 @@ private Q_SLOTS:
 
     void errorCardWording()
     {
-        // Default alpha folder under home.
-        PilotPaths p = resolvePilotPaths(QProcessEnvironment(), kHome);
+        // The package's own pilot missing: the card names the package and
+        // says to reinstall it, never a path or the alpha (design phase G, 3.2).
+        PilotPaths p = resolvePilotPaths(QProcessEnvironment(), kHome, kModule);
         QString t = describeMissingPrograms(p, missingPrograms(p), kHome);
-        QVERIFY2(t.contains("target/release of ~/" + QString::fromLatin1(kDefaultAlphaDir)), qPrintable(t));
-        QVERIFY(t.contains("XMR_ALPHA_DIR"));
-        QVERIFY(!t.contains("/Users/"));
-        // XMR_ALPHA_DIR outside home.
-        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "/opt/secret-name/alpha" } }), kHome);
+        QCOMPARE(t, QStringLiteral("xmr-pilot is missing from the app's package, xmr_attestation_alpha. "
+                                   "Reinstall the xmr_attestation_alpha package from the catalogue in Basecamp. "
+                                   "The app checks again every few seconds."));
+        QVERIFY(!t.contains("/") && !t.contains("~") && !t.contains("alpha folder") && !t.contains("cargo"));
+        // The plugin folder unknown: still the package, no path.
+        p = resolvePilotPaths(QProcessEnvironment(), kHome, QString());
+        t = describeMissingPrograms(p, missingPrograms(p), kHome);
+        QVERIFY2(t.contains("could not find its own folder"), qPrintable(t));
+        QVERIFY2(t.contains("Reinstall the xmr_attestation_alpha package"), qPrintable(t));
+        QVERIFY(!t.contains("/"));
+        // XMR_ALPHA_DIR inside and outside home.
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "~/alpha" } }), kHome, kModule);
+        t = describeMissingPrograms(p, { p.pilotBin }, kHome);
+        QVERIFY2(t.contains("target/release of ~/alpha."), qPrintable(t));
+        QVERIFY2(t.contains("unset XMR_ALPHA_DIR"), qPrintable(t));
+        p = resolvePilotPaths(envOf({ { "XMR_ALPHA_DIR", "/opt/secret-name/alpha" } }), kHome, kModule);
         t = describeMissingPrograms(p, { p.pilotBin }, kHome);
         QVERIFY2(t.contains("the folder XMR_ALPHA_DIR names"), qPrintable(t));
         QVERIFY(!t.contains("secret-name"));
         // XMR_PILOT_PROGRAMS outside and inside home.
-        p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "/private/tmp/xyz/release" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "/private/tmp/xyz/release" } }), kHome, kModule);
         t = describeMissingPrograms(p, { p.pilotBin }, kHome);
         QVERIFY2(t.contains("the folder XMR_PILOT_PROGRAMS names"), qPrintable(t));
         QVERIFY(!t.contains("/private"));
-        p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "~/rel" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_PROGRAMS", "~/rel" } }), kHome, kModule);
         t = describeMissingPrograms(p, { p.pilotBin }, kHome);
         QVERIFY2(t.contains("missing in ~/rel."), qPrintable(t));
         // XMR_PILOT_BIN outside and inside home.
-        p = resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "/var/folders/zz/fake" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "/var/folders/zz/fake" } }), kHome, kModule);
         t = describeMissingPrograms(p, { p.pilotBin }, kHome);
         QVERIFY2(t.contains("the path XMR_PILOT_BIN names"), qPrintable(t));
         QVERIFY(!t.contains("/var/"));
-        p = resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "~/bin/fake" } }), kHome);
+        p = resolvePilotPaths(envOf({ { "XMR_PILOT_BIN", "~/bin/fake" } }), kHome, kModule);
         t = describeMissingPrograms(p, { p.pilotBin }, kHome);
         QVERIFY2(t.contains("not found at ~/bin/fake."), qPrintable(t));
         // Nothing missing, no text.
@@ -161,7 +326,7 @@ private Q_SLOTS:
     void allowList()
     {
         for (const char* yes : { "XMR_ALPHA_DIR", "XMR_PILOT_PORT_BASE", "XMR_LEZ_BIN_DIR", "XMR_PILOT_PROGRAMS",
-                                 "XMR_PILOT_BIN", "XMR_FAKE_LEZ", "XMR_FAKE_CONTROL", "XMR_FAKE_X" })
+                                 "XMR_PILOT_BIN", "XMR_PILOT_RESOURCES", "XMR_FAKE_LEZ", "XMR_FAKE_CONTROL", "XMR_FAKE_X" })
             QVERIFY2(isForwardedXmrVariable(QString::fromLatin1(yes)), yes);
         for (const char* no : { "XMR_FAKE_", "XMR_FAKE", "XMR_STRAY", "XMR_ALPHA_DIRX", "xmr_alpha_dir",
                                 "XMR_PILOT_PORT", "XMR_OBSERVER_URL", "MY_XMR_ALPHA_DIR", "" })
@@ -381,6 +546,69 @@ private Q_SLOTS:
         QCOMPARE(l.text.back(), QChar(0x2026));
 
         QCOMPARE(parsePilotLine(R"({"event":"telemetry"})").kind, PilotLine::Kind::Invalid);
+    }
+
+    void parseNodePinMismatch()
+    {
+        // R3-D3: pins.rs mismatch_event, every field checked.
+        const QString exp = QString(64, 'a');
+        const QString got = QStringLiteral("0123456789abcdef").repeated(4);
+        PilotLine l = parsePilotLine(json({ { "event", "node_pin_mismatch" }, { "mode", "stagenet" },
+                                            { "node", "monerodevs-1" }, { "host", "node.monerodevs.org:38089" },
+                                            { "expected", exp }, { "got", got } }));
+        QCOMPARE(l.kind, PilotLine::Kind::NodePinMismatch);
+        QCOMPARE(l.pin.mode, QStringLiteral("stagenet"));
+        QCOMPARE(l.pin.node, QStringLiteral("monerodevs-1"));
+        QCOMPARE(l.pin.host, QStringLiteral("node.monerodevs.org:38089"));
+        QCOMPARE(l.pin.expected, exp);
+        QCOMPARE(l.pin.got, got);
+        // expected null: no pinned value.
+        l = parsePilotLine(json({ { "event", "node_pin_mismatch" }, { "mode", "stagenet" }, { "node", "kernal" },
+                                  { "host", "stagenet.xmr.kernal.eu:38089" }, { "expected", QJsonValue::Null }, { "got", got } }));
+        QCOMPARE(l.kind, PilotLine::Kind::NodePinMismatch);
+        QVERIFY(l.pin.expected.isEmpty());
+        // Any malformed field drops the whole event, and never keeps its text.
+        const QJsonObject good { { "event", "node_pin_mismatch" }, { "mode", "stagenet" }, { "node", "boldsuck" },
+                                 { "host", "xmr-lux.boldsuck.org:38081" }, { "expected", exp }, { "got", got } };
+        const QList<QPair<QString, QJsonValue>> bad = {
+            { "mode", "mainnet" }, { "node", "Boldsuck" }, { "node", "a/b" }, { "node", QString(33, 'a') }, { "node", 1 },
+            { "host", "xmr-lux.boldsuck.org" }, { "host", "https://x:1" }, { "host", "x:0" }, { "host", "x:70000" },
+            { "host", "/Users/alice:1" }, { "expected", QString(64, 'A') }, { "expected", "ab" }, { "expected", 7 },
+            { "got", QString(63, 'a') }, { "got", QString(64, 'g') }, { "got", QJsonValue::Null },
+        };
+        for (const auto& [key, value] : bad) {
+            QJsonObject o = good;
+            o.insert(key, value);
+            const PilotLine b = parsePilotLine(json(o));
+            QVERIFY2(b.kind == PilotLine::Kind::Invalid, qPrintable(key));
+            QVERIFY(!b.problem.contains("Users"));
+        }
+        QJsonObject missing = good;
+        missing.remove("got");
+        QCOMPARE(parsePilotLine(json(missing)).kind, PilotLine::Kind::Invalid);
+        QVERIFY(isNodeName("monerodevs-3") && isNodeName("kernal") && !isNodeName("") && !isNodeName("-x") && !isNodeName("A"));
+        QVERIFY(isFingerprint(got) && !isFingerprint(got.toUpper()) && !isFingerprint(got + "0"));
+    }
+
+    void stateCarriesNodePins()
+    {
+        // R3-D3: the waiting certificates travel in stateJson, inserted last.
+        const QString state = QStringLiteral(R"({"mode":"stagenet","node_pins":"from the pilot","stack":{}})");
+        QCOMPARE(withNodePins(state, {}), state);
+        const NodePin pin { "stagenet", "monerodevs-1", "node.monerodevs.org:38089", QString(64, 'a'), QString(64, 'b') };
+        const NodePin none { "stagenet", "kernal", "stagenet.xmr.kernal.eu:38089", QString(), QString(64, 'c') };
+        const QJsonObject o = QJsonDocument::fromJson(withNodePins(state, { pin, none }).toUtf8()).object();
+        QCOMPARE(o.value("mode").toString(), QStringLiteral("stagenet"));
+        const QJsonArray list = o.value("node_pins").toArray();
+        QCOMPARE(list.size(), 2);
+        QCOMPARE(list.at(0).toObject().value("node").toString(), QStringLiteral("monerodevs-1"));
+        QCOMPARE(list.at(0).toObject().value("host").toString(), QStringLiteral("node.monerodevs.org:38089"));
+        QCOMPARE(list.at(0).toObject().value("expected").toString(), QString(64, 'a'));
+        QCOMPARE(list.at(0).toObject().value("got").toString(), QString(64, 'b'));
+        QVERIFY(list.at(1).toObject().value("expected").isNull());
+        // Not an object: unchanged.
+        QCOMPARE(withNodePins("[1]", { pin }), QStringLiteral("[1]"));
+        QCOMPARE(withNodePins(QString(), { pin }), QString());
     }
 
     void parseReply()

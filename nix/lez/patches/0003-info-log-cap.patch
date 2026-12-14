@@ -1,0 +1,83 @@
+Cap the sequencer's RocksDB info log (phase G, round 3, R3-D6, task N07).
+
+LEZ v0.4.1 (3478211) opens the sequencer database with RocksDB's info log
+options left at their defaults: the live `LOG` is never rotated by size, and
+up to 1000 old ones are kept. A dev chain with 2 s blocks wrote about 4.5 MB
+of info log per hour, without bound (K02). This sets keep_log_file_num to 3
+and max_log_file_size to 8 MiB, so the info logs of the database stay under
+about 24 MiB, and adds a test that both options reach the database.
+
+Database::new is the only place the sequencer opens a RocksDB database
+(Database::restore calls it), so this covers every database it opens.
+
+Applies after 0002-wal-cap.patch. Apply with `patch -p1` (or `git apply`) at
+the LEZ source root.
+
+diff --git a/lez/sequencer/actors/storage/src/actor/db.rs b/lez/sequencer/actors/storage/src/actor/db.rs
+--- a/lez/sequencer/actors/storage/src/actor/db.rs
++++ b/lez/sequencer/actors/storage/src/actor/db.rs
+@@ -41,6 +41,18 @@
+ /// wrote 1.9 GB of logs in 22 minutes.
+ pub const MAX_TOTAL_WAL_SIZE: u64 = 64 * 1024 * 1024;
+ 
++/// Number of RocksDB info log files (`LOG`, `LOG.old.*`) kept in the database
++/// folder: the live one and two rotated ones.
++///
++/// Left at its default, RocksDB keeps up to 1000 old info logs and never
++/// rotates the live one by size: a dev chain with 2 s blocks wrote about
++/// 4.5 MB of info log per hour, without bound.
++pub const KEEP_LOG_FILE_NUM: usize = 3;
++
++/// Size at which RocksDB rotates the live info log, so the info logs of one
++/// database stay under `KEEP_LOG_FILE_NUM` x 8 MiB.
++pub const MAX_LOG_FILE_SIZE: usize = 8 * 1024 * 1024;
++
+ pub type Result<T> = std::result::Result<T, Error>;
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -99,6 +111,8 @@
+         db_opts.create_missing_column_families(true);
+         db_opts.create_if_missing(true);
+         db_opts.set_max_total_wal_size(MAX_TOTAL_WAL_SIZE);
++        db_opts.set_keep_log_file_num(KEEP_LOG_FILE_NUM);
++        db_opts.set_max_log_file_size(MAX_LOG_FILE_SIZE);
+         let db = rocksdb::DB::open_cf_descriptors(&db_opts, path, cfs)?;
+ 
+         Ok(Self {
+@@ -464,7 +478,36 @@
+             });
+         assert!(capped, "no OPTIONS file records {expected}");
+     }
++
++    /// The database is opened with the info log cap (count and size), which
++    /// RocksDB records in the options file it writes at every open.
++    #[test]
++    fn a_new_database_caps_its_info_log() {
++        let dir = tempfile::tempdir().expect("Failed to create temp dir");
++        let _db = database_with(&dir, &[0]);
+ 
++        let expected = [
++            format!("keep_log_file_num={KEEP_LOG_FILE_NUM}"),
++            format!("max_log_file_size={MAX_LOG_FILE_SIZE}"),
++        ];
++        let capped = std::fs::read_dir(dir.path())
++            .expect("Failed to list the db dir")
++            .map(|entry| entry.expect("Failed to read a dir entry").path())
++            .filter(|path| {
++                path.file_name()
++                    .and_then(|name| name.to_str())
++                    .is_some_and(|name| name.starts_with("OPTIONS-"))
++            })
++            .any(|path| {
++                let options =
++                    std::fs::read_to_string(&path).expect("Failed to read an options file");
++                expected
++                    .iter()
++                    .all(|line| options.lines().any(|l| l.trim() == line.as_str()))
++            });
++        assert!(capped, "no OPTIONS file records {expected:?}");
++    }
++
+     /// Restoring a dump has to bring back every family's entries under the keys
+     /// they were stored at, and nothing else.
+     #[test]

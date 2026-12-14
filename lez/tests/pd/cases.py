@@ -14,7 +14,7 @@ import traceback
 
 # Design 9.2's table order; ids not listed sort after, by name.
 TABLE_ORDER = [
-    "DEP-1", "DEP-5",
+    "DEP-1", "DEP-5", "DEP-6", "B1-1", "B1-2",
     "ATT-001", "ATT-002", "ATT-003", "ATT-004", "ATT-005", "ATT-006", "ATT-007", "ATT-008", "ATT-009", "ATT-010",
     "ATT-011", "ATT-012", "ATT-013", "ATT-014", "ATT-015", "ATT-016", "ATT-017", "OUT-1", "OUT-2",
     "EXP-1", "EXP-2", "EXP-3",

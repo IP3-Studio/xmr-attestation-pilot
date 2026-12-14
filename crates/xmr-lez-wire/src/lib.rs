@@ -11,8 +11,12 @@
         clippy::arithmetic_side_effects
     )
 )]
-//! Wire formats of the XMR attestation pilot's LEZ programs, v1-alpha
-//! (`alpha/spec/LEZ-PROGRAMS-v1-alpha.md`, revision 2):
+//! Wire formats of the XMR attestation pilot's LEZ programs, v2 (phase G:
+//! `spec/LEZ-PROGRAMS-v1-alpha.md` revision 2 with the A1 + B1 changes). This
+//! crate carries only v2. The v1 layouts live in the tag `v1-alpha` (commit
+//! 4e6c29a) and the frozen alpha binaries; v1 and v2 records never decode as
+//! each other (`CFG` 0x20 became 0x27, `USED-pending` 0x23 became 0x28), and a
+//! v1 `Consume` or `SetConfig` is `Malformed` here (too short).
 //!
 //! - [`pda`]: `seed(domain, key)`, `account(program, seed)` and one seed
 //!   function per record (design 2.1), plus the action reference (2.3);

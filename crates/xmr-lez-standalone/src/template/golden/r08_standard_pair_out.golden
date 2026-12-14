@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r08_standard_pair_out (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18899"]
+== exit 1
+== stdout
+== stderr
+error: port 18899: the RPC port P and the ops port P+1 must both lie in 18800-18899
+== tree
+== end

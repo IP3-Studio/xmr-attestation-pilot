@@ -1,5 +1,10 @@
-//! `xmr-pilot serve --data <dir> --alpha <alpha dir>`: the supervisor behind
-//! the alpha's Basecamp app (`spec/APP-v1-alpha.md` sections 2 to 4).
+//! `xmr-pilot serve --data <dir> --resources <dir> [--port-base <B>]`: the
+//! supervisor behind the alpha's Basecamp app (`spec/APP-v1-alpha.md`
+//! sections 2 to 4). `--resources` is the installed package's plugin folder,
+//! where every program and the prebuilt guests are (design D10). The
+//! developer override `--alpha <alpha dir>` takes its place and finds the
+//! programs in the alpha folder as before (design D5). `--port-base`
+//! replaces `XMR_PILOT_PORT_BASE`.
 //!
 //! The serve loop is the only reader of stdin. It reads one command per
 //! line, hands it to the engine ([`engine::Pilot::handle_any`]) and writes
@@ -43,6 +48,7 @@ mod observer_api;
 mod outbox;
 mod package;
 mod payment;
+mod pins;
 mod procs;
 #[allow(dead_code)]
 mod protocol;
@@ -70,19 +76,30 @@ use crate::layout::Layout;
 use crate::outbox::Outbox;
 use crate::protocol::{AnyCommand, Command, MAX_LINE};
 
-const USAGE: &str = "usage: xmr-pilot serve --data <dir> --alpha <alpha dir>";
+const USAGE: &str = "usage: xmr-pilot serve --data <dir> (--resources <dir> | --alpha <alpha dir>) [--port-base <B>]";
 
 /// How long the last lines may take to reach stdout before the exit.
 const FLUSH_LIMIT: Duration = Duration::from_secs(1);
+
+/// Where the programs are.
+#[derive(Debug, PartialEq, Eq)]
+enum Source {
+    /// `--resources <dir>`: the package's folder.
+    Resources(PathBuf),
+    /// `--alpha <dir>`: the developer override.
+    Alpha(PathBuf),
+}
 
 /// The arguments of `serve`.
 #[derive(Debug, PartialEq, Eq)]
 struct ServeArgs {
     data: PathBuf,
-    alpha: PathBuf,
+    source: Source,
+    port_base: Option<u16>,
 }
 
-/// `serve --data <dir> --alpha <dir>`, each option once, in any order.
+/// `serve --data <dir> (--resources <dir> | --alpha <dir>) [--port-base B]`,
+/// each option once, in any order.
 fn parse_args(args: &[OsString]) -> Result<ServeArgs, String> {
     let mut it = args.iter();
     match it.next().and_then(|a| a.to_str()) {
@@ -90,11 +107,13 @@ fn parse_args(args: &[OsString]) -> Result<ServeArgs, String> {
         Some(other) => return Err(format!("unknown command {:?}", other.chars().take(32).collect::<String>())),
         None => return Err("no command given".into()),
     }
-    let (mut data, mut alpha) = (None, None);
+    let (mut data, mut alpha, mut resources, mut base) = (None, None, None, None);
     while let Some(flag) = it.next() {
         let slot = match flag.to_str() {
             Some("--data") => &mut data,
             Some("--alpha") => &mut alpha,
+            Some("--resources") => &mut resources,
+            Some("--port-base") => &mut base,
             Some(other) => return Err(format!("serve takes no argument {:?}", other.chars().take(32).collect::<String>())),
             None => return Err("serve takes no argument that is not UTF-8".into()),
         };
@@ -103,15 +122,39 @@ fn parse_args(args: &[OsString]) -> Result<ServeArgs, String> {
             return Err(format!("{name} is given twice"));
         }
         match it.next() {
-            Some(v) if !v.is_empty() => *slot = Some(PathBuf::from(v)),
+            Some(v) if !v.is_empty() => *slot = Some(v.clone()),
+            _ if name == "--port-base" => return Err("--port-base needs a number".into()),
             _ => return Err(format!("{name} needs a folder")),
         }
     }
-    match (data, alpha) {
-        (Some(data), Some(alpha)) => Ok(ServeArgs { data, alpha }),
-        (None, _) => Err("serve needs --data".into()),
-        (_, None) => Err("serve needs --alpha".into()),
+    let port_base = match base {
+        None => None,
+        Some(b) => Some(parse_port_base(&b)?),
+    };
+    let source = match (alpha, resources) {
+        (Some(_), Some(_)) => return Err("serve takes --resources or --alpha, not both".into()),
+        (Some(a), None) => Source::Alpha(PathBuf::from(a)),
+        (None, Some(r)) => Source::Resources(PathBuf::from(r)),
+        (None, None) => return Err("serve needs --resources (or --alpha)".into()),
+    };
+    match data {
+        Some(data) => Ok(ServeArgs { data: PathBuf::from(data), source, port_base }),
+        None => Err("serve needs --data".into()),
     }
+}
+
+/// `--port-base`: a decimal from 1024 to 65436 whose block is clear of the
+/// refused ranges ([`layout::check_base`]).
+fn parse_port_base(v: &std::ffi::OsStr) -> Result<u16, String> {
+    let bad = || "--port-base must be a decimal from 1024 to 65436".to_string();
+    let v = v.to_str().ok_or_else(bad)?;
+    if v.is_empty() || v.len() > 5 || !v.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u32 = v.parse().map_err(|_| bad())?;
+    let n = u16::try_from(n).map_err(|_| bad())?;
+    layout::check_base(n)?;
+    Ok(n)
 }
 
 /// One line of stdin, at most [`MAX_LINE`] bytes plus its newline.
@@ -197,6 +240,12 @@ fn step(input: Input) -> Step {
     if line.trim().is_empty() {
         return Step::Skip;
     }
+    // X05 (RS L5): the answer to a shown node certificate mismatch.
+    match pins::parse_command(&line) {
+        Some(Ok((id, node, fp))) => return Step::Reply(protocol::reply(&id, pins::accept(&node, &fp))),
+        Some(Err((id, e))) => return Step::Reply(protocol::reply_err(id.as_deref(), &e)),
+        None => {}
+    }
     match protocol::parse_any(&line) {
         Err(bad) => Step::Reply(protocol::reply_err(bad.id.as_deref(), &bad.error)),
         Ok(req) if req.command == AnyCommand::Engine(Command::Shutdown) => Step::Shutdown(req.id),
@@ -225,17 +274,43 @@ fn stop_all(pilot: &Pilot) {
 }
 
 fn serve(args: ServeArgs) -> Result<(), String> {
-    let alpha = args.alpha.canonicalize().map_err(|_| "the alpha folder does not exist".to_string())?;
-    if !alpha.is_dir() {
-        return Err("the alpha folder is not a folder".into());
+    let (folder, what) = match &args.source {
+        Source::Resources(r) => (r, "resources"),
+        Source::Alpha(a) => (a, "alpha"),
+    };
+    let folder = folder.canonicalize().map_err(|_| format!("the {what} folder does not exist"))?;
+    if !folder.is_dir() {
+        return Err(format!("the {what} folder is not a folder"));
+    }
+    if let Some(b) = args.port_base {
+        layout::set_base_arg(b)?;
+    }
+    // An upgrade replaces the plugin folder (design D4): no data in it, and
+    // nothing made there. Checked before the data folder is made, and again
+    // once it is real.
+    let apart = |data: &std::path::Path| !(data.starts_with(&folder) || folder.starts_with(data));
+    if matches!(args.source, Source::Resources(_)) && !apart(&layout::resolve(&args.data)) {
+        return Err("the data folder and the resources folder must not contain each other".into());
     }
     util::private_dir(&args.data).map_err(|e| format!("the data folder cannot be made: {e}"))?;
     let data = args.data.canonicalize().map_err(|e| format!("the data folder cannot be read: {e}"))?;
+    if matches!(args.source, Source::Resources(_)) && !apart(&data) {
+        return Err("the data folder and the resources folder must not contain each other".into());
+    }
     // From here on every diagnostic, notice and error names <data> and
-    // <alpha>, never the folders themselves.
-    util::set_private_paths(&data, &alpha);
+    // <alpha> (the resources folder too), never the folders themselves.
+    util::set_private_paths(&data, &folder);
 
-    let pilot = Pilot::new(Layout::new(data, alpha));
+    let layout = match args.source {
+        Source::Resources(_) => Layout::in_resources(data, folder),
+        Source::Alpha(_) => Layout::new(data, folder),
+    };
+    let kind = match layout::resources_kind(&layout.programs, |k| std::env::var_os(k)) {
+        "bundled" => protocol::Resources::Bundled,
+        _ => protocol::Resources::Override,
+    };
+    protocol::set_hello_resources(kind);
+    let pilot = Pilot::new(layout);
     let for_state = pilot.clone();
     let for_broken = pilot.clone();
     let (out, _writer) = Outbox::start(
@@ -252,6 +327,10 @@ fn serve(args: ServeArgs) -> Result<(), String> {
             });
         },
     );
+    // A node certificate that is not the shipped one is shown to the view
+    // (X05, RS L5).
+    let for_pins = out.clone();
+    pins::set_sink(move |v| for_pins.line(v));
     pilot.start(out.clone());
 
     let stdin = io::stdin();
@@ -325,23 +404,43 @@ mod tests {
 
     #[test]
     fn serve_args() {
+        let alpha = |d: &str, a: &str| ServeArgs { data: d.into(), source: Source::Alpha(a.into()), port_base: None };
         let a = parse_args(&os(&["serve", "--data", "/d x", "--alpha", "/a"])).unwrap();
-        assert_eq!(a, ServeArgs { data: "/d x".into(), alpha: "/a".into() });
+        assert_eq!(a, alpha("/d x", "/a"));
         let b = parse_args(&os(&["serve", "--alpha", "/a", "--data", "/d"])).unwrap();
-        assert_eq!(b, ServeArgs { data: "/d".into(), alpha: "/a".into() });
+        assert_eq!(b, alpha("/d", "/a"));
+        // Phase G: --resources, and --port-base.
+        let r = parse_args(&os(&["serve", "--data", "/d", "--resources", "/p/xmr_attestation_alpha"])).unwrap();
+        assert_eq!(r, ServeArgs { data: "/d".into(), source: Source::Resources("/p/xmr_attestation_alpha".into()), port_base: None });
+        let r = parse_args(&os(&["serve", "--port-base", "19800", "--resources", "/p", "--data", "/d"])).unwrap();
+        assert_eq!(r, ServeArgs { data: "/d".into(), source: Source::Resources("/p".into()), port_base: Some(19800) });
+        assert_eq!(parse_args(&os(&["serve", "--data", "/d", "--alpha", "/a", "--port-base", "18700"])).unwrap().port_base, Some(18700));
         for bad in [
             &[][..],
             &["run"][..],
             &["serve"][..],
             &["serve", "--data", "/d"][..],
             &["serve", "--alpha", "/a"][..],
+            &["serve", "--resources", "/r"][..],
             &["serve", "--data"][..],
             &["serve", "--data", "", "--alpha", "/a"][..],
+            &["serve", "--data", "/d", "--resources", ""][..],
             &["serve", "--data", "/d", "--data", "/e", "--alpha", "/a"][..],
             &["serve", "--data", "/d", "--alpha", "/a", "--port", "1"][..],
+            &["serve", "--data", "/d", "--alpha", "/a", "--resources", "/r"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--resources", "/s"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "18800"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "1023"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "+19000"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "65437"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "99999"][..],
+            &["serve", "--data", "/d", "--resources", "/r", "--port-base", "19000", "--port-base", "19100"][..],
         ] {
             assert!(parse_args(&os(bad)).is_err(), "{bad:?}");
         }
+        let e = parse_args(&os(&["serve", "--data", "/d", "--resources", "/r", "--port-base", "18845"])).unwrap_err();
+        assert!(e.contains("the real LEZ deployments"), "{e}");
     }
 
     #[test]
@@ -364,6 +463,28 @@ mod tests {
         let exact = "y".repeat(MAX_LINE);
         let mut r = io::BufReader::with_capacity(100, Cursor::new(format!("{exact}\n")));
         assert_eq!(read_input(&mut r).unwrap(), Input::Line(exact));
+    }
+
+    /// X05: `accept_node_pin` is answered here; with no mismatch shown it
+    /// is refused, and a bad one gets its id back.
+    #[test]
+    fn accept_node_pin_is_answered_by_the_serve_loop() {
+        let fp = "cd".repeat(32);
+        let line = format!(r#"{{"id":"p1","cmd":"accept_node_pin","node":"monerodevs-3","fingerprint":"{fp}"}}"#);
+        match step(Input::Line(line)) {
+            Step::Reply(v) => {
+                assert_eq!(v["id"], "p1");
+                assert_eq!(v["ok"], false);
+                assert!(v["error"].as_str().unwrap().contains("waiting for an answer"), "{v}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match step(Input::Line(r#"{"id":"p2","cmd":"accept_node_pin","node":"x","fingerprint":"00"}"#.into())) {
+            Step::Reply(v) => assert_eq!((v["id"].as_str(), v["ok"].as_bool()), (Some("p2"), Some(false))),
+            other => panic!("{other:?}"),
+        }
+        // Other commands still go to the protocol's parse.
+        assert!(matches!(step(Input::Line(r#"{"id":"s","cmd":"status"}"#.into())), Step::Engine(_)));
     }
 
     #[test]

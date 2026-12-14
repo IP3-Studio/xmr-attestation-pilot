@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r04_app_dev_in_tools_range (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18850", "--app-dev"]
+== exit 1
+== stdout
+== stderr
+error: port 18850: an app-dev home's RPC port P and ops port P+1 must both lie outside 18800-18899 (the LEZ tools' range)
+== tree
+== end

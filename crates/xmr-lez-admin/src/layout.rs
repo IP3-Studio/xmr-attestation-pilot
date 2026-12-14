@@ -9,10 +9,15 @@
 //!   `<data>/dev/lez`; tests pass a temporary folder). On disk it is kind
 //!   `dev` with `"app_dev": true` in `deployment.json` ([`APP_DEV_MARKER`]),
 //!   because `DeploymentKind` belongs to `xmr-lez-client`.
+//! - Kind `app-stagenet` (phase G design 1.2, 2.3, D3) is the install's own
+//!   stagenet LEZ chain: an absolute `--root` as app-dev's (the app passes
+//!   `<data>/stagenet/lez`), ports outside 18800-18899, policy `stage-a`
+//!   only, immutable deploys (as every v2 deploy). On disk it is kind
+//!   `stagenet` with `"app_stagenet": true` ([`APP_STAGENET_MARKER`]).
 //!
 //! The registered-sets ledger is `alpha/run/lez/registered-sets.jsonl` for
-//! `stagenet` and `dev`, `<root>/registered-sets.jsonl` for `app-dev`, and
-//! none for `throwaway`.
+//! `stagenet` and `dev`, `<root>/registered-sets.jsonl` for `app-dev` and
+//! `app-stagenet`, and none for `throwaway`.
 
 use std::path::{Path, PathBuf};
 
@@ -25,13 +30,19 @@ pub const LEDGER_FILE: &str = "registered-sets.jsonl";
 /// `deployment.json`'s field that marks a `dev` deployment as kind `app-dev`.
 pub const APP_DEV_MARKER: &str = "app_dev";
 
+/// `deployment.json`'s field that marks a `stagenet` deployment as kind
+/// `app-stagenet` (phase G design 2.3).
+pub const APP_STAGENET_MARKER: &str = "app_stagenet";
+
 /// The admin tool's kinds: the stored [`DeploymentKind`]s plus `app-dev`,
-/// which is stored as `dev` with [`APP_DEV_MARKER`].
+/// stored as `dev` with [`APP_DEV_MARKER`], and `app-stagenet`, stored as
+/// `stagenet` with [`APP_STAGENET_MARKER`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Stagenet,
     Dev,
     AppDev,
+    AppStagenet,
     Throwaway,
 }
 
@@ -41,8 +52,9 @@ impl Kind {
             "stagenet" => Ok(Kind::Stagenet),
             "dev" => Ok(Kind::Dev),
             "app-dev" => Ok(Kind::AppDev),
+            "app-stagenet" => Ok(Kind::AppStagenet),
             "throwaway" => Ok(Kind::Throwaway),
-            other => Err(Fail::usage(format!("--kind {other:?}: stagenet, dev, app-dev or throwaway"))),
+            other => Err(Fail::usage(format!("--kind {other:?}: stagenet, dev, app-dev, app-stagenet or throwaway"))),
         }
     }
 
@@ -51,26 +63,50 @@ impl Kind {
             Kind::Stagenet => "stagenet",
             Kind::Dev => "dev",
             Kind::AppDev => "app-dev",
+            Kind::AppStagenet => "app-stagenet",
             Kind::Throwaway => "throwaway",
         }
     }
 
-    /// The kind written to `deployment.json` (`app-dev` is stored as `dev`).
+    /// The kind written to `deployment.json` (`app-dev` is stored as `dev`,
+    /// `app-stagenet` as `stagenet`).
     pub fn stored(self) -> DeploymentKind {
         match self {
-            Kind::Stagenet => DeploymentKind::Stagenet,
+            Kind::Stagenet | Kind::AppStagenet => DeploymentKind::Stagenet,
             Kind::Dev | Kind::AppDev => DeploymentKind::Dev,
             Kind::Throwaway => DeploymentKind::Throwaway,
         }
     }
 
-    /// The kind of a loaded deployment. The marker is valid only on `dev`
-    /// and only as `true`; anything else is refused.
+    /// The marker `init` writes as `true` into `deployment.json`, if any.
+    pub fn marker(self) -> Option<&'static str> {
+        match self {
+            Kind::AppDev => Some(APP_DEV_MARKER),
+            Kind::AppStagenet => Some(APP_STAGENET_MARKER),
+            Kind::Stagenet | Kind::Dev | Kind::Throwaway => None,
+        }
+    }
+
+    /// The app's own chains (app-dev, app-stagenet): a custom root, the
+    /// ledger at the root, ports outside 18800-18899, and a standalone home
+    /// set up with `app_dev` (the port rule; L01).
+    pub fn is_app(self) -> bool {
+        matches!(self, Kind::AppDev | Kind::AppStagenet)
+    }
+
+    /// The kind of a loaded deployment. Each marker is valid only on its
+    /// own stored kind (`app_dev` on `dev`, `app_stagenet` on `stagenet`),
+    /// only as `true`, and never both; anything else is refused.
     pub fn of(d: &Deployment) -> Result<Kind, Fail> {
-        match (d.kind, d.extra.get(APP_DEV_MARKER)) {
-            (DeploymentKind::Dev, Some(serde_json::Value::Bool(true))) => Ok(Kind::AppDev),
-            (k, None) => Ok(Kind::from(k)),
-            (_, Some(v)) => Err(Fail::Error(format!("deployment.json: {APP_DEV_MARKER} {v} on kind {:?}: only a dev deployment carries it, as true", d.kind))),
+        let bad = |m: &str, v: &serde_json::Value, on: &str| {
+            Err(Fail::Error(format!("deployment.json: {m} {v} on kind {:?}: only a {on} deployment carries it, as true", d.kind)))
+        };
+        match (d.kind, d.extra.get(APP_DEV_MARKER), d.extra.get(APP_STAGENET_MARKER)) {
+            (DeploymentKind::Dev, Some(serde_json::Value::Bool(true)), None) => Ok(Kind::AppDev),
+            (DeploymentKind::Stagenet, None, Some(serde_json::Value::Bool(true))) => Ok(Kind::AppStagenet),
+            (k, None, None) => Ok(Kind::from(k)),
+            (_, Some(v), _) => bad(APP_DEV_MARKER, v, "dev"),
+            (_, None, Some(v)) => bad(APP_STAGENET_MARKER, v, "stagenet"),
         }
     }
 
@@ -92,25 +128,58 @@ impl From<DeploymentKind> for Kind {
 
 #[derive(Clone, Debug)]
 pub struct Layout {
-    /// The `alpha/` folder (for the ledger, the vectors and the scripts).
+    /// The `alpha/` folder (only for stagenet and dev, which live in
+    /// `alpha/run/lez` with its ledger; the test keys are compiled in,
+    /// design 2.3). The empty path when none was given ([`has_alpha`]).
     pub alpha: PathBuf,
-    /// `alpha/run/lez`, or the `--root` of a throwaway or app-dev deployment.
+    /// `alpha/run/lez`, or the `--root` of a throwaway, app-dev or
+    /// app-stagenet deployment.
     pub root: PathBuf,
-    /// `--root` was given (throwaway and app-dev only).
+    /// `--root` was given (throwaway, app-dev and app-stagenet only).
     pub custom_root: bool,
     /// The root lies inside a temporary folder (always so for throwaway).
     pub root_in_temp: bool,
     pub name: String,
 }
 
-/// The `alpha/` folder: `--alpha`, else `$XMR_ALPHA_DIR`, else the tree this
-/// binary was built from.
+/// The `alpha/` folder: `--alpha`, else `$XMR_ALPHA_DIR`, else none (an
+/// empty path, see [`has_alpha`]).
+///
+/// The tool never falls back to the tree it was built from: that path
+/// would be compiled into the binary, so two builds from two roots would
+/// differ and the build folder would ship to users (N01 O3, RC1). Without
+/// an alpha folder, the kinds with a `--root` (app-dev, app-stagenet,
+/// throwaway) work as before; stagenet and dev, which live in
+/// `alpha/run/lez`, are refused by [`Layout::new`]. The unit tests alone
+/// fall back to the repository.
 pub fn alpha_dir(flag: Option<&str>) -> PathBuf {
     let p = flag
+        .filter(|f| !f.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XMR_ALPHA_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        .or_else(|| std::env::var_os("XMR_ALPHA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(default_alpha);
+    if !has_alpha(&p) {
+        return p;
+    }
     p.canonicalize().unwrap_or(p)
+}
+
+/// No alpha folder was given: the empty path.
+#[cfg(not(test))]
+fn default_alpha() -> PathBuf {
+    PathBuf::new()
+}
+
+/// The unit tests' alpha folder: the repository (test binaries only).
+#[cfg(test)]
+fn default_alpha() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Whether `alpha` names an alpha folder (not the empty path of
+/// [`alpha_dir`] without `--alpha` or `$XMR_ALPHA_DIR`).
+pub fn has_alpha(alpha: &Path) -> bool {
+    !alpha.as_os_str().is_empty()
 }
 
 /// `[a-z0-9][a-z0-9_-]{0,47}`, and not a name the layout uses itself.
@@ -145,6 +214,13 @@ pub fn is_under_temp(path: &Path) -> bool {
     temp_roots().iter().any(|t| path.starts_with(t) && path != t.as_path())
 }
 
+/// A `--root` written under a temporary folder: [`Layout::new`] creates such
+/// a root (0700) before it checks the canonical form.
+fn written_under_temp(r: &str) -> bool {
+    ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"].iter().any(|t| r.starts_with(t))
+        || std::env::temp_dir().to_str().is_some_and(|t| r.starts_with(t))
+}
+
 impl Layout {
     /// `root`: the `--root` flag. Without it the root is `alpha/run/lez`.
     /// With it the root must be absolute, and never under `alpha/run` nor
@@ -160,6 +236,14 @@ impl Layout {
     pub fn new(alpha: PathBuf, root: Option<&str>, name: &str) -> Result<Layout, Fail> {
         check_name(name)?;
         let (root, custom_root, root_in_temp) = match root {
+            // N01 O3: without an alpha folder there is no alpha/run/lez, and
+            // never a path relative to the working folder.
+            None if !has_alpha(&alpha) => {
+                return Err(Fail::usage(
+                    "no --root and no alpha folder: stagenet and dev deployments live in <alpha>/run/lez, so pass --alpha DIR \
+                     or set XMR_ALPHA_DIR; app-dev, app-stagenet and throwaway deployments take --root",
+                ))
+            }
             None => (alpha.join("run").join("lez"), false, false),
             Some(r) => {
                 let p = PathBuf::from(r);
@@ -169,11 +253,7 @@ impl Layout {
                 if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
                     return Err(Fail::usage(format!("--root {r}: must not contain ..")));
                 }
-                let textual_temp = ["/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/"]
-                    .iter()
-                    .any(|t| r.starts_with(t))
-                    || std::env::temp_dir().to_str().is_some_and(|t| r.starts_with(t));
-                let canon = if textual_temp {
+                let canon = if written_under_temp(r) {
                     // fix-pilot (review-tools L2): nothing is created or
                     // chmod-ed before the checks. A root that is itself a
                     // symbolic link is refused, and the canonical form of its
@@ -200,8 +280,9 @@ impl Layout {
                 let in_temp = is_under_temp(&canon);
                 // fix-pilot (review-tools L7): an app-dev root outside the
                 // temporary folders is `<data>/dev/lez`, never inside alpha
-                // (the source tree; build.sh copies lez/programs).
-                if !in_temp {
+                // (the source tree; build.sh copies lez/programs). Without an
+                // alpha folder there is nothing to be inside.
+                if !in_temp && has_alpha(&alpha) {
                     let alpha_canon = alpha.canonicalize().unwrap_or_else(|_| alpha.clone());
                     if canon.starts_with(&alpha_canon) {
                         return Err(Fail::usage(format!("--root {r}: must not lie inside the alpha folder")));
@@ -235,23 +316,16 @@ impl Layout {
     pub fn ledger(&self) -> PathBuf {
         self.alpha.join("run").join("lez").join(LEDGER_FILE)
     }
-    /// The ledger `register-set` uses for `kind`: app-dev keeps its own at
-    /// `<root>/registered-sets.jsonl` (spec/APP-v1-alpha.md 9 (a)); the others
-    /// use the alpha ledger (throwaway never writes it).
+    /// The ledger `register-set` uses for `kind`: app-dev and app-stagenet
+    /// keep their own at `<root>/registered-sets.jsonl` (spec/APP-v1-alpha.md
+    /// 9 (a), design 2.3); the others use the alpha ledger (throwaway never
+    /// writes it).
     pub fn ledger_of(&self, kind: Kind) -> PathBuf {
-        match kind {
-            Kind::AppDev => self.root.join(LEDGER_FILE),
-            _ => self.ledger(),
+        if kind.is_app() {
+            self.root.join(LEDGER_FILE)
+        } else {
+            self.ledger()
         }
-    }
-    pub fn standalone_py(&self) -> PathBuf {
-        self.alpha.join("lez/standalone/lez_standalone.py")
-    }
-    pub fn build_sh(&self) -> PathBuf {
-        self.alpha.join("lez/programs/build.sh")
-    }
-    pub fn vectors_dir(&self) -> PathBuf {
-        self.alpha.join("vectors")
     }
     pub fn programs_dir(&self) -> PathBuf {
         self.dep_dir().join("programs")
@@ -267,22 +341,25 @@ impl Layout {
     }
 
     /// The root rule of each kind: stagenet and dev in `alpha/run/lez`,
-    /// throwaway under a `--root` inside a temporary folder, app-dev under
-    /// any `--root` that [`Layout::new`] accepted.
+    /// throwaway under a `--root` inside a temporary folder, app-dev and
+    /// app-stagenet under any `--root` that [`Layout::new`] accepted.
     pub fn check_admin_kind(&self, kind: Kind) -> Result<(), Fail> {
         match (kind, self.custom_root) {
             (Kind::Throwaway, true) if !self.root_in_temp => {
                 Err(Fail::usage("a throwaway deployment needs --root under $TMPDIR (never alpha/run/lez)"))
             }
-            (Kind::Throwaway | Kind::AppDev, true) | (Kind::Stagenet | Kind::Dev, false) => Ok(()),
+            (Kind::Throwaway | Kind::AppDev | Kind::AppStagenet, true) | (Kind::Stagenet | Kind::Dev, false) => Ok(()),
             (Kind::Throwaway, false) => {
                 Err(Fail::usage("a throwaway deployment needs --root under $TMPDIR (never alpha/run/lez)"))
             }
             (Kind::AppDev, false) => Err(Fail::usage(
                 "an app-dev deployment needs --root: an absolute folder outside alpha/run (the app's <data>/dev/lez)",
             )),
+            (Kind::AppStagenet, false) => Err(Fail::usage(
+                "an app-stagenet deployment needs --root: an absolute folder outside alpha/run (the app's <data>/stagenet/lez)",
+            )),
             (_, true) => Err(Fail::usage(
-                "--root is for throwaway and app-dev deployments only; stagenet and dev live in alpha/run/lez",
+                "--root is for throwaway and app-dev or app-stagenet deployments only; stagenet and dev live in alpha/run/lez",
             )),
         }
     }
@@ -360,6 +437,11 @@ fn resolve_without_creating(p: &Path) -> Result<PathBuf, String> {
 /// A custom root never lies under `alpha/run` (where the real deployments
 /// and the alpha ledger live), and never contains it.
 fn check_outside_run(alpha: &Path, canon: &Path) -> Result<(), Fail> {
+    // No alpha folder: no alpha/run to stay out of (and never a relative
+    // `run` resolved against the working folder).
+    if !has_alpha(alpha) {
+        return Ok(());
+    }
     let run = alpha.join("run");
     let mut runs = vec![run.clone()];
     if let Ok(c) = run.canonicalize() {
@@ -393,23 +475,31 @@ pub fn check_port(kind: DeploymentKind, port: u16) -> Result<(), Fail> {
     }
 }
 
-/// The ports of kind `app-dev` (spec/APP-v1-alpha.md 9 (a), review F16):
-/// P and P+1 only outside 18800-18899, with 18840-18849 refused by name
-/// (kept for the real LEZ deployments), P ≥ 1024 and P+1 ≤ 65535. The same
-/// rule as `lez_standalone.py` `check_app_dev_ports` (T01).
+/// The ports of kinds `app-dev` and `app-stagenet` (spec/APP-v1-alpha.md
+/// 9 (a), review F16, design 2.3): P and P+1 only outside 18800-18899, with
+/// 18840-18849 refused by name (kept for the real LEZ deployments), P ≥ 1024
+/// and P+1 ≤ 65535. The same rule as `lez_standalone.py`
+/// `check_app_dev_ports` (T01) and `xmr_lez_standalone::home`.
+#[cfg(test)]
 pub fn check_app_dev_port(port: u16) -> Result<(), Fail> {
+    check_app_port(Kind::AppDev, port)
+}
+
+/// [`check_app_dev_port`], naming `kind` in the refusal.
+pub fn check_app_port(kind: Kind, port: u16) -> Result<(), Fail> {
     let p = u32::from(port);
+    let k = kind.name();
     for q in [p, p + 1] {
         if (18840..=18849).contains(&q) {
             return Err(Fail::usage(format!(
-                "--port {port}: port {q} is in 18840-18849, kept for the real LEZ deployments (run/lez); an app-dev deployment never uses them"
+                "--port {port}: port {q} is in 18840-18849, kept for the real LEZ deployments (run/lez); an {k} deployment never uses them"
             )));
         }
     }
     for q in [p, p + 1] {
         if (18800..=18899).contains(&q) {
             return Err(Fail::usage(format!(
-                "--port {port}: an app-dev deployment's P and P+1 must both lie outside 18800-18899 (the LEZ tools' range)"
+                "--port {port}: an {k} deployment's P and P+1 must both lie outside 18800-18899 (the LEZ tools' range)"
             )));
         }
     }
@@ -422,14 +512,51 @@ pub fn check_app_dev_port(port: u16) -> Result<(), Fail> {
 /// [`check_port`] by the admin tool's kind.
 pub fn check_kind_port(kind: Kind, port: u16) -> Result<(), Fail> {
     match kind {
-        Kind::AppDev => check_app_dev_port(port),
-        k => check_port(k.stored(), port),
+        Kind::AppDev | Kind::AppStagenet => check_app_port(kind, port),
+        Kind::Stagenet | Kind::Dev | Kind::Throwaway => check_port(kind.stored(), port),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VC-1, VR1-2: some tests need roots outside the temporary folders and
+    /// take them from the checkout (`CARGO_MANIFEST_DIR`, or the alpha
+    /// folder's parent). In a checkout under a temporary folder those are
+    /// temporary roots, which `Layout::new` creates (0700) and accepts, so
+    /// the checks would fail and leave folders in the tree. Then this gives
+    /// the reason, and the test skips those checks before any `Layout::new`
+    /// on them; `None` when every root lies outside the temporary folders,
+    /// as written and in canonical form.
+    fn temp_checkout(roots: &[&Path]) -> Option<String> {
+        roots.iter().find_map(|p| {
+            let written = p.to_str().is_none_or(written_under_temp);
+            let canon = nearest_existing_canonical(p).ok();
+            let resolved = canon.as_deref().is_none_or(is_under_temp);
+            (written || resolved).then(|| match canon {
+                Some(c) => format!("{} (resolves to {}) lies in a temporary folder, so it cannot stand for a root outside them", p.display(), c.display()),
+                None => format!("{} cannot be resolved, so it cannot stand for a root outside the temporary folders", p.display()),
+            })
+        })
+    }
+
+    /// VC-1, VR1-2: the skip above fires for a root in a temporary folder,
+    /// and not for one under `$HOME` or `/`.
+    #[test]
+    fn a_temporary_checkout_is_named_before_its_roots_are_used() {
+        let tmp = std::env::temp_dir().join(format!("xmr-admin-tempcheckout-{}", std::process::id()));
+        let named = temp_checkout(&[&tmp.join("crates").join("no-such-root")]).expect("a root written under $TMPDIR");
+        assert!(named.contains("temporary folder"), "{named}");
+        assert!(temp_checkout(&[Path::new("/private/tmp/x/no-such-root")]).is_some());
+        assert!(temp_checkout(&[Path::new("/no-such-top-x"), Path::new("/var/folders/x")]).is_some(), "any of the roots");
+        assert!(!tmp.exists(), "nothing created");
+        let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| !is_under_temp(&h.canonicalize().unwrap_or_default()));
+        if let Some(home) = home {
+            assert!(temp_checkout(&[&home.join("no-such-root-x")]).is_none(), "a root under $HOME is outside");
+        }
+        assert!(temp_checkout(&[Path::new("/no-such-top-x")]).is_none(), "a root under / is outside");
+    }
 
     #[test]
     fn names_ports_and_roots() {
@@ -513,7 +640,7 @@ mod tests {
 
     #[test]
     fn app_dev_kind_names_and_marker() {
-        for (s, k) in [("stagenet", Kind::Stagenet), ("dev", Kind::Dev), ("app-dev", Kind::AppDev), ("throwaway", Kind::Throwaway)] {
+        for (s, k) in [("stagenet", Kind::Stagenet), ("dev", Kind::Dev), ("app-dev", Kind::AppDev), ("app-stagenet", Kind::AppStagenet), ("throwaway", Kind::Throwaway)] {
             assert_eq!(Kind::parse(s).ok(), Some(k));
             assert_eq!(k.name(), s);
         }
@@ -559,11 +686,36 @@ mod tests {
         }
         assert!(!alpha.join("run/lez/app-dev").exists() && !alpha.join("run/app-dev").exists());
 
+        // A temporary root with a space (the tests' form): app-dev and throwaway.
+        let tmp = std::env::temp_dir().join(format!("xmr-admin-appdev-{}", std::process::id()));
+        let root = tmp.join("app dev").join("lez");
+        let l = Layout::new(alpha.clone(), Some(root.to_str().unwrap()), "dev").unwrap();
+        assert!(l.custom_root && l.root_in_temp);
+        assert_eq!(l.root, root.canonicalize().unwrap(), "the root is kept in canonical form (T01: vouching compares it)");
+        assert!(l.check_admin_kind(Kind::AppDev).is_ok() && l.check_admin_kind(Kind::Throwaway).is_ok());
+        assert!(l.check_admin_kind(Kind::Dev).is_err() && l.check_admin_kind(Kind::Stagenet).is_err());
+        assert_eq!(l.ledger_of(Kind::AppDev), l.root.join(LEDGER_FILE));
+        assert_eq!(l.dep_dir(), l.root.join("dev"));
+        assert_eq!(l.sequencer_home(), l.root.join("secrets/dev/sequencer"));
+        let mut app_dev = deployment("dev", Some(serde_json::json!(true)));
+        app_dev.sequencer_home = l.sequencer_home().display().to_string();
+        assert!(l.check_deployment(&app_dev).is_ok());
+        let mut throwaway = deployment("throwaway", None);
+        throwaway.sequencer_home = l.sequencer_home().display().to_string();
+        assert!(l.check_deployment(&throwaway).is_err(), "a throwaway port is 18850-18868 (M1)");
+        throwaway.port = 18852;
+        assert!(l.check_deployment(&throwaway).is_ok());
+        std::fs::remove_dir_all(&tmp).unwrap();
+
         // A root outside the temporary folders (the app's <data>/dev/lez):
         // accepted for app-dev only, and not created by Layout::new.
         // (Next to the alpha folder, not inside it: review-tools L7.)
         let outside = alpha.parent().unwrap().join(format!("no-such-app-dev-root-{}", std::process::id()));
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("no-such-app-dev-root-{}", std::process::id()));
+        if let Some(why) = temp_checkout(&[&outside, &inside]) {
+            eprintln!("app_dev_roots_and_ledger: skipped the roots outside the temporary folders: {why}");
+            return;
+        }
         assert!(Layout::new(alpha.clone(), Some(inside.to_str().unwrap()), "dev").is_err(), "an app-dev root inside alpha (L7)");
         assert!(!inside.exists());
         let l = Layout::new(alpha.clone(), Some(outside.to_str().unwrap()), "dev").unwrap();
@@ -601,27 +753,6 @@ mod tests {
         good.admin.wallet_home = Some(l.admin_wallet().display().to_string());
         good.relayer.wallet_home = Some(l.relayer_wallet().display().to_string());
         assert!(l.check_deployment(&good).is_ok());
-
-        // A temporary root with a space (the tests' form): app-dev and throwaway.
-        let tmp = std::env::temp_dir().join(format!("xmr-admin-appdev-{}", std::process::id()));
-        let root = tmp.join("app dev").join("lez");
-        let l = Layout::new(alpha.clone(), Some(root.to_str().unwrap()), "dev").unwrap();
-        assert!(l.custom_root && l.root_in_temp);
-        assert_eq!(l.root, root.canonicalize().unwrap(), "the root is kept in canonical form (T01: vouching compares it)");
-        assert!(l.check_admin_kind(Kind::AppDev).is_ok() && l.check_admin_kind(Kind::Throwaway).is_ok());
-        assert!(l.check_admin_kind(Kind::Dev).is_err() && l.check_admin_kind(Kind::Stagenet).is_err());
-        assert_eq!(l.ledger_of(Kind::AppDev), l.root.join(LEDGER_FILE));
-        assert_eq!(l.dep_dir(), l.root.join("dev"));
-        assert_eq!(l.sequencer_home(), l.root.join("secrets/dev/sequencer"));
-        let mut app_dev = deployment("dev", Some(serde_json::json!(true)));
-        app_dev.sequencer_home = l.sequencer_home().display().to_string();
-        assert!(l.check_deployment(&app_dev).is_ok());
-        let mut throwaway = deployment("throwaway", None);
-        throwaway.sequencer_home = l.sequencer_home().display().to_string();
-        assert!(l.check_deployment(&throwaway).is_err(), "a throwaway port is 18850-18868 (M1)");
-        throwaway.port = 18852;
-        assert!(l.check_deployment(&throwaway).is_ok());
-        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     /// fix-pilot, review-tools L2: a temporary `--root` that is a symbolic
@@ -642,10 +773,136 @@ mod tests {
         // A linked ancestor that leaves the temporary folders: nothing is
         // created at its target.
         let outside = alpha.parent().unwrap().to_path_buf();
+        if let Some(why) = temp_checkout(&[&outside]) {
+            eprintln!("a_linked_temp_root_is_refused_before_anything_changes: skipped the linked ancestor: {why}");
+            std::fs::remove_dir_all(&tmp).unwrap();
+            return;
+        }
         std::os::unix::fs::symlink(&outside, tmp.join("up")).unwrap();
         let name = format!("no-such-l2-root-{}", std::process::id());
         assert!(Layout::new(alpha.clone(), Some(tmp.join("up").join(&name).to_str().unwrap()), "dev").is_err());
         assert!(!outside.join(&name).exists(), "nothing created outside the temporary folders");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+    /// Design 2.3: kind app-stagenet is stored as stagenet with its marker;
+    /// the markers are valid only on their own stored kind, never both.
+    #[test]
+    fn app_stagenet_kind_names_and_marker() {
+        assert_eq!(Kind::parse("app-stagenet").ok(), Some(Kind::AppStagenet));
+        assert!(Kind::parse("app_stagenet").is_err() && Kind::parse("appstagenet").is_err());
+        assert_eq!(Kind::AppStagenet.stored(), DeploymentKind::Stagenet);
+        assert_eq!((Kind::AppStagenet.marker(), Kind::AppDev.marker()), (Some(APP_STAGENET_MARKER), Some(APP_DEV_MARKER)));
+        assert!([Kind::Stagenet, Kind::Dev, Kind::Throwaway].iter().all(|k| k.marker().is_none() && !k.is_app()));
+        assert!(Kind::AppStagenet.is_app() && Kind::AppDev.is_app() && Kind::AppStagenet.is_real());
+        let with = |kind: &str, m: &str, v: serde_json::Value| {
+            let mut d = deployment(kind, None);
+            d.extra.insert(m.into(), v);
+            d
+        };
+        assert_eq!(Kind::of(&with("stagenet", APP_STAGENET_MARKER, serde_json::json!(true))).ok(), Some(Kind::AppStagenet));
+        for (kind, v) in [("dev", serde_json::json!(true)), ("throwaway", serde_json::json!(true)), ("stagenet", serde_json::json!(false)), ("stagenet", serde_json::json!("true")), ("stagenet", serde_json::json!(1))] {
+            assert!(Kind::of(&with(kind, APP_STAGENET_MARKER, v.clone())).is_err(), "{kind} {v}");
+        }
+        // Both markers: refused, whatever the stored kind.
+        for kind in ["dev", "stagenet"] {
+            let mut d = with(kind, APP_STAGENET_MARKER, serde_json::json!(true));
+            d.extra.insert(APP_DEV_MARKER.into(), serde_json::json!(true));
+            assert!(Kind::of(&d).is_err(), "{kind} with both markers");
+        }
+    }
+
+    /// Design 2.3: app-stagenet's ports are app-dev's: outside 18800-18899,
+    /// with 18840-18849 refused by name.
+    #[test]
+    fn app_stagenet_ports_only_outside_18800_18899_and_18840_18849_by_name() {
+        for ok in [18790, 19390, 18740, 18900, 1024, 65534] {
+            assert!(check_kind_port(Kind::AppStagenet, ok).is_ok(), "{ok}");
+        }
+        for named in [18839, 18840, 18844, 18849] {
+            let why = usage_text(check_kind_port(Kind::AppStagenet, named));
+            assert!(why.contains("18840-18849") && why.contains("kept for the real LEZ deployments") && why.contains("app-stagenet"), "{named}: {why}");
+        }
+        for range in [18799, 18800, 18850, 18856, 18899] {
+            let why = usage_text(check_kind_port(Kind::AppStagenet, range));
+            assert!(why.contains("outside 18800-18899") && why.contains("app-stagenet") && !why.contains("kept for"), "{range}: {why}");
+        }
+        for bad in [1, 1023, 65535] {
+            assert!(check_kind_port(Kind::AppStagenet, bad).is_err(), "{bad}");
+        }
+        // The stored kind's own rule does not apply to it (18840 is stagenet's).
+        assert!(check_kind_port(Kind::Stagenet, 18840).is_ok() && check_kind_port(Kind::AppStagenet, 18840).is_err());
+    }
+
+    /// Design 2.3: a custom root (as app-dev), the ledger at the root, the
+    /// policy stage-a only, and the stagenet sequencer and wallets refused.
+    #[test]
+    fn app_stagenet_roots_ledger_and_policy() {
+        let alpha = alpha_dir(None);
+        let fixed = Layout::new(alpha.clone(), None, "stagenet").unwrap();
+        let why = usage_text(fixed.check_admin_kind(Kind::AppStagenet));
+        assert!(why.contains("app-stagenet") && why.contains("--root"), "{why}");
+        let tmp = std::env::temp_dir().join(format!("xmr-admin-appstagenet-{}", std::process::id()));
+        let l = Layout::new(alpha.clone(), Some(tmp.join("stagenet").join("lez").to_str().unwrap()), "stagenet").unwrap();
+        assert!(l.check_admin_kind(Kind::AppStagenet).is_ok());
+        assert!(l.check_admin_kind(Kind::Stagenet).is_err(), "plain stagenet never under --root");
+        assert_eq!(l.ledger_of(Kind::AppStagenet), l.root.join(LEDGER_FILE));
+        assert_ne!(l.ledger_of(Kind::AppStagenet), l.ledger());
+        let mut own = deployment("stagenet", None);
+        own.extra.insert(APP_STAGENET_MARKER.into(), serde_json::json!(true));
+        own.policy = "stage-a".into();
+        own.port = 19390;
+        own.sequencer_home = l.sequencer_home().display().to_string();
+        assert_eq!(l.check_deployment(&own).ok(), Some(Kind::AppStagenet));
+        let mut bad = own.clone();
+        bad.policy = "development".into();
+        assert!(l.check_deployment(&bad).is_err(), "app-stagenet takes only stage-a");
+        let mut bad = own.clone();
+        bad.port = 18840;
+        assert!(l.check_deployment(&bad).is_err(), "the real deployments' port");
+        let mut bad = own.clone();
+        bad.sequencer_home = alpha.join("run/lez/secrets/stagenet/sequencer").display().to_string();
+        assert!(l.check_deployment(&bad).is_err(), "the real stagenet sequencer home");
+        let mut plain = own.clone();
+        plain.extra.remove(APP_STAGENET_MARKER);
+        assert!(l.check_deployment(&plain).is_err(), "a plain stagenet deployment never lives under --root");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    /// N01 O3: the binary has no compiled-in alpha folder. Without one (the
+    /// empty path `alpha_dir` gives outside tests), stagenet and dev are
+    /// refused with a usage error, never resolved against the working
+    /// folder; the kinds with a --root work, temporary or not.
+    #[test]
+    fn without_an_alpha_folder_only_the_root_kinds_work() {
+        let none = PathBuf::new();
+        assert!(!has_alpha(&none) && has_alpha(&alpha_dir(None)), "tests alone fall back to the repository");
+        assert_eq!(alpha_dir(Some("/no/such/alpha")), PathBuf::from("/no/such/alpha"));
+        for name in ["stagenet", "dev"] {
+            let why = match Layout::new(none.clone(), None, name) {
+                Err(Fail::Usage(w)) => w,
+                other => panic!("{name}: {other:?}"),
+            };
+            assert!(why.contains("--alpha") && why.contains("XMR_ALPHA_DIR") && why.contains("--root"), "{why}");
+        }
+        let tmp = std::env::temp_dir().join(format!("xmr-admin-noalpha-{}", std::process::id()));
+        let l = Layout::new(none.clone(), Some(tmp.join("stagenet").join("lez").to_str().unwrap()), "stagenet").unwrap();
+        assert!(l.root.is_absolute() && l.custom_root && l.root_in_temp);
+        for k in [Kind::AppStagenet, Kind::AppDev, Kind::Throwaway] {
+            assert!(l.check_admin_kind(k).is_ok(), "{k:?}");
+        }
+        assert!(l.check_admin_kind(Kind::Stagenet).is_err() && l.check_admin_kind(Kind::Dev).is_err());
+        assert_eq!(l.ledger_of(Kind::AppStagenet), l.root.join(LEDGER_FILE));
+        // A root outside the temporary folders (the app's <data>/stagenet/lez)
+        // is resolved, not created; with no alpha folder nothing contains it.
+        let outside = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("no-such-noalpha-root-{}", std::process::id()));
+        if let Some(why) = temp_checkout(&[&outside]) {
+            eprintln!("without_an_alpha_folder_only_the_root_kinds_work: skipped the root outside the temporary folders: {why}");
+            std::fs::remove_dir_all(&tmp).unwrap();
+            return;
+        }
+        let o = Layout::new(none, Some(outside.to_str().unwrap()), "stagenet").unwrap();
+        assert!(o.custom_root && !o.root_in_temp && o.check_admin_kind(Kind::AppStagenet).is_ok());
+        assert!(!outside.exists(), "nothing created");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }

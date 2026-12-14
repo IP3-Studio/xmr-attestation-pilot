@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case w07_home_not_set_up (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet", "--home", "@BASE@/nothing"]
+== exit 1
+== stdout
+== stderr
+error: @BASE@/nothing was not set up by this script (no lez_standalone.json); run setup first
+== tree
+== end

@@ -71,10 +71,30 @@ export async function enabled(app, name) {
   return (await ev(app, name, "enabled")) === true;
 }
 
+// The view's toast (Main.qml: bottom centre, up to 520 px wide, shown 6 s
+// after each notice) lies above the page. A synthesized click at the centre
+// of an item under it would land on the toast and be lost (a candidate cause
+// of I03 B3, where "Try again" followed the refusal's "Not done" toast; the
+// other, the fake's control poll, is fixed in the fake). A user would close
+// the toast or wait; the test closes it, as its close button does, and says so.
+export async function uncover(app, name) {
+  if (!(await exists(app, "xmrAlpha.toast"))) return;
+  const t = JSON.parse(await ev(app, "xmrAlpha.toast",
+    "JSON.stringify({ v: visible, p: mapToItem(null, 0, 0), w: width, h: height })"));
+  if (!t.v) return;
+  const c = JSON.parse(await ev(app, name, "JSON.stringify(mapToItem(null, width / 2, height / 2))"));
+  if (c.x < t.p.x || c.x > t.p.x + t.w || c.y < t.p.y || c.y > t.p.y + t.h) return;
+  console.log(`    the toast covered ${name}; closed it before the click`);
+  await ev(app, "xmrAlpha.toast", "hide()");
+  await until(app, async () => !(await ev(app, "xmrAlpha.toast", "visible")), "the toast closed", 2000);
+}
+
 // Scrolls the item into view (salvage.md: a synthesized click lands at the
-// item's centre, so it must be on screen), then clicks it.
+// item's centre, so it must be on screen), closes a toast that covers it,
+// then clicks it.
 export async function click(app, name) {
   await ev(app, name, "scroll.contentItem.contentY = Math.max(0, Math.min(mapToItem(scroll.contentItem.contentItem, 0, 0).y - scroll.height / 3, scroll.contentItem.contentHeight - scroll.height))");
+  await uncover(app, name);
   const r = await app.inspector.send("click", { objectId: await idOf(app, name) });
   if (r.error) throw new Error(`click ${name}: ${r.error}`);
 }
@@ -154,14 +174,21 @@ export function fakeTest(name, fn) {
 
 // Every text and message of every item under the page (the scroll view, the
 // toast and the notices list included) that holds /Users/ or /private/.
+// Round 3 (R3-D5): the stagenet operator commands are left out, by their
+// objectNames only: they carry the install's absolute paths on purpose, so
+// they run verbatim in a terminal. `commands` counts the items left out.
+export const COMMAND_ITEMS = /^xmrAlpha\.lez\.(pauseCommands\.|pauseFailedCommands$|copyPauseFailedCommands$)/;
 export async function pathsOnPage(app) {
   const bad = await ev(app, "xmrAlpha.root", `(function () {
     var found = [];
     var seen = [];
+    var commands = 0;
     function check(item, key) {
       var v = item[key];
-      if (typeof v === "string" && /\\/Users\\/|\\/private\\//.test(v))
+      if (typeof v === "string" && /\\/Users\\/|\\/private\\//.test(v)) {
+        if (${COMMAND_ITEMS}.test(item.objectName || "")) { ++commands; return; }
         found.push((item.objectName || "?") + "." + key);
+      }
     }
     function walk(item, depth) {
       if (!item || depth > 80 || seen.indexOf(item) >= 0) return;
@@ -175,7 +202,7 @@ export async function pathsOnPage(app) {
     walk(root, 0);
     for (var n = 0; n < root.notices.length; ++n)
       if (/\\/Users\\/|\\/private\\//.test(root.notices[n].text)) found.push("notices[" + n + "]");
-    return JSON.stringify({ found: found, items: seen.length });
+    return JSON.stringify({ found: found, items: seen.length, commands: commands });
   })()`);
   return JSON.parse(bad);
 }

@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# Static checks of one platform's built .lgx (design 4.1 step 3, D18, T5;
+# review-feasibility M1, M2, M6; review-security L8). N05.
+#
+# Nothing from the package is executed: the Linux Nix sandbox has no
+# /lib64 interpreter (RF M2), so `--version` runs are runner steps, not here.
+# The only programs run are host tools: the pinned `lgx`, the Nix-built
+# `xmr-lez-image-id`, llvm-nm / llvm-readelf / llvm-objdump, jq, python3.
+#
+# Usage:
+#   check-static.sh --lgx FILE --variant NAME --version V \
+#                   --expected-images crates/xmr-lez-admin/src/expected_images.rs \
+#                   --out DIR [--work DIR]
+#   check-static.sh --self-test    (the version comparison of check 10 only)
+#
+# Tools are taken from PATH: lgx, xmr-lez-image-id, jq, python3, llvm-nm,
+# llvm-readelf, llvm-objdump, sha256sum (or shasum).
+#
+# Every check runs, each prints PASS or FAIL (WARN for the warning gates), and
+# the script exits 1 if any check failed. DIR receives report.txt, sha256s.txt
+# (every shipped file after bundling, so Monero's "after" hashes too: N04 F2),
+# sizes.json, glibc.txt and symbols.txt.
+set -euo pipefail
+export LC_ALL=C
+
+die() { echo "check-static: $*" >&2; exit 2; }
+
+# The Linux floor (design Q7): glibc 2.38, so Ubuntu 24.04+, Debian 13+,
+# Fedora 39+. Check 10 fails on any GLIBC_ symbol version above it.
+GLIBC_FLOOR=2.38
+# ver_gt A B: true when version A (dotted numbers) is above version B.
+ver_gt() {
+  [ "$1" != "$2" ] &&
+    [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)" = "$1" ]
+}
+self_test() {
+  local bad=0 a b want got
+  # A B want: "y" when A is above B. 2.39 above 2.38 is the case VD-5 found.
+  while read -r a b want; do
+    if ver_gt "$a" "$b"; then got=y; else got=n; fi
+    [ "$got" = "$want" ] || { echo "self-test: ver_gt $a $b gave $got, want $want" >&2; bad=1; }
+  done <<'CASES'
+2.39 2.38 y
+2.40 2.38 y
+3.0 2.38 y
+2.38 2.38 n
+2.34 2.38 n
+2.4 2.38 n
+2.17 2.38 n
+2.2.5 2.38 n
+2.38.1 2.38 y
+CASES
+  ver_gt "2.39" "$GLIBC_FLOOR" || { echo "self-test: floor $GLIBC_FLOOR lets GLIBC_2.39 through" >&2; bad=1; }
+  ver_gt "2.38" "$GLIBC_FLOOR" && { echo "self-test: floor $GLIBC_FLOOR refuses GLIBC_2.38" >&2; bad=1; }
+  [ "$bad" = 0 ] || exit 1
+  echo "check-static: self-test passed (GLIBC floor $GLIBC_FLOOR)"
+}
+if [ "${1:-}" = --self-test ]; then self_test; exit 0; fi
+
+lgx_file="" variant="" version="" expected_rs="" out="" work=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lgx) lgx_file=$2; shift 2 ;;
+    --variant) variant=$2; shift 2 ;;
+    --version) version=$2; shift 2 ;;
+    --expected-images) expected_rs=$2; shift 2 ;;
+    --out) out=$2; shift 2 ;;
+    --work) work=$2; shift 2 ;;
+    *) die "unknown argument $1" ;;
+  esac
+done
+[ -f "$lgx_file" ] || die "--lgx FILE is required"
+[ -n "$variant" ] || die "--variant is required"
+[ -n "$version" ] || die "--version is required"
+[ -f "$expected_rs" ] || die "--expected-images FILE is required"
+[ -n "$out" ] || die "--out DIR is required"
+for t in lgx xmr-lez-image-id jq python3 llvm-nm llvm-readelf llvm-objdump; do
+  command -v "$t" >/dev/null || die "$t not on PATH"
+done
+if command -v sha256sum >/dev/null; then sha() { sha256sum "$@"; }; else sha() { shasum -a 256 "$@"; }; fi
+
+mkdir -p "$out"
+[ -n "$work" ] || work=$(mktemp -d)
+mkdir -p "$work"
+report="$out/report.txt"
+: > "$report"
+fails=0 warns=0
+pass() { echo "PASS $*" | tee -a "$report"; }
+fail() { echo "FAIL $*" | tee -a "$report"; fails=$((fails + 1)); }
+warn() { echo "WARN $*" | tee -a "$report"; warns=$((warns + 1)); }
+note() { echo "     $*" | tee -a "$report"; }
+
+# The nine programs (design D9) and the data files every variant carries.
+programs="xmr-pilot xmr-observer xmr-coordinator xmr-lez-relayer xmr-lez-admin sequencer_service wallet monerod monero-wallet-rpc"
+guests="development/xmr_attest.bin development/xmr_consumer.bin stage-a/xmr_attest.bin stage-a/xmr_consumer.bin"
+datafiles="metadata.json LICENSE-MIT LICENSE-APACHE LICENSE.monero LICENSE.lez THIRD-PARTY-NOTICES.txt"
+datafiles="$datafiles programs/MANIFEST.json monero/SOURCE monero/files.sha256 monero/monero-hashes.txt qml/Main.qml"
+
+case "$variant" in
+  darwin-arm64) objfmt=macho ;;
+  linux-amd64|linux-arm64) objfmt=elf ;;
+  *) die "unknown variant $variant (darwin-arm64, linux-amd64, linux-arm64)" ;;
+esac
+
+echo "check-static: $(basename "$lgx_file"), variant $variant, version $version" | tee -a "$report"
+
+# ---- 1. The package: lgx verify, manifest, root layout --------------------
+if lgx verify "$lgx_file" > "$work/verify.txt" 2>&1; then
+  pass "lgx verify: $(head -1 "$work/verify.txt")"
+else
+  fail "lgx verify: $(tr '\n' ' ' < "$work/verify.txt")"
+fi
+
+# The archive's own entries (type, mode, size, name), read from the tar
+# headers: extraction applies a umask, so modes are checked here, not on disk.
+python3 -I - "$lgx_file" > "$work/entries.tsv" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    for m in t.getmembers():
+        kind = "d" if m.isdir() else "f" if m.isreg() else "l" if m.issym() else "h" if m.islnk() else "x"
+        name = m.name[2:] if m.name.startswith("./") else m.name
+        name = name.rstrip("/")
+        print(f"{kind}\t{m.mode & 0o7777:04o}\t{m.size}\t{name}\t{m.linkname}")
+PY
+
+manifest_json=$(python3 -I - "$lgx_file" <<'PY'
+import sys, tarfile
+with tarfile.open(sys.argv[1], "r:gz") as t:
+    for m in t.getmembers():
+        if m.name in ("manifest.json", "./manifest.json"):
+            sys.stdout.write(t.extractfile(m).read().decode())
+PY
+)
+m_name=$(jq -r .name <<<"$manifest_json")
+m_version=$(jq -r .version <<<"$manifest_json")
+m_variants=$(jq -r '.main | keys | join(",")' <<<"$manifest_json")
+m_main=$(jq -r --arg v "$variant" '.main[$v] // ""' <<<"$manifest_json")
+if [ "$m_name" = xmr_attestation_alpha ] && [ "$m_version" = "$version" ] && [ "$m_variants" = "$variant" ] && [ -n "$m_main" ]; then
+  pass "manifest: name $m_name, version $m_version, one variant $m_variants, main $m_main"
+else
+  fail "manifest: name '$m_name', version '$m_version' (want $version), variants '$m_variants' (want $variant), main '$m_main'"
+fi
+
+bad_root=$(awk -F'\t' -v v="variants/$variant" '
+  $4 == "manifest.json" || $4 == "assets" || $4 ~ /^assets\// || $4 == "variants" || $4 == v || index($4, v "/") == 1 { next }
+  { print $4 }' "$work/entries.tsv")
+if [ -z "$bad_root" ]; then pass "root layout: manifest.json, assets/, variants/$variant/ only"
+else fail "root layout: unexpected entries: $(echo $bad_root)"; fi
+
+# Extract the variant with the pinned lgx.
+rm -rf "$work/x"
+lgx extract "$lgx_file" --variant "$variant" --output "$work/x" > "$work/extract.txt" 2>&1 \
+  || { cat "$work/extract.txt" >&2; die "lgx extract failed"; }
+V="$work/x/$variant"
+[ -d "$V" ] || die "lgx extract gave no $V"
+
+# Variant entries, relative to the variant folder.
+awk -F'\t' -v v="variants/$variant/" 'index($4, v) == 1 { sub(v, "", $4); print }' OFS='\t' "$work/entries.tsv" > "$work/variant.tsv"
+
+# ---- 2. File list -----------------------------------------------------------
+missing=""
+has() { awk -F'\t' -v n="$1" '$1 == "f" && $4 == n { f = 1 } END { exit !f }' "$work/variant.tsv"; }
+for f in $programs "$m_main" $datafiles; do has "$f" || missing="$missing $f"; done
+for g in $guests; do has "programs/$g" || missing="$missing programs/$g"; done
+# Allowed besides the required set: the bundled libraries at the top
+# (nix-bundle-dir), the view's qml/ and its src/icons/, and the folders.
+unexpected=$(awk -F'\t' -v progs="$programs" -v main="$m_main" -v data="$datafiles" -v guests="$guests" '
+  BEGIN { n = split(progs " " main " " data, a, /[ \n]+/); for (i = 1; i <= n; i++) ok[a[i]] = 1
+          n = split(guests, g, / /); for (i = 1; i <= n; i++) ok["programs/" g[i]] = 1 }
+  $1 == "d" && ($4 == "programs" || $4 == "programs/development" || $4 == "programs/stage-a" || $4 == "monero" || $4 == "qml" || $4 == "src" || $4 == "src/icons") { next }
+  $1 == "f" && ($4 in ok) { next }
+  $1 == "f" && $4 ~ /^lib[^\/]*\.(dylib|so(\.[0-9.]+)?)$/ { next }
+  $1 == "f" && $4 ~ /^qml\/[^\/]+$/ { next }
+  $1 == "f" && $4 ~ /^src\/icons\/[^\/]+\.png$/ { next }
+  $1 == "l" && $4 ~ /^lib[^\/]*\.so(\.[0-9.]+)?$/ && $5 !~ /\// { next }
+  { print $1 " " $4 }' "$work/variant.tsv")
+nfiles=$(awk -F'\t' '$1 == "f"' "$work/variant.tsv" | wc -l | tr -d ' ')
+if [ -z "$missing" ] && [ -z "$unexpected" ]; then
+  pass "file list: $nfiles files; the 9 programs, $m_main, 4 guests, MANIFEST.json, licences, notices, metadata, Monero provenance, qml/Main.qml present; nothing unexpected"
+else
+  [ -z "$missing" ] || fail "file list: missing:$missing"
+  [ -z "$unexpected" ] || fail "file list: unexpected: $(echo $unexpected)"
+fi
+awk -F'\t' '$1 == "f" && $4 ~ /^lib/ { print "     bundled library: " $4 }' "$work/variant.tsv" | tee -a "$report"
+
+# ---- 3. Exec bits (from the archive headers) -------------------------------
+# Programs, the plugin and the bundled libraries: exactly 0755. Every other
+# file: 0644. Folders: 0755.
+modes_bad=$(awk -F'\t' -v progs="$programs" -v main="$m_main" '
+  BEGIN { n = split(progs " " main, a, / /); for (i = 1; i <= n; i++) x[a[i]] = 1 }
+  $1 == "d" { if ($2 != "0755") print $4 " " $2 " (folder, want 0755)"; next }
+  $1 == "f" && (($4 in x) || $4 ~ /^lib[^\/]*\.(dylib|so(\.[0-9.]+)?)$/) { if ($2 != "0755") print $4 " " $2 " (want 0755)"; next }
+  $1 == "f" { if ($2 != "0644") print $4 " " $2 " (want 0644)" }' "$work/variant.tsv")
+if [ -z "$modes_bad" ]; then pass "exec bits: 9 programs, the plugin and bundled libraries 0755; every other file 0644; folders 0755"
+else fail "exec bits: $(echo "$modes_bad" | tr '\n' ';')"; fi
+# On disk too, after the pinned lgx extracted them.
+noexec=""
+for p in $programs "$m_main"; do [ -x "$V/$p" ] || noexec="$noexec $p"; done
+if [ -z "$noexec" ]; then pass "exec bits after lgx extract: 10 of 10 executable"
+else fail "exec bits after lgx extract: not executable:$noexec"; fi
+
+# ---- 4. No file or folder with g+w or o+w (RS L8), in the whole archive ----
+gw=$(awk -F'\t' '{ m = substr($2, 3, 2); g = substr(m, 1, 1) + 0; o = substr(m, 2, 1) + 0;
+  if (g == 2 || g == 3 || g == 6 || g == 7 || o == 2 || o == 3 || o == 6 || o == 7) print $4 " " $2 }' "$work/entries.tsv")
+nent=$(wc -l < "$work/entries.tsv" | tr -d ' ')
+if [ -z "$gw" ]; then pass "no g+w or o+w: 0 of $nent archive entries"
+else fail "g+w or o+w: $(echo "$gw" | tr '\n' ';')"; fi
+
+# ---- 5. MANIFEST.json of the guests -----------------------------------------
+M="$V/programs/MANIFEST.json"
+mf_ok=1
+[ "$(jq -r .format "$M")" = "xmr-lez-prebuilt/v2" ] || { fail "MANIFEST.json: format is not xmr-lez-prebuilt/v2"; mf_ok=0; }
+[ "$(jq -r '[.programs[][]] | length' "$M")" = 4 ] || { fail "MANIFEST.json: does not list 4 guests"; mf_ok=0; }
+listed=$(jq -r '.programs[][] | .file' "$M" | sort | tr '\n' ' ')
+want=$(echo $guests | tr ' ' '\n' | sort | tr '\n' ' ')
+[ "$listed" = "$want" ] || { fail "MANIFEST.json: lists '$listed', want '$want'"; mf_ok=0; }
+while read -r f s n; do
+  have_s=$(sha "$V/programs/$f" | cut -d' ' -f1)
+  have_n=$(wc -c < "$V/programs/$f" | tr -d ' ')
+  if [ "$have_s" = "$s" ] && [ "$have_n" = "$n" ]; then note "$f sha256 $s, $n bytes: as MANIFEST.json"
+  else fail "MANIFEST.json: $f sha256 $have_s ($have_n B), manifest $s ($n B)"; mf_ok=0; fi
+done < <(jq -r '.programs[][] | "\(.file) \(.sha256) \(.bytes)"' "$M")
+[ "$mf_ok" = 1 ] && pass "MANIFEST.json: format v2, exactly the 4 guests, sha256 and length 4 of 4"
+
+# ---- 6. Image ids with the Nix-built tool, against MANIFEST.json and the
+#         trusted expected_images.rs (review-security H1) ---------------------
+# expected_images.rs entries: policy, program, image_id, mark, in that order.
+awk -F'"' '/^ *policy: "/ { p = $2 } /^ *program: "/ { q = $2 } /^ *image_id: "/ { i = $2 }
+  /^ *mark: "/ { print p " " q " " i " " $2 }' "$expected_rs" > "$work/expected.txt"
+[ "$(wc -l < "$work/expected.txt" | tr -d ' ')" = 4 ] || fail "expected_images.rs: did not find 4 entries"
+id_ok=1
+for g in $guests; do
+  pol=${g%%/*}; prog=$(basename "$g" .bin)
+  got=$(xmr-lez-image-id "$V/programs/$g" | jq -r .image_id)
+  got_words=$(xmr-lez-image-id "$V/programs/$g" | jq -c .image_id_words)
+  mf_id=$(jq -r --arg p "$pol" --arg q "$prog" '.programs[$p][$q].image_id' "$M")
+  mf_words=$(jq -c --arg p "$pol" --arg q "$prog" '.programs[$p][$q].image_id_words' "$M")
+  ex_id=$(awk -v p="$pol" -v q="$prog" '$1 == p && $2 == q { print $3 }' "$work/expected.txt")
+  if [ "$got" = "$mf_id" ] && [ "$got" = "$ex_id" ] && [ "$got_words" = "$mf_words" ]; then
+    note "$g image id $got: tool = MANIFEST.json = expected_images.rs"
+  else
+    fail "image id $g: tool $got, MANIFEST.json $mf_id, expected_images.rs ${ex_id:-none}, words $got_words vs $mf_words"; id_ok=0
+  fi
+done
+[ "$id_ok" = 1 ] && pass "image ids: 4 of 4 from xmr-lez-image-id equal MANIFEST.json and expected_images.rs"
+
+# ---- 7. Marks (P04: XMR-LEZ-PARAMS/2 + policy byte, exactly once) -----------
+count() { python3 -I -c 'import sys; print(open(sys.argv[1], "rb").read().count(sys.argv[2].encode()))' "$1" "$2"; }
+mk_ok=1
+for g in $guests; do
+  pol=${g%%/*}; prog=$(basename "$g" .bin)
+  case "$pol" in development) mine="XMR-LEZ-PARAMS/2D" other="XMR-LEZ-PARAMS/2S" ;; stage-a) mine="XMR-LEZ-PARAMS/2S" other="XMR-LEZ-PARAMS/2D" ;; esac
+  c_mine=$(count "$V/programs/$g" "$mine"); c_other=$(count "$V/programs/$g" "$other"); c_v1=$(count "$V/programs/$g" "XMR-LEZ-PARAMS/1")
+  mf_mark=$(jq -r --arg p "$pol" --arg q "$prog" '.programs[$p][$q].mark' "$M")
+  ex_mark=$(awk -v p="$pol" -v q="$prog" '$1 == p && $2 == q { print $4 }' "$work/expected.txt")
+  if [ "$c_mine" = 1 ] && [ "$c_other" = 0 ] && [ "$c_v1" = 0 ] && [ "$mf_mark" = "$mine" ] && [ "$ex_mark" = "$mine" ]; then
+    note "$g: $mine once, $other 0, XMR-LEZ-PARAMS/1 0"
+  else
+    fail "mark $g: $mine x$c_mine, $other x$c_other, /1 x$c_v1, manifest '$mf_mark', expected '$ex_mark'"; mk_ok=0
+  fi
+done
+[ "$mk_ok" = 1 ] && pass "marks: 4 of 4 guests carry their policy's v2 mark once, no other mark, no v1 mark"
+
+# ---- 8. No /Users/ path; no /nix/store in what the loader reads ------------
+# A /Users/<name> path in any shipped file fails. Two known cases do not:
+# - the bare string "/Users/" with nothing after it (the pilot's path
+#   redactor, crates/xmr-pilot/src/util.rs:234, looks for it);
+# - in the four guests only, rustc-demangle's source paths from the risc0
+#   Rust toolchain's prebuilt std ("/Users/remi/…/rustc-demangle-0.1.26/"):
+#   third-party bytes, pinned by the guests' sha256 and trusted image ids.
+GUEST_ALLOW="/Users/remi/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/rustc-demangle-0.1.26/src/"
+python3 -I - "$V" "$GUEST_ALLOW" > "$work/users.txt" <<'PY'
+import os, re, sys
+root, allow = sys.argv[1], sys.argv[2].encode()
+pat = re.compile(rb"/Users/[^/\x00\s\"'<>]+")
+for d, _, files in os.walk(root):
+    for f in sorted(files):
+        p = os.path.join(d, f); rel = os.path.relpath(p, root)
+        b = open(p, "rb").read()
+        bad = allowed = 0; first = b""
+        for m in pat.finditer(b):
+            s = b[m.start():m.start() + len(allow)]
+            if rel.startswith("programs/") and rel.endswith(".bin") and s == allow:
+                allowed += 1
+            else:
+                bad += 1; first = first or b[m.start():m.start() + 80]
+        if bad or allowed:
+            print(f"{rel}\t{bad}\t{allowed}\t{first!r}")
+PY
+users_bad=$(awk -F'\t' '$2 > 0' "$work/users.txt")
+if [ -z "$users_bad" ]; then
+  pass "no /Users/<name> path in $nfiles files"
+  awk -F'\t' '$3 > 0 { print "     allowed: " $1 ": " $3 " rzup std rustc-demangle path(s)" }' "$work/users.txt" | tee -a "$report"
+else
+  fail "/Users/<name> path: $(echo "$users_bad" | tr '\t\n' ' ;')"
+fi
+
+# Object files: Mach-O or ELF, by magic.
+objs=""
+while IFS= read -r -d '' f; do
+  magic=$(od -An -tx1 -N4 "$f" | tr -d ' \n')
+  case "$magic" in cffaedfe|cefaedfe|cafebabe|7f454c46) objs="$objs ${f#$V/}" ;; esac
+done < <(find "$V" -type f -print0 | sort -z)
+note "object files: $(echo $objs | wc -w | tr -d ' ') ($(echo $objs))"
+
+store_refs=""
+for o in $objs; do
+  if [ "$objfmt" = macho ]; then
+    llvm-objdump --macho --dylibs-used "$V/$o" | tail -n +2 > "$work/deps.txt"
+    llvm-objdump --macho --private-headers "$V/$o" | awk '/cmd LC_RPATH/ { r = 1 } r && /path / { print $2; r = 0 }' >> "$work/deps.txt"
+  else
+    llvm-readelf --dynamic-table --program-headers "$V/$o" 2>/dev/null | grep -E 'NEEDED|RPATH|RUNPATH|interpreter' > "$work/deps.txt" || true
+  fi
+  grep -q /nix/store "$work/deps.txt" && store_refs="$store_refs $o"
+done
+if [ -z "$store_refs" ]; then pass "no /nix/store in any load command, rpath, NEEDED, RUNPATH or interpreter ($(echo $objs | wc -w | tr -d ' ') object files)"
+else fail "/nix/store in load commands of:$store_refs"; fi
+
+# ---- 9. Size gates (D18) ------------------------------------------------------
+lgx_bytes=$(wc -c < "$lgx_file" | tr -d ' ')
+var_bytes=$(awk -F'\t' '$1 == "f" { s += $3 } END { printf "%d", s }' "$work/variant.tsv")
+gate() { # name bytes warn fail
+  if [ "$2" -gt "$4" ]; then fail "size $1: $2 B > $4 B"
+  elif [ "$2" -gt "$3" ]; then warn "size $1: $2 B > warning $3 B"; pass "size $1: $2 B <= $4 B"
+  else pass "size $1: $2 B (warn above $3, fail above $4)"; fi
+}
+gate "platform .lgx" "$lgx_bytes" 135000000 150000000
+gate "variant uncompressed" "$var_bytes" 250000000 300000000
+
+# ---- 10. Linux: the GLIBC_ and GLIBCXX_ floors (RF M1) ----------------------
+: > "$out/glibc.txt"
+if [ "$objfmt" = elf ]; then
+  hi_all=""
+  for o in $objs; do
+    llvm-readelf --version-info "$V/$o" 2>/dev/null > "$work/ver.txt" || true
+    g=$(grep -o 'GLIBC_[0-9][0-9.]*' "$work/ver.txt" | sed 's/GLIBC_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+    x=$(grep -o 'GLIBCXX_[0-9][0-9.]*' "$work/ver.txt" | sed 's/GLIBCXX_//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+    echo "$o GLIBC_${g:-none} GLIBCXX_${x:-none}" >> "$out/glibc.txt"
+    if [ -n "$g" ] && ver_gt "$g" "$GLIBC_FLOOR"; then hi_all="$hi_all $o:$g"; fi
+  done
+  sed 's/^/     /' "$out/glibc.txt" | tee -a "$report"
+  if [ -z "$hi_all" ]; then pass "GLIBC_: highest at most $GLIBC_FLOOR (the Linux floor) in every ELF; GLIBCXX_ recorded in glibc.txt"
+  else fail "GLIBC_ above the $GLIBC_FLOOR floor:$hi_all"; fi
+else
+  echo "n/a: $variant has no ELF files" > "$out/glibc.txt"
+  pass "GLIBC_/GLIBCXX_: not applicable on $variant"
+fi
+
+# ---- 11. No rapidsnark (design R12, T5) -------------------------------------
+# rapidsnark's own symbols (librapidsnark.a, libfr.a, libfq.a of
+# rust-rapidsnark v0.0.8): its C API (groth16_*), the ffiasm field code
+# (Fr_raw*, Fq_raw*, RawFr, RawFq) and its helpers. All symbols, local ones
+# included (llvm-nm -a), and on ELF the dynamic table too; and no library
+# named rapidsnark in any load command or NEEDED.
+RS_PAT='groth16_(prover|verify|proof_size|public_size)|Fr_raw|Fq_raw|RawFr|RawFq|BinFileUtils|CPlusPlusLogging|[Rr]apid[Ss]nark'
+: > "$out/symbols.txt"
+rs_bad=""
+for o in $objs; do
+  { llvm-nm -a "$V/$o" 2>/dev/null || true; [ "$objfmt" = elf ] && { llvm-nm -D "$V/$o" 2>/dev/null || true; }; } > "$work/nm.txt"
+  nsym=$(wc -l < "$work/nm.txt" | tr -d ' ')
+  hits=$(awk 'NF >= 2 && $(NF-1) != "U" && $(NF-1) != "u" { print $NF }' "$work/nm.txt" | grep -E -c "$RS_PAT" || true)
+  if [ "$objfmt" = macho ]; then llvm-objdump --macho --dylibs-used "$V/$o" > "$work/deps.txt"
+  else llvm-readelf --dynamic-table "$V/$o" > "$work/deps.txt" 2>/dev/null || true; fi
+  libs=$(grep -ci rapidsnark "$work/deps.txt" || true)
+  echo "$o symbols $nsym rapidsnark_symbols $hits rapidsnark_libs $libs" >> "$out/symbols.txt"
+  if [ "$hits" != 0 ] || [ "$libs" != 0 ]; then
+    rs_bad="$rs_bad $o($hits symbols, $libs libraries)"
+    awk 'NF >= 2 && $(NF-1) != "U" && $(NF-1) != "u" { print $NF }' "$work/nm.txt" | grep -E "$RS_PAT" | head -5 | sed "s|^|     $o: |" | tee -a "$report"
+  fi
+done
+if [ -z "$rs_bad" ]; then pass "no rapidsnark symbols or libraries in $(echo $objs | wc -w | tr -d ' ') object files (symbols.txt)"
+else fail "rapidsnark symbols or libraries in:$rs_bad"; fi
+
+# ---- Records ---------------------------------------------------------------
+( cd "$V" && find . -type f | sort | sed 's|^\./||' | while IFS= read -r f; do sha "$f"; done ) > "$out/sha256s.txt"
+lgx_sha=$(sha "$lgx_file" | cut -d' ' -f1)
+jq -n --arg v "$variant" --arg ver "$version" --arg sha "$lgx_sha" --argjson lb "$lgx_bytes" --argjson vb "$var_bytes" --argjson n "$nfiles" \
+  '{variant: $v, version: $ver, lgx_bytes: $lb, lgx_sha256: $sha, variant_uncompressed_bytes: $vb, files: $n,
+    gates: {lgx: {warn: 135000000, fail: 150000000}, variant_uncompressed: {warn: 250000000, fail: 300000000}}}' > "$out/sizes.json"
+
+echo "check-static: $fails failed, $warns warnings" | tee -a "$report"
+[ "$fails" = 0 ]

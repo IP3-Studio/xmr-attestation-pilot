@@ -40,12 +40,28 @@ impl Refusal {
 // ---------------------------------------------------------------------------
 // Test keys (design 7.6 `register-set`, ADM-4).
 
-/// Every public key of the test vectors (`alpha/vectors/*.json`: values of
-/// keys ending in `public_key`, and the keys of values of keys ending in
-/// `secret_key`) and of the unit tests' fixed secrets (`[i; 32]`).
+/// Every public key of the test vectors (`vectors/*.json`: values of keys
+/// ending in `public_key`, and the keys of values of keys ending in
+/// `secret_key`), of the unit tests' fixed secrets (`[i; 32]`) and of LEZ's
+/// published test accounts' secrets.
 #[derive(Clone, Debug, Default)]
 pub struct TestKeys {
     keys: BTreeSet<[u8; 32]>,
+}
+
+/// The vectors' keys as `build.rs` extracted them at build time (design
+/// 2.3, DEPS 1.3): `VECTOR_FILES`, `VECTOR_PUBLIC_KEYS`, `VECTOR_SECRET_KEYS`.
+mod compiled {
+    include!(concat!(env!("OUT_DIR"), "/test_vectors.rs"));
+}
+
+/// The vector files the compiled-in list was built from.
+pub fn compiled_vector_files() -> &'static [&'static str] {
+    compiled::VECTOR_FILES
+}
+
+fn chunks32(bytes: &'static [u8]) -> impl Iterator<Item = [u8; 32]> {
+    bytes.chunks_exact(32).map(|c| <[u8; 32]>::try_from(c).expect("32 bytes"))
 }
 
 /// The unit tests' fixed secrets: `[i; 32]` for observer `i` (the protocol
@@ -55,6 +71,9 @@ pub fn fixed_secret_public_keys() -> Vec<[u8; 32]> {
     (1..=255u8).filter_map(|i| bip340::public_key(&[i; 32]).ok()).collect()
 }
 
+/// The rule `build.rs` applies at build time; kept here so the tests can
+/// check that the compiled-in list is what this walk finds.
+#[cfg(test)]
 fn walk(v: &Value, key: Option<&str>, out: &mut BTreeSet<[u8; 32]>) {
     match v {
         Value::Object(m) => m.iter().for_each(|(k, x)| walk(x, Some(k), out)),
@@ -75,7 +94,8 @@ fn walk(v: &Value, key: Option<&str>, out: &mut BTreeSet<[u8; 32]>) {
 }
 
 impl TestKeys {
-    /// From JSON documents (the vectors) plus the fixed secrets.
+    /// From JSON documents (the vectors) plus the fixed secrets (tests).
+    #[cfg(test)]
     pub fn from_documents<'a>(docs: impl IntoIterator<Item = &'a Value>) -> TestKeys {
         let mut keys: BTreeSet<[u8; 32]> = fixed_secret_public_keys().into_iter().collect();
         for d in docs {
@@ -84,8 +104,22 @@ impl TestKeys {
         TestKeys { keys }
     }
 
-    /// Reads every `*.json` in `dir`. A missing or unreadable folder is an
-    /// error: without it the rule cannot be applied.
+    /// `register-set`'s list (design 2.3): compiled in, nothing read at run
+    /// time. The vectors' public keys, the public keys of their secrets, the
+    /// fixed secrets' and LEZ's published test keys.
+    pub fn compiled() -> TestKeys {
+        debug_assert_eq!(compiled::VECTOR_PUBLIC_KEYS.len(), 32 * compiled::VECTOR_PUBLIC_KEY_COUNT);
+        debug_assert_eq!(compiled::VECTOR_SECRET_KEYS.len(), 32 * compiled::VECTOR_SECRET_KEY_COUNT);
+        let mut keys: BTreeSet<[u8; 32]> = fixed_secret_public_keys().into_iter().collect();
+        keys.extend(chunks32(compiled::VECTOR_PUBLIC_KEYS));
+        keys.extend(chunks32(compiled::VECTOR_SECRET_KEYS).filter_map(|s| bip340::public_key(&s).ok()));
+        keys.extend(lez_published_public_keys());
+        TestKeys { keys }
+    }
+
+    /// Reads every `*.json` in `dir` (tests only: the tool itself uses
+    /// [`TestKeys::compiled`]). A missing or unreadable folder is an error.
+    #[cfg(test)]
     pub fn load(dir: &Path) -> Result<TestKeys, String> {
         let mut docs = Vec::new();
         let entries = fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -113,7 +147,7 @@ impl TestKeys {
 
 /// The public keys of LEZ's published test accounts' secrets
 /// (`crate::sweep::PUBLISHED`, `Justfile:178-179`): published, so never an
-/// observer key on an app-dev deployment.
+/// observer key on a real deployment.
 pub fn lez_published_public_keys() -> Vec<[u8; 32]> {
     crate::sweep::PUBLISHED
         .iter()
@@ -124,21 +158,22 @@ pub fn lez_published_public_keys() -> Vec<[u8; 32]> {
 
 impl TestKeys {
     /// Adds keys to the set (additive; the vectors' keys stay).
+    #[cfg(test)]
     pub fn with_keys(mut self, keys: impl IntoIterator<Item = [u8; 32]>) -> TestKeys {
         self.keys.extend(keys);
         self
     }
 }
 
-/// The test keys `register-set` applies to `kind`: the vectors and the
-/// unit tests' fixed secrets for every kind, and for app-dev also LEZ's
-/// published test keys. Stagenet, dev and throwaway are as before.
-pub fn test_keys_for(kind: crate::layout::Kind, vectors: &Path) -> Result<TestKeys, String> {
-    let keys = TestKeys::load(vectors)?;
-    Ok(if kind == crate::layout::Kind::AppDev { keys.with_keys(lez_published_public_keys()) } else { keys })
+/// The test keys `register-set` applies (design 2.3): one compiled-in list
+/// for every kind. Real kinds (stagenet, dev, app-dev, app-stagenet) refuse
+/// any key on it; throwaway accepts only keys on it.
+pub fn test_keys() -> TestKeys {
+    TestKeys::compiled()
 }
 
-/// `stagenet` and `dev` refuse any test key; `throwaway` accepts only test keys.
+/// `stagenet` and `dev` (and so app-stagenet and app-dev, stored as them)
+/// refuse any test key; `throwaway` accepts only test keys.
 pub fn check_test_key_rule(kind: DeploymentKind, registry: &Registry, keys: &TestKeys) -> Result<(), Refusal> {
     let observers = registry.observers();
     match kind {
@@ -599,6 +634,87 @@ pub fn check_agreement_fields(a: &xmr_pilot_json::Agreement, policy: Policy) -> 
     st.check_policy(policy).map_err(|e| refusal(e.name(), "the agreement fails the deployment's policy"))
 }
 
+// ---------------------------------------------------------------------------
+// B1 binding (design 2.3, review-security H1 fix 5).
+
+/// `consumer-config` binds C only to a verified P (RS H1 fix 5): just before
+/// the first `SetConfig` (and every later one) P's header at the loader must
+/// exist, be immutable and carry the compiled-in image id of `policy`'s
+/// `xmr_attest` (`expected_images.rs`, never the shipped manifest). C's
+/// header is held to the same rule, since `SetConfig` goes to C. B1's
+/// binding is write-once per app and stagenet has no reset (Q5), so a
+/// binding to a wrong P could never be undone on that install.
+pub fn check_bound_programs(
+    policy: &str,
+    attest: Option<&xmr_lez_client::readback::LoaderHeader>,
+    consumer: Option<&xmr_lez_client::readback::LoaderHeader>,
+) -> Result<(), Refusal> {
+    for (which, program, header) in [("attest (P)", "xmr_attest", attest), ("consumer (C)", "xmr_consumer", consumer)] {
+        let Some(image) = crate::expected_images::expected(policy, program) else {
+            return Err(refusal("UnverifiedProgram", format!("no compiled-in image id for {program} under policy {policy:?}")));
+        };
+        let Some(h) = header else {
+            return Err(refusal("UnverifiedProgram", format!("{which} has no header at the loader; deploy --immutable first"))
+                .with("program", json!(which)));
+        };
+        if h.image_id != image.words || h.image_id_hex() != image.image_id || !h.immutable {
+            return Err(refusal(
+                "UnverifiedProgram",
+                format!(
+                    "{which}'s header reads image {} immutable {}; consumer-config binds only the compiled-in {} {} immutable true (expected_images.rs, review-security H1)",
+                    h.image_id_hex(),
+                    h.immutable,
+                    policy,
+                    image.image_id
+                ),
+            )
+            .with("program", json!(which))
+            .with("read_image_id", json!(h.image_id_hex()))
+            .with("read_immutable", json!(h.immutable))
+            .with("expected_image_id", json!(image.image_id)));
+        }
+    }
+    Ok(())
+}
+
+/// B1: `CFG.attest_program` is written once. A stored CFG that names
+/// another P than this deployment's would make C refuse the `SetConfig`
+/// (`BadConfig`); it is refused here first, before anything is sent.
+pub fn check_cfg_rebind(stored: Option<&CfgRecord>, p: &[u8; 32]) -> Result<(), Refusal> {
+    match stored {
+        Some(c) if c.attest_program != *p => Err(refusal(
+            "BadConfig",
+            format!(
+                "CFG for app {:?} is bound to attest program {}, not this deployment's {}; the binding is write-once (B1)",
+                c.app_id,
+                ids::to_base58(&c.attest_program),
+                ids::to_base58(p)
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `create-agreement` (design 2.3, ADM 4 B1): `CFG.attest_program` must be
+/// this deployment's P, else every `Consume` naming P would exit 83 at
+/// stage 1. No CFG is `NotConfigured`.
+pub fn check_cfg_attest_program(cfg: Option<&CfgRecord>, app_id: &str, p: &[u8; 32]) -> Result<(), Refusal> {
+    let Some(c) = cfg else {
+        return Err(refusal("NotConfigured", format!("no CFG record for app {app_id:?}: run consumer-config first")));
+    };
+    if c.attest_program != *p {
+        return Err(refusal(
+            "AttestProgramMismatch",
+            format!(
+                "CFG for app {app_id:?} names attest program {}, not this deployment's {}",
+                ids::to_base58(&c.attest_program),
+                ids::to_base58(p)
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// What consumption would refuse anyway (C8, C9), and expiry at creation
 /// (4.6 step 6).
 pub fn check_agreement_against_cfg(a: &xmr_pilot_json::Agreement, cfg: Option<&CfgRecord>, next_height: u64) -> Result<(), Refusal> {
@@ -715,34 +831,64 @@ mod tests {
         Registry::new(t, observers, 101).unwrap()
     }
 
-    /// spec/APP-v1-alpha.md 9 (a): app-dev refuses test keys as dev does,
-    /// and LEZ's published test keys too; the other kinds are unchanged.
+    /// The repository's vectors, read by the tests only (the tool never
+    /// reads them: [`TestKeys::compiled`]).
+    fn repo_vectors() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vectors")
+    }
+
+    /// Design 2.3: the compiled-in list is exactly what the run-time read of
+    /// `vectors/*.json` gave, plus LEZ's published keys; built from every
+    /// vector file.
     #[test]
-    fn app_dev_refuses_test_keys_and_lezs_published_keys() {
-        use crate::layout::Kind;
-        let vectors = crate::layout::alpha_dir(None).join("vectors");
-        let app_dev = test_keys_for(Kind::AppDev, &vectors).unwrap();
-        let dev = test_keys_for(Kind::Dev, &vectors).unwrap();
+    fn the_compiled_in_list_is_the_vectors_plus_lezs_published_keys() {
+        let compiled = TestKeys::compiled();
+        let read = TestKeys::load(&repo_vectors()).unwrap();
         let published = lez_published_public_keys();
         assert_eq!(published.len(), 2);
-        assert!(published.iter().all(|k| app_dev.contains(k)));
-        assert!(published.iter().all(|k| !dev.contains(k)), "dev's key set is as before");
-        assert_eq!(app_dev.len(), dev.len() + 2);
-        assert_eq!(dev.len(), TestKeys::load(&vectors).unwrap().len());
-        // Stored as dev, so the dev rule applies: unit-test keys refused.
-        let test_set = reg(&[1, 2, 3, 4, 5], 3, 0);
-        assert_eq!(check_test_key_rule(Kind::AppDev.stored(), &test_set, &app_dev).unwrap_err().name, "TestKeyOnRealDeployment");
-        assert!(check_test_key_rule(Kind::AppDev.stored(), &real_like(3), &app_dev).is_ok());
-        // One observer on a LEZ published key is refused on app-dev.
-        let mut obs: Vec<Observer> = real_like(3).observers().to_vec();
-        obs[2].public_key = published[0];
-        let with_published = Registry::new(3, obs, 7).unwrap();
-        let e = check_test_key_rule(Kind::AppDev.stored(), &with_published, &app_dev).unwrap_err();
-        assert_eq!(e.name, "TestKeyOnRealDeployment");
-        assert_eq!(e.extra["observers"], json!(["observer-3"]));
-        // A key from alpha/vectors (not a fixed secret's) is refused too.
+        assert!(published.iter().all(|k| compiled.contains(k) && !read.contains(k)));
+        assert_eq!(compiled.keys, read.clone().with_keys(published).keys, "build.rs extracts exactly what walk() finds");
+        assert!(compiled.len() > 4000, "{}", compiled.len());
+        let mut files: Vec<String> = fs::read_dir(repo_vectors())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+            .filter(|n| n.ends_with(".json"))
+            .collect();
+        files.sort();
+        assert_eq!(compiled_vector_files(), files.as_slice());
+        assert_eq!(test_keys().len(), compiled.len());
+    }
+
+    /// Design 2.3: no run-time read of `vectors/` or the alpha folder. The
+    /// tool's sources name no `vectors` path outside tests and build.rs.
+    #[test]
+    fn no_run_time_read_of_vectors() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for e in fs::read_dir(&src).unwrap() {
+            let p = e.unwrap().path();
+            let text = fs::read_to_string(&p).unwrap();
+            // Only the part before the file's tests.
+            let code = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for (i, line) in code.lines().enumerate() {
+                let l = line.trim_start();
+                if l.starts_with("//") {
+                    continue;
+                }
+                assert!(!l.contains("\"vectors\"") && !l.contains("vectors_dir") && !l.contains("TestKeys::load("), "{}:{}: {line}", p.display(), i + 1);
+            }
+        }
+    }
+
+    /// spec/APP-v1-alpha.md 9 (a), design 2.3: app-dev and app-stagenet
+    /// refuse test keys (stored as dev and stagenet), LEZ's published test
+    /// keys and the vectors' keys included.
+    #[test]
+    fn app_kinds_refuse_test_keys_and_lezs_published_keys() {
+        use crate::layout::Kind;
+        let keys = test_keys();
+        let published = lez_published_public_keys();
         let fixed = fixed_secret_public_keys();
-        let vector_only: Vec<[u8; 32]> = TestKeys::load(&vectors).unwrap().keys.into_iter().filter(|k| !fixed.contains(k)).collect();
+        let vector_only: Vec<[u8; 32]> = TestKeys::load(&repo_vectors()).unwrap().keys.into_iter().filter(|k| !fixed.contains(k)).collect();
         assert!(!vector_only.is_empty(), "the vectors hold keys of their own");
         // (Some vector keys are invalid on purpose; use one the registry takes.)
         let with_vector = vector_only
@@ -753,7 +899,20 @@ mod tests {
                 Registry::new(3, obs, 9).ok()
             })
             .expect("a valid vector key");
-        assert_eq!(check_test_key_rule(Kind::AppDev.stored(), &with_vector, &app_dev).unwrap_err().name, "TestKeyOnRealDeployment");
+        let mut obs: Vec<Observer> = real_like(3).observers().to_vec();
+        obs[2].public_key = published[0];
+        let with_published = Registry::new(3, obs, 7).unwrap();
+        let test_set = reg(&[1, 2, 3, 4, 5], 3, 0);
+        for kind in [Kind::AppDev, Kind::AppStagenet, Kind::Stagenet, Kind::Dev] {
+            assert_eq!(check_test_key_rule(kind.stored(), &test_set, &keys).unwrap_err().name, "TestKeyOnRealDeployment", "{kind:?}");
+            assert!(check_test_key_rule(kind.stored(), &real_like(3), &keys).is_ok(), "{kind:?}");
+            let e = check_test_key_rule(kind.stored(), &with_published, &keys).unwrap_err();
+            assert_eq!((e.name.as_str(), &e.extra["observers"]), ("TestKeyOnRealDeployment", &json!(["observer-3"])), "{kind:?}");
+            assert_eq!(check_test_key_rule(kind.stored(), &with_vector, &keys).unwrap_err().name, "TestKeyOnRealDeployment", "{kind:?}");
+        }
+        // Throwaway accepts only keys on the list.
+        assert!(check_test_key_rule(Kind::Throwaway.stored(), &test_set, &keys).is_ok());
+        assert_eq!(check_test_key_rule(Kind::Throwaway.stored(), &real_like(3), &keys).unwrap_err().name, "NonTestKeyOnThrowaway");
     }
 
     #[test]
@@ -797,11 +956,10 @@ mod tests {
         assert!(keys.contains(&bip340::public_key(&sk).unwrap()));
         assert!(!keys.contains(&[0x11; 32]), "only *public_key and *secret_key values count");
         // The real vectors load and hold the protocol tests' keys.
-        let alpha = crate::layout::alpha_dir(None);
-        let all = TestKeys::load(&alpha.join("vectors")).unwrap();
+        let all = TestKeys::load(&repo_vectors()).unwrap();
         assert!(all.contains(&bip340::public_key(&[1; 32]).unwrap()));
         assert!(all.len() > 300, "{}", all.len());
-        assert!(TestKeys::load(&alpha.join("no-such-folder")).is_err());
+        assert!(TestKeys::load(&repo_vectors().join("no-such-folder")).is_err());
     }
 
     #[test]
@@ -813,7 +971,7 @@ mod tests {
         let Ok(bytes) = fs::read(&path) else { return };
         let v = xmr_pilot_json::strict_json::parse(&bytes).unwrap();
         let reg = xmr_pilot_json::parse_registry(&v["deployment"], "deployment").unwrap();
-        let keys = TestKeys::load(&alpha.join("vectors")).unwrap();
+        let keys = test_keys();
         assert!(check_test_key_rule(DeploymentKind::Stagenet, &reg, &keys).is_ok());
         assert!(check_test_key_rule(DeploymentKind::Throwaway, &reg, &keys).is_err());
     }
@@ -952,7 +1110,7 @@ mod tests {
         assert!(check_config_sets(3, &s, &[Some(r3.clone()), Some(r3.clone())]).is_ok());
         assert_eq!(check_config_sets(3, &s, &[Some(r3.clone()), None]).unwrap_err().name, "UnknownObserverSet");
         assert_eq!(check_config_sets(4, &s, &[Some(r3.clone()), Some(r3)]).unwrap_err().name, "BelowConsumerMinimum");
-        let stored = CfgRecord { app_id: "a".into(), paused: true, min_threshold: 3, max_amount_atomic: 9, allowed_sets: vec![[1; 32], [2; 32]] };
+        let stored = CfgRecord { app_id: "a".into(), paused: true, min_threshold: 3, max_amount_atomic: 9, allowed_sets: vec![[1; 32], [2; 32]], attest_program: [0x50; 32] };
         assert_eq!(dropped_sets(Some(&stored), &[[2; 32]]), vec!["01".repeat(32)]);
         assert!(dropped_sets(Some(&stored), &[[1; 32], [2; 32], [3; 32]]).is_empty());
         assert!(dropped_sets(None, &[[1; 32]]).is_empty());
@@ -997,6 +1155,7 @@ mod tests {
             min_threshold: 3,
             max_amount_atomic: 10_000_000_000_000,
             allowed_sets: vec![[0x9b; 32]],
+            attest_program: [0x50; 32],
         };
         assert!(check_agreement_against_cfg(&a, Some(&cfg), 10).is_ok(), "a paused CFG does not stop creation");
         assert_eq!(check_agreement_against_cfg(&a, None, 10).unwrap_err().name, "NotConfigured");
@@ -1088,7 +1247,7 @@ mod tests {
         // APP and CFG must exist.
         assert_eq!(check_app_known(None, app_id).unwrap_err().name, "UnknownApp");
         assert!(check_app_known(Some(&app(1)), app_id).is_ok());
-        let cfg = CfgRecord { app_id: app_id.into(), paused: true, min_threshold: 3, max_amount_atomic: 1, allowed_sets: vec![set(1)] };
+        let cfg = CfgRecord { app_id: app_id.into(), paused: true, min_threshold: 3, max_amount_atomic: 1, allowed_sets: vec![set(1)], attest_program: [0x50; 32] };
         assert_eq!(check_cfg_known(None, app_id).unwrap_err().name, "NotConfigured");
         assert!(check_cfg_known(Some(&cfg), app_id).is_ok());
         // block-agreement: refused only once consumed.
@@ -1148,7 +1307,7 @@ mod tests {
             assert!(ExpectedSets::parse(&bad).is_err(), "{bad:?}");
         }
 
-        let cfg = |sets: Vec<[u8; 32]>| CfgRecord { app_id: "a".into(), paused: false, min_threshold: 3, max_amount_atomic: 9, allowed_sets: sets };
+        let cfg = |sets: Vec<[u8; 32]>| CfgRecord { app_id: "a".into(), paused: false, min_threshold: 3, max_amount_atomic: 9, allowed_sets: sets, attest_program: [0x50; 32] };
         let stored = cfg(vec![a, b]);
         // Without the option: nothing is compared.
         assert!(check_expected_sets(None, Some(&stored)).is_ok());
@@ -1190,5 +1349,58 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(dir.join(CONFIG_LOCK_FILE)).unwrap().permissions());
         assert_eq!(mode & 0o777, 0o600);
         fs::remove_dir_all(&dir).unwrap();
+    }
+    fn loader_header(words: [u32; 8], immutable: bool) -> xmr_lez_client::readback::LoaderHeader {
+        xmr_lez_client::readback::LoaderHeader { image_id: words, program_first_segment: [7; 32], immutable }
+    }
+
+    /// RS H1 fix 5: only an immutable P (and C) with the compiled-in image
+    /// id of the deployment's policy is bound; anything else is refused.
+    #[test]
+    fn consumer_config_binds_only_a_verified_p() {
+        use crate::expected_images::{expected, ALL};
+        for policy in ["development", "stage-a"] {
+            let p = expected(policy, "xmr_attest").unwrap();
+            let c = expected(policy, "xmr_consumer").unwrap();
+            let (hp, hc) = (loader_header(p.words, true), loader_header(c.words, true));
+            assert!(check_bound_programs(policy, Some(&hp), Some(&hc)).is_ok(), "{policy}");
+            let name = |r: Result<(), Refusal>| r.unwrap_err().name;
+            // No header, mutable, another image (the other policy's, C's, one word off).
+            assert_eq!(name(check_bound_programs(policy, None, Some(&hc))), "UnverifiedProgram");
+            assert_eq!(name(check_bound_programs(policy, Some(&loader_header(p.words, false)), Some(&hc))), "UnverifiedProgram");
+            let other = ALL.iter().find(|e| e.program == "xmr_attest" && e.policy != policy).unwrap();
+            let e = check_bound_programs(policy, Some(&loader_header(other.words, true)), Some(&hc)).unwrap_err();
+            assert_eq!((e.name.as_str(), e.extra["program"].as_str()), ("UnverifiedProgram", Some("attest (P)")));
+            assert_eq!(e.extra["expected_image_id"], json!(p.image_id));
+            assert_eq!(name(check_bound_programs(policy, Some(&loader_header(c.words, true)), Some(&hc))), "UnverifiedProgram");
+            let mut w = p.words;
+            w[7] ^= 1;
+            assert_eq!(name(check_bound_programs(policy, Some(&loader_header(w, true)), Some(&hc))), "UnverifiedProgram");
+            // C is held to the same rule.
+            let e = check_bound_programs(policy, Some(&hp), Some(&loader_header(c.words, false))).unwrap_err();
+            assert_eq!(e.extra["program"], json!("consumer (C)"));
+            assert!(check_bound_programs(policy, Some(&hp), None).is_err());
+        }
+        assert_eq!(check_bound_programs("prod", None, None).unwrap_err().name, "UnverifiedProgram");
+        // The refusal exits 2 (refused_locally), with the read and expected ids.
+        let f: crate::Fail = check_bound_programs("stage-a", None, None).unwrap_err().into();
+        let (v, status) = crate::failure_json("consumer-config", Some("d"), &f);
+        assert_eq!((status, v["stage"].as_str(), v["code_name"].as_str()), (2, Some("refused_locally"), Some("UnverifiedProgram")));
+    }
+
+    /// B1: CFG names P once; consumer-config refuses a rebind before sending,
+    /// create-agreement refuses a CFG bound to another P (exit code 83's name).
+    #[test]
+    fn cfg_attest_program_binding() {
+        let p = [0x50; 32];
+        let cfg = |ap: [u8; 32]| CfgRecord { app_id: "a".into(), paused: true, min_threshold: 3, max_amount_atomic: 9, allowed_sets: vec![[1; 32]], attest_program: ap };
+        assert!(check_cfg_rebind(None, &p).is_ok());
+        assert!(check_cfg_rebind(Some(&cfg(p)), &p).is_ok());
+        assert_eq!(check_cfg_rebind(Some(&cfg([0x51; 32])), &p).unwrap_err().name, "BadConfig");
+        assert!(check_cfg_attest_program(Some(&cfg(p)), "a", &p).is_ok());
+        assert_eq!(check_cfg_attest_program(None, "a", &p).unwrap_err().name, "NotConfigured");
+        let e = check_cfg_attest_program(Some(&cfg([0x51; 32])), "a", &p).unwrap_err();
+        assert_eq!(e.name, "AttestProgramMismatch");
+        assert_eq!(xmr_lez_client::wire::ExitCode::from_name(&e.name).map(|c| c.code()), Some(83));
     }
 }

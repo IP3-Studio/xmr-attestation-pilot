@@ -94,8 +94,9 @@ test("fake badge, paused badge, mode badge and the fixed texts", () => {
   assert.deepEqual(plain(paused), { visible: true, text: "CONSUMPTION PAUSED", tone: "bad" });
   assert.equal(alpha.modeBadge(state()).text, "DEV · REGTEST");
   assert.equal(alpha.modeBadge(state({ mode: "stagenet" })).text, "STAGENET");
-  assert.equal(alpha.LEZ_BADGE, "LEZ: STANDALONE · ONE SEQUENCER · THIS MAC");
-  assert.equal(alpha.ALPHA_BADGE, "ALPHA · ONE OPERATOR · ONE MAC");
+  assert.equal(alpha.LEZ_BADGE, "LEZ: STANDALONE · ONE SEQUENCER · THIS COMPUTER");
+  // R3-D4 (round 3, U02): "this computer", not "this Mac".
+  assert.equal(alpha.ALPHA_BADGE, "ALPHA · ONE OPERATOR · ONE COMPUTER");
 });
 
 // ----------------------------------------------------------------- the lane
@@ -228,9 +229,9 @@ test("blocked is red; permanent refusals and lez_error red; refusals that may pa
                "this observer set is not allowed for the app on LEZ (SetNotAllowed)");
   assert.equal(laneOf(later).failed, false);
   // shown_as from the pilot wins over the view's own 7.5 table.
-  const shown = withSteps(step("published", { shown_as: "accepted by LEZ (one sequencer on this Mac), block 61" }),
+  const shown = withSteps(step("published", { shown_as: "accepted by LEZ (one sequencer on this computer), block 61" }),
                           step("not_submitted"));
-  assert.equal(stepOf(shown, "publish").text, "accepted by LEZ (one sequencer on this Mac), block 61");
+  assert.equal(stepOf(shown, "publish").text, "accepted by LEZ (one sequencer on this computer), block 61");
   assert.equal(stepOf(shown, "publish").depth_text, "4 blocks deep");
   assert.equal(stepOf(shown, "publish").fee_text, "fee 8662400");
   assert.equal(alpha.refusalText("SomethingNew"), "SomethingNew");
@@ -264,7 +265,7 @@ test("pre-checked here and accepted by LEZ are two lines; the consumed panel", (
                 completed_at_lez_height: "67" };
   const s = withSteps(step("published"), step("consumed", { block: "67", depth: "1", act }));
   const a = s.agreements[0];
-  assert.equal(alpha.precheckedLine(a), "Pre-checked here: 3 observer approvals verified on this Mac");
+  assert.equal(alpha.precheckedLine(a), "Pre-checked here: 3 observer approvals verified on this computer");
   assert.equal(alpha.acceptedLine(a, s), "Accepted by LEZ in block 61, 4 blocks deep");
   const panel = plain(alpha.consumedPanel(a, s));
   assert.equal(panel.title, "Workflow completed on LEZ");
@@ -528,17 +529,25 @@ test("M7: a failed or pending pause holds Consume app-wide; the failed one names
     const s = state({ agreements: [ready, marked(pause)] });
     assert.equal(alpha.canConsume(s.agreements[0], s), !held, `pause ${pause}`);
   }
-  const sn = state({ mode: "stagenet", lezFields: { deployment: "stagenet" }, agreements: [ready, marked("failed")] });
+  // R3-D5 (round 3, U02): the command is lez.admin's prefix, the
+  // subcommand, lez.admin's args, then its own options; none without it.
+  const admin = { prefix: "PATH=/usr/bin:/bin '/opt/app x/xmr-lez-admin'",
+                  args: "--deployment stagenet --root '/data x/stagenet/lez' --app-id xmr-attestation-pilot-alpha" };
+  const sn = state({ mode: "stagenet", lezFields: { deployment: "stagenet", admin }, agreements: [ready, marked("failed")] });
   assert.equal(alpha.pauseFailed(sn).length, 1);
   assert.equal(alpha.pauseCommand(alpha.pauseFailed(sn)[0], sn),
-               'xmr-lez-admin consumer-pause --deployment stagenet --app-id xmr-attestation-pilot-alpha --reason "SUSPECT_REORG cccccccccccccccc"');
-  const eq = state({ mode: "stagenet", agreements: [agreement({ marks: { suspect_reorg: false, equivocation: true, pause: "failed" } })] });
+               "PATH=/usr/bin:/bin '/opt/app x/xmr-lez-admin' consumer-pause --deployment stagenet --root '/data x/stagenet/lez' "
+               + '--app-id xmr-attestation-pilot-alpha --reason "SUSPECT_REORG cccccccccccccccc"');
+  const noAdmin = state({ mode: "stagenet", lezFields: { deployment: "stagenet" }, agreements: [ready, marked("failed")] });
+  assert.equal(alpha.pauseCommand(alpha.pauseFailed(noAdmin)[0], noAdmin), "", "no lez.admin: no command");
+  const eq = state({ mode: "stagenet", lezFields: { deployment: "stagenet", admin },
+                     agreements: [agreement({ marks: { suspect_reorg: false, equivocation: true, pause: "failed" } })] });
   assert.match(alpha.pauseCommand(eq.agreements[0], eq), /--reason "EQUIVOCATION a{16}"$/);
   const closedMark = { ...marked("failed"), stage: "closed" };
   const released = state({ agreements: [ready, closedMark] });
   assert.equal(alpha.canConsume(released.agreements[0], released), true, "closing the marked agreement releases the hold");
-  const dev = state({ agreements: [marked("failed")] });
-  assert.equal(alpha.pauseCommand(dev.agreements[0], dev), "", "dev: no command (its deployment is a path)");
+  const dev = state({ lezFields: { admin }, agreements: [marked("failed")] });
+  assert.equal(alpha.pauseCommand(dev.agreements[0], dev), "", "dev: no command (Start dev over resets dev)");
 });
 
 test("L2 and L3: the view's guards and no funder address from state", () => {

@@ -1,0 +1,52 @@
+# lez_standalone.py's output for case w05_exists_then_force (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet", "--port", "18856"]
+== exit 0
+== stdout
+{
+  "LEE_WALLET_HOME_DIR": "@BASE@/wallet",
+  "wallet_config": {
+    "sequencer": {
+      "sequencer_addr": "http://127.0.0.1:18856"
+    },
+    "seq_poll_timeout": "1s",
+    "seq_tx_poll_max_blocks": 120,
+    "seq_poll_max_retries": 10,
+    "seq_block_poll_max_amount": 100
+  }
+}
+== stderr
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet", "--port", "18856"]
+== exit 1
+== stdout
+== stderr
+error: @BASE@/wallet/wallet_config.json exists (use --force to overwrite)
+== step ["--bin-dir", "@BIN@", "wallet-config", "--wallet-home", "@BASE@/wallet", "--port", "18858", "--force", "--poll", "2s", "--poll-count", "30"]
+== exit 0
+== stdout
+{
+  "LEE_WALLET_HOME_DIR": "@BASE@/wallet",
+  "wallet_config": {
+    "sequencer": {
+      "sequencer_addr": "http://127.0.0.1:18858"
+    },
+    "seq_poll_timeout": "2s",
+    "seq_tx_poll_max_blocks": 30,
+    "seq_poll_max_retries": 10,
+    "seq_block_poll_max_amount": 100
+  }
+}
+== stderr
+== tree
+wallet/ 700
+wallet/wallet_config.json 600
+== file wallet/wallet_config.json
+{
+    "sequencer": {
+        "sequencer_addr": "http://127.0.0.1:18858"
+    },
+    "seq_poll_timeout": "2s",
+    "seq_tx_poll_max_blocks": 30,
+    "seq_poll_max_retries": 10,
+    "seq_block_poll_max_amount": 100
+}
+== end

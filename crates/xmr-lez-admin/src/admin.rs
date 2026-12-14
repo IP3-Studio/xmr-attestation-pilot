@@ -44,7 +44,7 @@ fn ctx(a: &Args, flags: &[&str]) -> Result<Ctx, Fail> {
     let (c, warnings) = open(&l)?;
     let deployed = |p: &Option<xmr_lez_client::files::ProgramInfo>| p.as_ref().is_some_and(|p| p.header_readback.is_some());
     if !deployed(&c.deployment.attest) || !deployed(&c.deployment.consumer) {
-        return Err(refusal("NotDeployed", "deploy both programs first (build-programs, deploy)").into());
+        return Err(refusal("NotDeployed", "deploy both programs first (install-programs, deploy --immutable)").into());
     }
     let progs = c.deployment.programs().ok_or_else(|| Fail::Error("deployment.json: bad program ids".into()))?;
     let admin = c.deployment.admin.id().ok_or_else(|| Fail::Error("deployment.json: bad admin id".into()))?;
@@ -145,14 +145,15 @@ pub fn register_set(a: &Args) -> Out {
     let reg: Registry = xmr_pilot_json::parse_registry(set_v, "observers").map_err(|e| registry_refusal(&e))?;
     checks::check_threshold_cap(reg.threshold())?;
     let kind = Kind::of(&x.c.deployment)?;
-    let keys = checks::test_keys_for(kind, &x.l.vectors_dir()).map_err(Fail::Error)?;
-    checks::check_test_key_rule(kind.stored(), &reg, &keys)?;
+    // Design 2.3: the test-key list is compiled in (build.rs, from
+    // vectors/*.json, the fixed secrets and LEZ's published keys).
+    checks::check_test_key_rule(kind.stored(), &reg, &checks::test_keys())?;
     let set_id = reg.observer_set_id();
     let set_hex = ids::to_hex(&set_id);
     let zone = x.c.deployment.zone_id.clone().unwrap_or_default();
     let real = kind.is_real();
-    // Stagenet and dev write the alpha ledger; app-dev its root's own
-    // (spec/APP-v1-alpha.md 9 (a)).
+    // Stagenet and dev write the alpha ledger; app-dev and app-stagenet
+    // their root's own (spec/APP-v1-alpha.md 9 (a), design 2.3).
     let ledger_path = x.l.ledger_of(kind);
     // The ledger is written ahead, before the send, under a lock held until
     // the send's outcome is known (review-tools M1): a line means "this set
@@ -184,7 +185,11 @@ pub fn register_set(a: &Args) -> Out {
     let holds = || Ok(r.set(&set_id)?.is_some_and(|s| s.registry == registry));
     let done = x.send(Op::RegisterSet, &call, None, None, None, &holds)?;
     let record = r.set(&set_id).map_err(read_err)?;
-    Ok(x.out(&done, json!({"observer_set_id": set_hex, "set": rjson::opt(&record, |s| rjson::set(&set_id, s)), "ledger": ledger})))
+    Ok(x.out(
+        &done,
+        json!({"observer_set_id": set_hex, "set": rjson::opt(&record, |s| rjson::set(&set_id, s)), "ledger": ledger,
+               "test_keys": {"compiled_in_from": checks::compiled_vector_files(), "plus": ["unit tests' fixed secrets", "LEZ's published test keys"]}}),
+    ))
 }
 
 pub fn allow_set(a: &Args) -> Out {
@@ -238,6 +243,17 @@ pub fn app_paused(a: &Args, paused: bool) -> Out {
     Ok(x.out(&done, json!({"app_id": app, "paused": paused, "app": rjson::opt(&record, rjson::app)})))
 }
 
+/// RS H1 fix 5: P's and C's headers read on chain, checked against the
+/// compiled-in image ids of `policy` ([`checks::check_bound_programs`]).
+/// Returns what was read, for the output.
+pub(crate) fn verify_programs<T: Transport>(r: &Reader<'_, T>, policy: &str, p: &[u8; 32], c: &[u8; 32]) -> Result<Value, Fail> {
+    let hp = r.header(p).map_err(read_err)?;
+    let hc = r.header(c).map_err(read_err)?;
+    checks::check_bound_programs(policy, hp.as_ref(), hc.as_ref())?;
+    Ok(json!({"attest": rjson::opt(&hp, rjson::header), "consumer": rjson::opt(&hc, rjson::header), "policy": policy,
+              "rule": "immutable and the compiled-in image id (expected_images.rs)"}))
+}
+
 /// F12's last compare, run as [`run::execute_gated`]'s gate: `CFG` read
 /// again right before the send must still hold the expected list.
 pub(crate) fn config_gate<T: Transport>(r: &Reader<'_, T>, app: &str, expect: &ExpectedSets) -> Result<(), Fail> {
@@ -285,12 +301,17 @@ pub fn consumer_config(a: &Args) -> Out {
     // CFG read until the send's outcome is known.
     let _config_lock = checks::config_lock(&x.l.dep_dir(), checks::CONFIG_LOCK_WAIT).map_err(Fail::Error)?;
     let r = x.reader();
+    // RS H1 fix 5, design 2.3: bind C only to a verified P. P's (and C's)
+    // header is read on chain before anything else, and must be immutable
+    // with the compiled-in image id.
+    let verified = verify_programs(&r, &x.c.deployment.policy, &x.p, &x.cp)?;
     let mut registered = Vec::new();
     for s in &sets {
         registered.push(r.set(s).map_err(read_err)?.and_then(|rec| Registry::decode(&rec.registry).ok()));
     }
     checks::check_config_sets(min, &sets, &registered)?;
     let stored = r.cfg(&app).map_err(read_err)?;
+    checks::check_cfg_rebind(stored.as_ref(), &x.p)?;
     // The compare-and-set's first compare, before the stranding reads; the
     // gate compares again right before the send.
     checks::check_expected_sets(expect.as_ref(), stored.as_ref())?;
@@ -302,9 +323,16 @@ pub fn consumer_config(a: &Args) -> Out {
     checks::check_stranding(&stranded, a.switch("--emergency"))?;
     // No pause flag is sent: the first SetConfig creates CFG paused, later
     // ones keep the stored flag (4.6).
-    let msg = ConsumerMsg::SetConfig { app_id: app.clone(), min_threshold: min, max_amount_atomic: max, allowed_sets: sets.clone() };
+    // B1: the first SetConfig stores the deployment's P in CFG.
+    let msg = ConsumerMsg::SetConfig {
+        app_id: app.clone(),
+        min_threshold: min,
+        max_amount_atomic: max,
+        allowed_sets: sets.clone(),
+        attest_program: x.p,
+    };
     let call = shapes::consumer_config(&x.cp, &x.admin, &app, &msg);
-    let same = |c: &CfgRecord| c.min_threshold == min && c.max_amount_atomic == max && c.allowed_sets == sets;
+    let same = |c: &CfgRecord| c.min_threshold == min && c.max_amount_atomic == max && c.allowed_sets == sets && c.attest_program == x.p;
     let holds = || Ok(r.cfg(&app)?.is_some_and(|c| same(&c)));
     let programs = Programs { attest: x.p, consumer: x.cp };
     let identity = || x.c.recheck();
@@ -312,7 +340,8 @@ pub fn consumer_config(a: &Args) -> Out {
         send_config(&x.c.rpc, programs, &x.c.tx_log(), &x.w, &app, &call, expect.as_ref(), &holds, PollPolicy::default(), &identity)?;
     let record = r.cfg(&app).map_err(read_err)?;
     let mut v = json!({"app_id": app, "cfg": rjson::opt(&record, rjson::cfg), "paused": record.as_ref().map(|c| c.paused),
-               "dropped_sets": dropped, "stranded": stranded, "emergency": a.switch("--emergency")});
+               "dropped_sets": dropped, "stranded": stranded, "emergency": a.switch("--emergency"),
+               "attest_program": ids::to_base58(&x.p), "verified_programs": verified});
     if let Some(e) = &expect {
         v["expect_allowed_set"] = e.to_json();
     }
@@ -394,6 +423,9 @@ pub fn create_agreement(a: &Args) -> Out {
     });
     let same = |rec: &AgrRecord| matches!(checks::check_existing_agr(Some(rec), &want), Ok(true));
     let r = x.reader();
+    // Design 2.3 (ADM 4 B1): CFG must name this deployment's P, else every
+    // Consume naming P would exit 83 at stage 1.
+    checks::check_cfg_attest_program(r.cfg(&app).map_err(read_err)?.as_ref(), &app, &x.p)?;
     if !checks::check_existing_agr(r.agr(&app, &agr).map_err(read_err)?.as_ref(), &want)? {
         // What consumption would refuse anyway, and expiry (C8, C9; 4.6 step 6).
         let cfg = r.cfg(&app).map_err(read_err)?;
@@ -487,7 +519,7 @@ mod tests {
     const SET_S: [u8; 32] = [0x05; 32];
 
     fn cfg_view(sets: &[[u8; 32]]) -> String {
-        let rec = CfgRecord { app_id: APP.into(), paused: false, min_threshold: 3, max_amount_atomic: 10_000_000_000_000, allowed_sets: sets.to_vec() };
+        let rec = CfgRecord { app_id: APP.into(), paused: false, min_threshold: 3, max_amount_atomic: 10_000_000_000_000, allowed_sets: sets.to_vec(), attest_program: P };
         json!({"nonce": 0, "data": {"actor_states": {ids::to_base58(&C): rec.encode()}}}).to_string()
     }
 

@@ -1,7 +1,8 @@
 //! C's admin instructions (design 4.6): `SetConfig`, `SetPaused`,
 //! `BlockAgreement` and `CreateAgreement` with its clock reply. Each is a root
-//! call at the record it writes, and the admin check (2.5) comes first, so
-//! anyone else is refused at once (`NotAdmin`).
+//! call at the record it writes, and the admin check comes first, so anyone
+//! else is refused at once (`NotAdmin`). In ABI v2 C's admin is C's own
+//! header account (A1): the grant `<C>@<C>:sign` ([`common::require_admin`]).
 
 use std::collections::BTreeSet;
 
@@ -14,28 +15,41 @@ use xmr_lez_wire::records::{AgrPending, AgrRecord, Agreement, CfgRecord, UsedBlo
 
 use crate::common::{self, ConsumerParams, ExitCode, Outcome};
 
-/// `SetConfig { app_id, min_threshold, max_amount_atomic, allowed_sets }`,
-/// root at `CFG`. `requested` holds the message's values with `paused: true`,
-/// the flag a new `CFG` starts with; an existing `CFG` keeps its stored flag.
-pub(super) fn set_config(input: &ReceiveInput, params: &ConsumerParams, requested: CfgRecord) -> Outcome {
-    common::require_admin(input, &params.admin)?;
+/// `SetConfig { app_id, min_threshold, max_amount_atomic, allowed_sets,
+/// attest_program }`, root at `CFG`. `requested` holds the message's values
+/// with `paused: true`, the flag a new `CFG` starts with; an existing `CFG`
+/// keeps its stored flag.
+///
+/// B1: the first `SetConfig` for an app stores P's address,
+/// `attest_program`, in its `CFG`. It is write-once: a later `SetConfig`
+/// naming another address exits `BadConfig`, whatever its other values, so
+/// the P that C reads for an app never changes. The order is `NotAdmin`, the
+/// app id, the receiver, `BadConfig` (range), `BadRecord`, `BadConfig` (P
+/// changed), `NoChange`.
+pub(super) fn set_config(input: &ReceiveInput, requested: CfgRecord) -> Outcome {
+    common::require_admin(input)?;
     common::check_app_id(&requested.app_id)?;
     common::require_receiver(input, &pda::cfg_seed(&requested.app_id))?;
     if !config_in_range(&requested) {
         return Err(ExitCode::BadConfig);
     }
     match common::load::<CfgRecord>(input)? {
-        // Created paused: consumption opens only with an explicit SetPaused(false).
+        // Created paused: consumption opens only with an explicit
+        // SetPaused(false). P's address is fixed here for good (B1).
         None => Ok(common::write(&CfgRecord { paused: true, ..requested })),
         Some(stored) => {
+            if stored.attest_program != requested.attest_program {
+                return Err(ExitCode::BadConfig);
+            }
             if stored.min_threshold == requested.min_threshold
                 && stored.max_amount_atomic == requested.max_amount_atomic
                 && stored.allowed_sets == requested.allowed_sets
             {
                 return Err(ExitCode::NoChange);
             }
-            // The new values with the stored flag: SetConfig never changes it.
-            Ok(common::write(&CfgRecord { paused: stored.paused, ..requested }))
+            // The new values with the stored flag (SetConfig never changes
+            // it) and the stored P (equal to the requested one, checked above).
+            Ok(common::write(&CfgRecord { paused: stored.paused, attest_program: stored.attest_program, ..requested }))
         }
     }
 }
@@ -50,8 +64,8 @@ fn config_in_range(cfg: &CfgRecord) -> bool {
 
 /// `SetPaused { app_id, paused }`, root at `CFG`: the only instruction that
 /// changes `CFG.paused`.
-pub(super) fn set_paused(input: &ReceiveInput, params: &ConsumerParams, app_id: &str, paused: bool) -> Outcome {
-    common::require_admin(input, &params.admin)?;
+pub(super) fn set_paused(input: &ReceiveInput, app_id: &str, paused: bool) -> Outcome {
+    common::require_admin(input)?;
     common::check_app_id(app_id)?;
     common::require_receiver(input, &pda::cfg_seed(app_id))?;
     let mut cfg: CfgRecord = common::load_required(input, ExitCode::NotConfigured)?;
@@ -65,8 +79,8 @@ pub(super) fn set_paused(input: &ReceiveInput, params: &ConsumerParams, app_id: 
 /// `BlockAgreement { app_id, agreement_id }`, root at `USED`: writes the
 /// write-once blocked record (0x26). One delivery; reads neither `AGR` nor
 /// the clock.
-pub(super) fn block_agreement(input: &ReceiveInput, params: &ConsumerParams, app_id: &str, agreement_id: &[u8; 32]) -> Outcome {
-    common::require_admin(input, &params.admin)?;
+pub(super) fn block_agreement(input: &ReceiveInput, app_id: &str, agreement_id: &[u8; 32]) -> Outcome {
+    common::require_admin(input)?;
     common::check_app_id(app_id)?;
     common::require_receiver(input, &pda::used_seed(app_id, agreement_id))?;
     match input.pre_state.first() {
@@ -81,7 +95,7 @@ pub(super) fn block_agreement(input: &ReceiveInput, params: &ConsumerParams, app
 /// message's fields with `created_at_lez_height: 0`.
 pub(super) fn create_agreement(input: &ReceiveInput, params: &ConsumerParams, agreement: Agreement) -> Outcome {
     // 1.
-    common::require_admin(input, &params.admin)?;
+    common::require_admin(input)?;
     // 2. The statement field rules in table order, through the protocol's own
     // RawStatement, with placeholders that pass for the fields an agreement
     // lacks; then the policy.

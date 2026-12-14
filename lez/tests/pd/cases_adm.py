@@ -12,6 +12,7 @@ message encoders for CreateAgreement, AddSet, MarkOutput, Verify, Verified and C
 `_lsof_listen`, `_procs_under`, `_Squatter` and `_start_sequencer`.
 """
 import http.server
+import dataclasses
 import json
 import os
 import shutil
@@ -109,6 +110,12 @@ def _tx_log_lines(ctx):
         return 0
     with open(p) as f:
         return sum(1 for _ in f)
+
+
+def _port_block(ctx):
+    """The runner's port block (lsof -iTCP range), e.g. 19600-19699."""
+    lo = (ctx.port // 100) * 100
+    return f"{lo}-{lo + 99}"
 
 
 def _seq_pid(ctx):
@@ -275,7 +282,7 @@ def adm_2(ctx, rec):
                                     extra=[cm.seed_arg(cm.app_seed(app))], signer=rid)),
         ("DisallowSet", ctx.admin_call(ctx.P, cm.msg_disallow_set(app, sid), cm.app_seed(app), signer=rid)),
         ("SetAppPaused", ctx.admin_call(ctx.P, cm.msg_set_app_paused(app, True), cm.app_seed(app), signer=rid)),
-        ("SetConfig", ctx.admin_call(ctx.C, cm.msg_set_config(app, 3, 10 ** 12, [sid]), cm.cfg_seed(app), signer=rid)),
+        ("SetConfig", ctx.admin_call(ctx.C, cm.msg_set_config(app, 3, 10 ** 12, [sid], ctx.P), cm.cfg_seed(app), signer=rid)),
         ("SetPaused", ctx.admin_call(ctx.C, cm.msg_set_paused(app, True), cm.cfg_seed(app), signer=rid)),
         ("CreateAgreement", ctx.admin_call(
             ctx.C, msg_create_agreement(app, aid, st.recipient_commitment, st.amount_atomic, st.xmr_network, st.xmr_chain_id,
@@ -286,6 +293,16 @@ def adm_2(ctx, rec):
     ]
     for name, call in calls:
         _admin_dry(ctx, rec, f"{name} signed by the relayer", call, cm.EXIT["NotAdmin"], payer=rp)
+    # ABI v2 (A1): v1's admin grant <admin>@<H>:sign, and the other program's header, are NotAdmin too.
+    aw = ctx.admin_wallet()
+    for name, call in calls:
+        v1 = dataclasses.replace(call, actors=[a for a in call.actors if not a.endswith(":sign")]
+                                 + [f"{ctx.admin_id}@{call.program}:sign"])
+        _admin_dry(ctx, rec, f"{name} with v1's admin grant", v1, cm.EXIT["NotAdmin"], payer=aw)
+        other = ctx.C if call.program == ctx.P else ctx.P
+        hx = dataclasses.replace(call, actors=[a for a in call.actors if not a.endswith(":sign")]
+                                 + [f"{other}@{call.program}:sign"])
+        _admin_dry(ctx, rec, f"{name} signed by the other program's header", hx, cm.EXIT["NotAdmin"], payer=aw)
 
 
 # ------------------------------------------------------------------ ADM-3
@@ -361,42 +378,24 @@ def adm_3(ctx, rec):
 # ------------------------------------------------------------------ ADM-4
 
 def adm_4(ctx, rec):
-    """Test-vector keys on a stagenet deployment, a non-test key on a throwaway one: refused before sending."""
-    # (b) throwaway: observers 1-4 test keys plus one key from a secret that is not [i; 32] nor in alpha/vectors.
-    obs = ref.observers(4) + [("observer-5", ref.ref.bip340_pubkey(ref.h("adm4/non-test-observer")))]
-    path, sid, _ = _observers_file(ctx, "observers-adm4-nontest.json", obs, 3, 401)
-    n0 = _tx_log_lines(ctx)
-    bal0 = ctx.balance(ctx.admin_id)
-    c = ctx.admin("register-set", "--observers", path, label="admin register-set (non-test key on throwaway)")
-    _tool_refused(rec, "throwaway, non-test key", c, "NonTestKeyOnThrowaway")
-    rec.check("throwaway: nothing logged in tx-log.jsonl", n0, _tx_log_lines(ctx))
-    rec.check("throwaway: admin balance unchanged", bal0, ctx.balance(ctx.admin_id))
-    rec.check("throwaway: no SET", None, ctx.record(ctx.P, cm.set_seed(sid)))
-
-    # (a) stagenet: the same chain and accounts described by a deployment.json of kind stagenet, under a
-    # scratch alpha/ (--alpha), so nothing under the real alpha/run is read or written.
-    fake = os.path.join(ctx.work, "adm4-alpha")
-    lez_root = os.path.join(fake, "run", "lez")
-    dep_dir = os.path.join(lez_root, ctx.name)
-    os.makedirs(dep_dir, mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(lez_root, "secrets", ctx.name), mode=0o700, exist_ok=True)
-    if not os.path.isdir(os.path.join(fake, "vectors")):
-        shutil.copytree(os.path.join(ALPHA, "vectors"), os.path.join(fake, "vectors"))
-    dep = json.load(open(os.path.join(ctx.dep_dir, "deployment.json")))
-    dep["kind"] = "stagenet"
-    ref.write_private(os.path.join(dep_dir, "deployment.json"), json.dumps(dep, indent=2) + "\n")
-    rec.note("stagenet_view", {"alpha": fake, "kind": dep["kind"], "port": dep.get("port")})
-    path2, sid2, _ = _observers_file(ctx, "observers-adm4-vectors.json", ref.observers(), 3, 402)
-    n0, bal0 = _tx_log_lines(ctx), ctx.balance(ctx.admin_id)
-    argv = [os.path.join(ctx.tools_dir, "xmr-lez-admin"), "register-set", "--deployment", ctx.name, "--alpha", fake,
-            "--observers", path2]
-    c = ctx.run(argv, "admin register-set (test keys on a stagenet deployment)")
-    _tool_refused(rec, "stagenet, test-vector keys", c, "TestKeyOnRealDeployment")
-    rec.check("stagenet: nothing logged in either tx-log.jsonl", [n0, False],
-              [_tx_log_lines(ctx), os.path.exists(os.path.join(dep_dir, "tx-log.jsonl"))])
-    rec.check("stagenet: admin balance unchanged", bal0, ctx.balance(ctx.admin_id))
-    rec.check("stagenet: no SET", None, ctx.record(ctx.P, cm.set_seed(sid2)))
-    rec.check("stagenet: scratch ledger not written", False, os.path.exists(os.path.join(lez_root, "registered-sets.jsonl")))
+    """ABI v2, app deployment: register-set refuses every compiled-in test key before sending (A03):
+    (a) the unit tests' fixed keys [i; 32] (the v1 throwaway set), (b) one of LEZ's published test keys
+    among otherwise fresh keys. (v1's throwaway half, "a non-test key on a throwaway", has no app-kind
+    counterpart: an app deployment takes only non-test keys, as this run's own set shows.)"""
+    fixed = [(f"observer-{i}", ref.ref.bip340_pubkey(ref.fixed_secret(i))) for i in range(1, 6)]
+    lez_pub = ref.ref.bip340_pubkey(bytes.fromhex("10a26a9aec7d34b82364eeae45c5294dbb0a764b000b94eeb9b58511dc487c4d"))
+    mixed = ref.observers(4) + [("observer-5", lez_pub)]
+    for label, obs, epoch in (("fixed [i; 32] keys", fixed, 401), ("LEZ's published key among fresh keys", mixed, 402)):
+        path, sid, _ = _observers_file(ctx, f"observers-adm4-{epoch}.json", obs, 3, epoch)
+        n0, bal0 = _tx_log_lines(ctx), ctx.balance(ctx.admin_id)
+        led = os.path.join(ctx.root, "registered-sets.jsonl")
+        led0 = open(led).read() if os.path.exists(led) else None
+        c = ctx.admin("register-set", "--observers", path, label=f"admin register-set ({label})")
+        _tool_refused(rec, label, c, "TestKeyOnRealDeployment")
+        rec.check(f"{label}: nothing logged in tx-log.jsonl", n0, _tx_log_lines(ctx))
+        rec.check(f"{label}: admin balance unchanged", bal0, ctx.balance(ctx.admin_id))
+        rec.check(f"{label}: no SET", None, ctx.record(ctx.P, cm.set_seed(sid)))
+        rec.check(f"{label}: the root's ledger unchanged", led0, open(led).read() if os.path.exists(led) else None)
 
 
 # ------------------------------------------------------------------ ADM-5
@@ -640,10 +639,11 @@ def dep_3(ctx, rec):
     rec.note("lsof_sequencer_udp", udp)
     rec.check("during the run the sequencer listens on exactly P and P+1", [P, P + 1], _ports_of(tcp))
     rec.check("during the run the sequencer has no UDP socket", "", udp.strip())
-    rng = _lsof_listen([f"-iTCP:18800-18899", "-sTCP:LISTEN"])
+    blk = _port_block(ctx)
+    rng = _lsof_listen([f"-iTCP:{blk}", "-sTCP:LISTEN"])
     ours_rng = [ln for ln in rng.splitlines()[1:] if ln.split()[1] == str(pid)] if pid else []
-    rec.note("lsof_18800_18899_during", rng)
-    rec.check("in 18800-18899 the sequencer's listeners are on P and P+1 only", [P, P + 1], _ports_of("h\n" + "\n".join(ours_rng)))
+    rec.note(f"lsof_{blk}_during", rng)
+    rec.check(f"in {blk} the sequencer's listeners are on P and P+1 only", [P, P + 1], _ports_of("h\n" + "\n".join(ours_rng)))
     procs = _procs_under(ctx.root)
     rec.note("processes_naming_root_during", procs)
     kinds = sorted({os.path.basename(cmd.split()[0]) for _, cmd in procs})
@@ -660,17 +660,18 @@ def dep_3(ctx, rec):
     time.sleep(1)
     left = _lsof_listen([f"-iTCP:{P}-{P + 1}", "-sTCP:LISTEN"])
     rec.check("after stop nothing listens on P, P+1", "", left.strip())
-    rng2 = _lsof_listen([f"-iTCP:18800-18899", "-sTCP:LISTEN"])
-    rec.note("lsof_18800_18899_after_stop (other agents' chains may be listed)", rng2)
-    rec.check("after stop none of 18800-18899's listeners is ours", [], [ln for ln in rng2.splitlines()[1:] if ctx.root in ln
+    rng2 = _lsof_listen([f"-iTCP:{blk}", "-sTCP:LISTEN"])
+    rec.note(f"lsof_{blk}_after_stop (the fallback chain may be listed)", rng2)
+    rec.check(f"after stop none of {blk}'s listeners is ours", [], [ln for ln in rng2.splitlines()[1:] if ctx.root in ln
                                                                          or (pid and ln.split()[1] == str(pid))])
     procs2 = _procs_under(ctx.root)
     rec.note("processes_naming_root_after_stop", procs2)
     rec.check("after stop no sequencer_service, wallet or r0vm of ours", [], procs2)
 
-    # A11: restart from the copies with the build tree hidden from the sequencer (sandbox-exec deny), which
-    # stands for "renamed": other agents use the same build tree, so it cannot be renamed here.
-    tree = os.path.dirname(os.path.dirname(os.path.realpath(ctx.lez_bin_dir)))   # …/lez-standalone-d
+    # A11: restart from the copies with the LEZ build hidden from the sequencer (sandbox-exec deny), which
+    # stands for "renamed". v2: the build is the Nix LEZ out path (…-lez-0.4.1-<rev>); only it is hidden,
+    # the rest of /nix/store (libc++, libiconv: N04) stays readable.
+    tree = os.path.dirname(os.path.realpath(ctx.lez_bin_dir))
     prof = f'(version 1)(allow default)(deny file-read* file-write* (subpath "{tree}"))'
     probe = ctx.run(["sandbox-exec", "-p", prof, "/bin/ls", ctx.lez_bin_dir], "sandbox-exec probe: build tree hidden")
     rec.check("A11: the build tree is unreadable under the profile", True, probe.rc != 0, rc=probe.rc, err=probe.stderr[-200:])

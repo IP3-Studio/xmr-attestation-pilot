@@ -1,0 +1,32 @@
+THIRD-PARTY NOTICES: XMR Attestation (Alpha), the Basecamp package xmr_attestation_alpha
+
+Not an official Logos app. Demo and research only, test coins only.
+
+This file is generated at build time by nix/notices/make_notices.py, one per
+platform variant. It covers the programs that sit beside the plugin in this
+package folder:
+
+  xmr-pilot, xmr-observer, xmr-coordinator, xmr-lez-relayer, xmr-lez-admin
+      This project's own programs. MIT OR Apache-2.0: LICENSE-MIT and
+      LICENSE-APACHE in this folder.
+  monerod, monero-wallet-rpc
+      The official Monero v0.18.5.5 release binaries, unchanged apart from
+      the relocation and re-signing the package bundler applies.
+      BSD-3-Clause: LICENSE.monero in this folder.
+  sequencer_service, wallet
+      Logos Execution Zone (LEZ) v0.4.1, commit 3478211, built from source
+      with two patches (nix/lez/patches). MIT: LICENSE.lez in this folder.
+  programs/development/*.bin, programs/stage-a/*.bin
+      The app's two LEZ guest programs, built from this project's sources
+      with the RISC Zero toolchain. MIT OR Apache-2.0, as the project.
+
+Part 1 repeats those licences. Part 2 lists, per program group, every
+third-party Rust crate compiled into it, as `cargo tree` reports it for this
+platform, with its licence expression. Part 3 holds each crate's own licence,
+copyright and notice files, once per distinct text.
+
+Shared libraries that the package bundler copies in from the build (for
+example the C++ runtime and libiconv on macOS, or the Qt and Logos SDK
+libraries the plugin links) carry their own licences, from their upstream
+projects; they are not listed here.
+

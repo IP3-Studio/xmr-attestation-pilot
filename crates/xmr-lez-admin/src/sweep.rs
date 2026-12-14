@@ -17,6 +17,30 @@
 //! reserve check lets through is `balance - reserve`. A transfer's size does
 //! not depend on its amount (a fixed-width `u128`), so a one-unit dry run
 //! gives the reserve of the real one.
+//!
+//! A beaten race is refused (phase G design 2.3; review-security M2 fix 2).
+//! The RPC takes any local caller, so another process could empty a
+//! published account between the sequencer's start and this sweep, and a
+//! sweep that only stops at a zero balance would still pass. So:
+//! - before anything is sent, each account must be as the pre-genesis state
+//!   left it: nonce 0 (it never sent anything) and a balance equal to its
+//!   [`Published::initial_balance`] (LEZ as released) or 0 (the Nix LEZ build,
+//!   whose patch 0001 funds neither account; design 3.4, N02). Anything
+//!   else is [`SweepError::Beaten`];
+//! - after the sweep, each account's nonce must equal the number of sweep
+//!   transfers it sent, and the admin's balance must have risen by exactly
+//!   the swept sum (the sender pays the fee, so the admin pays nothing).
+//!   Anything else is [`SweepError::Beaten`] too.
+//!
+//! An absent or empty account is "nothing to sweep", not a failure (phase
+//! G round 2; N02). LEZ answers balance 0 and nonce 0 for an account its
+//! state does not hold (`getAccountBalance`, `getAccountsNonces`), so on the
+//! Nix LEZ (patch 0001) both accounts read 0 and 0. For such an account
+//! nothing is imported, simulated or sent: a one-unit transfer cannot be
+//! paid from 0, so DEP-5 holds without the wallet. Its balance and nonce are
+//! read again afterwards and must still be 0.
+//!
+//! `init` turns [`SweepError::Beaten`] into the refusal `InitIncomplete`.
 
 use serde_json::{json, Value};
 use xmr_lez_client::files::TxLogEntry;
@@ -54,6 +78,66 @@ pub const PUBLISHED: [Published; 2] = [
 
 /// The first transfer, and once more if what is left still pays (8.2).
 pub const MAX_ROUNDS: usize = 2;
+
+/// Why a sweep stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SweepError {
+    /// The chain is not as only this sweep could have left it: someone else
+    /// moved a published account's funds, or the admin's balance did not
+    /// rise by the swept sum (RS M2). `init` refuses with `InitIncomplete`.
+    Beaten(String),
+    /// Any other failure (RPC, wallet, a transfer that did not apply).
+    Failed(String),
+}
+
+impl SweepError {
+    pub fn message(&self) -> &str {
+        match self {
+            SweepError::Beaten(m) | SweepError::Failed(m) => m,
+        }
+    }
+}
+
+impl From<String> for SweepError {
+    fn from(m: String) -> SweepError {
+        SweepError::Failed(m)
+    }
+}
+
+impl std::fmt::Display for SweepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+/// RS M2: whether a published account is as the pre-genesis state left it,
+/// before the sweep sends anything. `Ok(true)`: funded with its
+/// `initial_balance` (LEZ as released); `Ok(false)`: unfunded (patch 0001).
+/// A nonce above 0 means something was sent from it; any other balance
+/// means its funds moved (or someone sent it some).
+pub fn untouched(account: &Published, balance: u128, nonce: u128) -> Result<bool, SweepError> {
+    if nonce != 0 {
+        return Err(SweepError::Beaten(format!(
+            "{} ({}) has nonce {nonce} before the sweep: something other than this init sent from it, so its funds may be in a stranger's hands",
+            account.account_id, account.name
+        )));
+    }
+    if balance == account.initial_balance {
+        return Ok(true);
+    }
+    if balance == 0 {
+        return Ok(false);
+    }
+    Err(SweepError::Beaten(format!(
+        "{} ({}) holds {balance} before the sweep, neither its initial balance {} nor 0 (a LEZ without funded test accounts)",
+        account.account_id, account.name, account.initial_balance
+    )))
+}
+
+/// One account's nonce.
+fn nonce_of<T: Transport>(rpc: &Rpc<T>, id: &[u8; 32]) -> Result<u128, String> {
+    rpc.get_accounts_nonces(&[*id]).map_err(rpc_err("getAccountsNonces"))?.first().copied().ok_or_else(|| "getAccountsNonces: no nonce".into())
+}
 
 /// `account import public --secret S`.
 pub fn import_args(secret: &str) -> Vec<String> {
@@ -110,6 +194,11 @@ pub fn probe<W: WalletExec>(w: &W, from: &[u8; 32], to: &[u8; 32], amount: u128)
 pub struct AccountSweep {
     pub account: Published,
     pub balance_before: u128,
+    /// Funded by the pre-genesis state (`initial_balance`), or not (patch 0001).
+    pub funded: bool,
+    /// The nonce before the sweep (always 0) and after it (one per transfer).
+    pub nonce_before: u128,
+    pub nonce_after: u128,
     /// Each transfer: round, amount, tx, block, receipt fee, stage.
     pub transfers: Vec<Value>,
     /// The sum of the amounts the admin received.
@@ -126,7 +215,11 @@ impl AccountSweep {
         json!({
             "name": self.account.name,
             "account_id": self.account.account_id,
+            "initial_balance": self.account.initial_balance.to_string(),
             "balance_before": self.balance_before.to_string(),
+            "pre_genesis_funded": self.funded,
+            "nonce_before": self.nonce_before.to_string(),
+            "nonce_after": self.nonce_after.to_string(),
             "swept_to_admin": self.swept.to_string(),
             "fees": self.fees.to_string(),
             "residue": self.residue.to_string(),
@@ -140,16 +233,68 @@ fn rpc_err(what: &str) -> impl Fn(xmr_lez_client::rpc::RpcError) -> String + '_ 
     move |e| format!("{what}: {e}")
 }
 
+/// The account id of a published account.
+fn account_id(account: &Published) -> Result<[u8; 32], SweepError> {
+    ids::account_id_from_base58(account.account_id)
+        .ok_or_else(|| SweepError::Failed(format!("{}: not a base58 account id", account.account_id)))
+}
+
+/// What `unable_to_pay` records for an account with nothing to sweep.
+pub const NOTHING_TO_SWEEP: &str =
+    "nothing to sweep: it held 0 and had never sent (nonce 0), absent or empty as on a LEZ without funded test accounts (patch 0001); \
+     a one-unit transfer cannot be paid from 0, so nothing was imported, simulated or sent";
+
+/// An account that read balance 0 and nonce 0 before the sweep (absent or
+/// empty; see the module notes): nothing is imported, simulated or sent.
+/// Its balance and nonce are read again and must still be 0 (RS M2: a
+/// stranger's send or deposit meanwhile is [`SweepError::Beaten`]).
+fn nothing_to_sweep<T: Transport>(rpc: &Rpc<T>, account: &Published, id: &[u8; 32]) -> Result<AccountSweep, SweepError> {
+    let residue = rpc.get_account_balance(id).map_err(rpc_err("getAccountBalance"))?;
+    let nonce_after = nonce_of(rpc, id)?;
+    if nonce_after != 0 {
+        return Err(SweepError::Beaten(format!(
+            "{} ({}) has nonce {nonce_after} after a sweep that sent nothing from it: something else sent from it",
+            account.account_id, account.name
+        )));
+    }
+    if residue != 0 {
+        return Err(SweepError::Beaten(format!(
+            "{} ({}) held 0 before the sweep and {residue} after it: someone sent it funds during the sweep",
+            account.account_id, account.name
+        )));
+    }
+    Ok(AccountSweep {
+        account: *account,
+        balance_before: 0,
+        funded: false,
+        nonce_before: 0,
+        nonce_after,
+        transfers: Vec::new(),
+        swept: 0,
+        fees: 0,
+        residue,
+        unable_to_pay: NOTHING_TO_SWEEP.to_owned(),
+    })
+}
+
 /// Sweeps one account (already imported into `env.wallet`) into `admin`.
+/// Refuses ([`SweepError::Beaten`]) an account that is not as the
+/// pre-genesis state left it, before anything is sent, and one whose nonce
+/// afterwards is not the number of transfers this sweep sent.
 pub fn sweep_account<T: Transport, W: WalletExec>(
     env: &SubmitEnv<'_, T, W>,
     account: &Published,
     admin: &[u8; 32],
-) -> Result<AccountSweep, String> {
-    let id = ids::account_id_from_base58(account.account_id).ok_or_else(|| format!("{}: not a base58 account id", account.account_id))?;
+) -> Result<AccountSweep, SweepError> {
+    let id = account_id(account)?;
     let rpc = env.rpc;
     let balance_of = |who: &[u8; 32]| rpc.get_account_balance(who).map_err(rpc_err("getAccountBalance"));
     let balance_before = balance_of(&id)?;
+    let nonce_before = nonce_of(rpc, &id)?;
+    let funded = untouched(account, balance_before, nonce_before)?;
+    if !funded {
+        return nothing_to_sweep(rpc, account, &id);
+    }
     let mut transfers = Vec::new();
     let mut swept: u128 = 0;
     for round in 1..=MAX_ROUNDS {
@@ -162,7 +307,7 @@ pub fn sweep_account<T: Transport, W: WalletExec>(
             Probe::CannotPay => break,
             Probe::Report(d) => {
                 if let Some(r) = d.revert_reason {
-                    return Err(format!("a one-unit transfer from {} reverts when simulated: {r}", account.account_id));
+                    return Err(format!("a one-unit transfer from {} reverts when simulated: {r}", account.account_id).into());
                 }
                 d.reserve_at_head
             }
@@ -171,27 +316,30 @@ pub fn sweep_account<T: Transport, W: WalletExec>(
         let Some(amount) = balance.checked_sub(reserve).filter(|a| *a >= 1) else { break };
         let d = match probe(env.wallet, &id, admin, amount)? {
             Probe::Report(d) => d,
-            Probe::CannotPay => return Err(format!("the wallet refused to move {amount} of {balance} from {}", account.account_id)),
+            Probe::CannotPay => return Err(format!("the wallet refused to move {amount} of {balance} from {}", account.account_id).into()),
         };
         if let Some(r) = &d.revert_reason {
-            return Err(format!("moving {amount} from {} reverts when simulated: {r}", account.account_id));
+            return Err(format!("moving {amount} from {} reverts when simulated: {r}", account.account_id).into());
         }
         if d.declared_gas > Op::Fund.gas_ceiling() {
-            return Err(format!("the sweep transfer declares {} gas, above the ceiling {}", d.declared_gas, Op::Fund.gas_ceiling()));
+            return Err(format!("the sweep transfer declares {} gas, above the ceiling {}", d.declared_gas, Op::Fund.gas_ceiling()).into());
         }
         if d.reserve_at_head != reserve {
             return Err(format!(
                 "the reserve of a transfer from {} moved from {reserve} to {} between two dry runs; nothing was sent",
                 account.account_id, d.reserve_at_head
-            ));
+            )
+            .into());
         }
         let admin_before = balance_of(admin)?;
         let out = env.wallet.run(&sweep_args(&id, admin, amount, false), Purpose::Transact).map_err(|e| e.to_string())?;
         let hash = match wallet::parse_send(&out) {
             SendResult::Sent { hash } => hash,
-            SendResult::SimulatedRevert(r) => return Err(format!("the wallet's own simulation of the sweep transfer reverted ({r:?}); nothing was sent")),
+            SendResult::SimulatedRevert(r) => {
+                return Err(format!("the wallet's own simulation of the sweep transfer reverted ({r:?}); nothing was sent").into())
+            }
             SendResult::NotSent { status } => {
-                return Err(format!("the wallet printed no transaction hash for the sweep transfer (exit status {status:?}); nothing known sent"))
+                return Err(format!("the wallet printed no transaction hash for the sweep transfer (exit status {status:?}); nothing known sent").into())
             }
         };
         // Logged as sent, then followed like any logged transaction (R12,
@@ -226,7 +374,8 @@ pub fn sweep_account<T: Transport, W: WalletExec>(
                 account.account_id,
                 o.stage.as_str(),
                 o.detail.map(|d| format!(": {d}")).unwrap_or_default()
-            ));
+            )
+            .into());
         }
         swept = swept.saturating_add(amount);
     }
@@ -242,39 +391,107 @@ pub fn sweep_account<T: Transport, W: WalletExec>(
             return Err(format!(
                 "{} still holds {residue}, which pays for a one-unit transfer (reserve {}); the sweep did not complete",
                 account.account_id, d.reserve_at_head
-            ))
+            )
+            .into())
         }
     };
-    let fees = balance_before.saturating_sub(swept).saturating_sub(residue);
-    Ok(AccountSweep { account: *account, balance_before, transfers, swept, fees, residue, unable_to_pay })
+    // RS M2: every transaction from the account since genesis is one of this
+    // sweep's transfers.
+    let nonce_after = nonce_of(rpc, &id)?;
+    let sent = transfers.len() as u128;
+    if nonce_after != nonce_before.saturating_add(sent) {
+        return Err(SweepError::Beaten(format!(
+            "{} ({}) has nonce {nonce_after} after the sweep, which sent {sent} transfer(s) from nonce {nonce_before}: something else sent from it",
+            account.account_id, account.name
+        )));
+    }
+    if residue > balance_before.saturating_sub(swept) {
+        return Err(SweepError::Beaten(format!(
+            "{} ({}) holds {residue} after {swept} of {balance_before} was swept: someone sent it funds during the sweep",
+            account.account_id, account.name
+        )));
+    }
+    let fees = balance_before - swept - residue;
+    Ok(AccountSweep { account: *account, balance_before, funded, nonce_before, nonce_after, transfers, swept, fees, residue, unable_to_pay })
 }
 
-/// Imports every published secret into `env.wallet` (a fresh wallet home:
-/// the first import creates its storage), then sweeps each account. The
-/// caller deletes the wallet home whatever this returns.
-pub fn sweep_all<T: Transport, W: WalletExec>(env: &SubmitEnv<'_, T, W>, admin: &[u8; 32]) -> Result<Vec<AccountSweep>, String> {
-    for (i, account) in PUBLISHED.iter().enumerate() {
+/// The whole sweep: each account, and the admin's balance around it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Swept {
+    pub accounts: Vec<AccountSweep>,
+    /// The admin's balance after the imports and before the first transfer,
+    /// and after the last one. The rise must equal the swept sum (RS M2).
+    pub admin_before: u128,
+    pub admin_after: u128,
+}
+
+impl Swept {
+    pub fn swept(&self) -> u128 {
+        self.accounts.iter().map(|s| s.swept).fold(0u128, u128::saturating_add)
+    }
+}
+
+/// RS M2: the admin's balance rose by exactly the swept sum. The sweep's
+/// sender pays each fee, and nothing else moves the admin's balance during
+/// `init`, so any other rise (or a fall) means another party moved funds.
+pub fn check_admin_rise(admin_before: u128, admin_after: u128, swept: u128) -> Result<(), SweepError> {
+    match admin_after.checked_sub(admin_before) {
+        Some(rise) if rise == swept => Ok(()),
+        rise => Err(SweepError::Beaten(format!(
+            "the admin's balance went from {admin_before} to {admin_after} ({}), but the sweep moved {swept} to it",
+            rise.map(|r| format!("a rise of {r}")).unwrap_or_else(|| "a fall".into())
+        ))),
+    }
+}
+
+/// Reads each published account first (RS M2: a beaten race is refused
+/// before anything is imported, simulated or sent), imports the secret of
+/// each funded one into `env.wallet` (a fresh wallet home: the first import
+/// creates its storage), then sweeps each account. An absent or empty
+/// account is not imported: it has nothing to sweep. The caller deletes the
+/// wallet home whatever this returns.
+pub fn sweep_all<T: Transport, W: WalletExec>(env: &SubmitEnv<'_, T, W>, admin: &[u8; 32]) -> Result<Swept, SweepError> {
+    let mut funded = Vec::new();
+    for account in PUBLISHED.iter() {
+        let id = account_id(account)?;
+        let balance = env.rpc.get_account_balance(&id).map_err(rpc_err("getAccountBalance"))?;
+        let nonce = nonce_of(env.rpc, &id)?;
+        if untouched(account, balance, nonce)? {
+            funded.push(account);
+        }
+    }
+    for (i, account) in funded.iter().enumerate() {
         // `CreateAccount`: the first import is the wallet's first run, whose
         // output (the throwaway home's own recovery phrase) goes only to the
         // first-run file, deleted with the home.
         let out = env.wallet.run(&import_args(account.secret), Purpose::CreateAccount).map_err(|e| e.to_string())?;
         if out.status != Some(0) {
-            return Err(format!("importing {} failed (exit status {:?}; output not kept)", account.name, out.status));
+            return Err(format!("importing {} failed (exit status {:?}; output not kept)", account.name, out.status).into());
         }
         // A later run prints the id; the first run's output is not kept, and
         // the dry runs below show its key is held.
         let printed = out.stdout.lines().find_map(|l| l.trim().strip_prefix("Imported public account Public/").map(str::to_owned));
         if i > 0 && printed.as_deref() != Some(account.account_id) {
-            return Err(format!("importing {} printed {printed:?}, not {}", account.name, account.account_id));
+            return Err(format!("importing {} printed {printed:?}, not {}", account.name, account.account_id).into());
         }
     }
-    PUBLISHED.iter().map(|a| sweep_account(env, a, admin)).collect()
+    let balance_of = |who: &[u8; 32]| env.rpc.get_account_balance(who).map_err(rpc_err("getAccountBalance"));
+    let admin_before = balance_of(admin)?;
+    let accounts = PUBLISHED.iter().map(|a| sweep_account(env, a, admin)).collect::<Result<Vec<_>, _>>()?;
+    let admin_after = balance_of(admin)?;
+    let swept = Swept { accounts, admin_before, admin_after };
+    check_admin_rise(admin_before, admin_after, swept.swept())?;
+    Ok(swept)
 }
 
 /// The `deployment.json` record of a complete sweep.
-pub fn record(sweeps: &[AccountSweep], home_deleted: bool) -> Value {
+pub fn record(swept: &Swept, home_deleted: bool) -> Value {
+    let sweeps = &swept.accounts;
     json!({
         "complete": true,
+        "admin_balance_before": swept.admin_before.to_string(),
+        "admin_balance_after": swept.admin_after.to_string(),
+        "race_checks": "RS M2: each account untouched before (nonce 0, initial balance or 0), nonce = transfers after, admin rise = swept sum; an absent or empty account (0, nonce 0) has nothing to sweep and still reads 0 after",
         "accounts": sweeps.iter().map(AccountSweep::to_json).collect::<Vec<_>>(),
         "residues": sweeps.iter().map(|s| (s.account.account_id.to_owned(), json!(s.residue.to_string()))).collect::<serde_json::Map<_, _>>(),
         "fees": sweeps.iter().map(|s| s.fees).fold(0u128, u128::saturating_add).to_string(),
@@ -368,7 +585,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let w = World { rpc: Rpc::new(ScriptedTransport::new()), wallet: ScriptedWallet::new(), log: TxLog::in_dir(&dir), dir };
-            w.rpc.transport().set("getLastBlockId", "9");
+            w.rpc.transport().set("getLastBlockId", "9").set("getAccountsNonces", "[0]");
             w
         }
 
@@ -384,6 +601,14 @@ mod tests {
             }
         }
 
+        /// sweep_all's first reads, before any import: A's and B's balance
+        /// and nonce (both untouched, nonce 0). Pushed before anything else.
+        fn script_pre(&self, a: u128, b: u128) {
+            let t = self.rpc.transport();
+            t.push("getAccountBalance", &a.to_string()).push("getAccountBalance", &b.to_string());
+            t.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[0]");
+        }
+
         /// One account swept in one round to residue 0: balances read in
         /// the order sweep_account reads them.
         fn script_one_round(&self, id: &[u8; 32], balance: u128, wire: u64, hash: [u8; 32], admin_before: u128) {
@@ -393,6 +618,7 @@ mod tests {
             for b in [balance, balance] {
                 t.push("getAccountBalance", &b.to_string()); // before, round 1
             }
+            t.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[1]"); // before, after one transfer
             self.wallet.push(&report(id, wire, None), "", 1); // probe of 1 unit
             self.wallet.push(&report(id, wire, None), "", 1); // dry run of the amount
             t.push("getAccountBalance", &admin_before.to_string()); // the admin before
@@ -443,6 +669,7 @@ mod tests {
         let a = id(1);
         let t = w.rpc.transport();
         let (wire, reserve) = (554u64, 4432u128);
+        t.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[2]");
         // Round 1 leaves 5000 behind (say the base fee fell between the dry
         // run and the block): round 2 moves 5000 - 4432 = 568.
         for b in ["20000000000000", "20000000000000"] {
@@ -472,6 +699,8 @@ mod tests {
     fn an_account_that_can_still_pay_stops_the_sweep() {
         // Two rounds leave enough for a one-unit transfer each time (the
         // reserve moved): the sweep does not complete.
+        // (Accounts whose initial balance is the test's, so RS M2's
+        // untouched check passes.)
         let w = World::new("stuck");
         let a = id(0);
         let t = w.rpc.transport();
@@ -479,8 +708,8 @@ mod tests {
         t.push("getAccountBalance", "9000"); // round 1
         w.wallet.push(&report(&a, 554, None), "", 1); // reserve 4432
         w.wallet.push(&report(&a, 600, None), "", 1); // the reserve moved: refused, nothing sent
-        let e = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err();
-        assert!(e.contains("moved"), "{e}");
+        let e = sweep_account(&w.env(), &with_initial(0, 9000), &ADMIN).unwrap_err();
+        assert!(matches!(&e, SweepError::Failed(m) if m.contains("moved")), "{e}");
         assert_eq!(w.wallet.sends(), 0);
 
         // A residue at or above a one-unit transfer's reserve fails DEP-5.
@@ -491,11 +720,11 @@ mod tests {
         w.wallet.push(&report(&a, 554, None), "", 1);
         t.push("getAccountBalance", "4432"); // residue
         w.wallet.push(&report(&a, 554, None), "", 1);
-        let e = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN);
+        let e = sweep_account(&w.env(), &with_initial(0, 4432), &ADMIN);
         // 4432 cannot move a unit after its reserve of 4432, so the loop
         // stops; the final check: a report whose reserve equals the
         // balance means it can still pay the fee: refused.
-        assert!(e.unwrap_err().contains("did not complete"));
+        assert!(e.unwrap_err().message().contains("did not complete"));
         assert_eq!(w.wallet.sends(), 0);
 
         // Below the reserve, a report is not a refusal but still cannot pay.
@@ -505,7 +734,7 @@ mod tests {
         w.wallet.push(&report(&a, 554, None), "", 1);
         t.push("getAccountBalance", "3000");
         w.wallet.push(&report(&a, 554, None), "", 1);
-        let s = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap();
+        let s = sweep_account(&w.env(), &with_initial(0, 3000), &ADMIN).unwrap();
         assert_eq!((s.residue, s.swept, s.transfers.len()), (3000, 0, 0));
         assert!(s.unable_to_pay.contains("below its reserve"), "{}", s.unable_to_pay);
     }
@@ -522,22 +751,23 @@ mod tests {
         w.wallet.push(&format!("Transaction hash is {}\n", ids::to_hex(&[3; 32])), "", 0);
         t.push("getTransaction", "[\"AAAA\", 11]").push("getTransactionReceipt", &receipt(false, 554));
         t.set("getAccountBalance", "1");
-        let e = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err();
-        assert!(e.contains("ended reverted"), "{e}");
+        let ten = with_initial(0, 10000);
+        let e = sweep_account(&w.env(), &ten, &ADMIN).unwrap_err();
+        assert!(e.message().contains("ended reverted"), "{e}");
         // A dry run that reverts, and a wallet without the key (no report).
         let w = World::new("dry-revert");
         w.rpc.transport().push("getAccountBalance", "10000").push("getAccountBalance", "10000");
         w.wallet.push(&report(&a, 554, Some("UnadmittedPublicActor")), "", 1);
-        assert!(sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err().contains("reverts"));
+        assert!(sweep_account(&w.env(), &ten, &ADMIN).unwrap_err().message().contains("reverts"));
         let w = World::new("no-key");
         w.rpc.transport().push("getAccountBalance", "10000").push("getAccountBalance", "10000");
         w.wallet.push("", "Error: Public transaction has no signing account to pay its fees\n", 1);
-        assert!(sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err().contains("no dry-run report"));
+        assert!(sweep_account(&w.env(), &ten, &ADMIN).unwrap_err().message().contains("no dry-run report"));
         // A report naming another payer.
         let w = World::new("other-payer");
         w.rpc.transport().push("getAccountBalance", "10000").push("getAccountBalance", "10000");
         w.wallet.push(&report(&ADMIN, 554, None), "", 1);
-        assert!(sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err().contains("fee payer"));
+        assert!(sweep_account(&w.env(), &ten, &ADMIN).unwrap_err().message().contains("fee payer"));
     }
 
     #[test]
@@ -547,15 +777,23 @@ mod tests {
         // second prints its id.
         w.wallet.push("", "", 0);
         w.wallet.push(&format!("Imported public account Public/{}\n", PUBLISHED[1].account_id), "", 0);
+        w.script_pre(10_000_000_000_000, 20_000_000_000_000);
+        w.rpc.transport().push("getAccountBalance", "30000000000000"); // the admin before the sweep
         w.script_one_round(&id(0), 10_000_000_000_000, 554, [0x51; 32], 30_000_000_000_000);
         w.script_one_round(&id(1), 20_000_000_000_000, 554, [0x52; 32], 40_000_000_000_000 - 4432);
-        let all = sweep_all(&w.env(), &ADMIN).unwrap();
+        w.rpc.transport().push("getAccountBalance", &(60_000_000_000_000u128 - 8864).to_string()); // the admin after
+        let swept = sweep_all(&w.env(), &ADMIN).unwrap();
+        let all = &swept.accounts;
         assert_eq!(all.len(), 2);
-        assert!(all.iter().all(|s| s.residue == 0));
+        assert!(all.iter().all(|s| s.residue == 0 && s.funded && s.nonce_before == 0 && s.nonce_after == 1));
+        assert_eq!((swept.admin_before, swept.admin_after - swept.admin_before), (30_000_000_000_000, swept.swept()));
         let runs = w.wallet.runs();
         assert_eq!(runs[0], import_args(PUBLISHED[0].secret));
         assert_eq!(runs[1], import_args(PUBLISHED[1].secret));
-        let r = record(&all, true);
+        let r = record(&swept, true);
+        assert_eq!(r["admin_balance_before"], json!("30000000000000"));
+        assert_eq!(r["accounts"][0]["nonce_after"], json!("1"));
+        assert_eq!(r["accounts"][1]["initial_balance"], json!("20000000000000"));
         assert_eq!(r["residues"][PUBLISHED[0].account_id], json!("0"));
         assert_eq!(r["residues"][PUBLISHED[1].account_id], json!("0"));
         assert_eq!(r["fees"], json!("8864"));
@@ -566,10 +804,158 @@ mod tests {
 
         // An import that fails, or names another account, stops it.
         let w = World::new("bad-import");
+        w.script_pre(10_000_000_000_000, 20_000_000_000_000);
         w.wallet.push("", "", 1);
-        assert!(sweep_all(&w.env(), &ADMIN).unwrap_err().contains("importing"));
+        assert!(sweep_all(&w.env(), &ADMIN).unwrap_err().message().contains("importing"));
         let w = World::new("wrong-import");
+        w.script_pre(10_000_000_000_000, 20_000_000_000_000);
         w.wallet.push("", "", 0).push("Imported public account Public/11111111111111111111111111111111\n", "", 0);
-        assert!(sweep_all(&w.env(), &ADMIN).unwrap_err().contains("not 6AtC"));
+        assert!(sweep_all(&w.env(), &ADMIN).unwrap_err().message().contains("not 6AtC"));
+    }
+
+    /// PUBLISHED[i] with another initial balance (for the scripts above).
+    fn with_initial(i: usize, initial_balance: u128) -> Published {
+        Published { initial_balance, ..PUBLISHED[i] }
+    }
+
+    /// RS M2 fix 2: the untouched rule.
+    #[test]
+    fn untouched_accepts_only_the_pre_genesis_state() {
+        let (a, b) = (&PUBLISHED[0], &PUBLISHED[1]);
+        assert_eq!(untouched(a, 10_000_000_000_000, 0), Ok(true));
+        assert_eq!(untouched(b, 20_000_000_000_000, 0), Ok(true));
+        // Patch 0001 (N02): neither account is funded.
+        assert_eq!(untouched(a, 0, 0), Ok(false));
+        // Drained by a stranger (nonce 1, balance 0 or a remainder), a
+        // partial theft, B's amount in A, a deposit, a nonce alone.
+        for (bal, nonce) in [(0, 1), (4432, 1), (5_000_000_000_000, 0), (20_000_000_000_000, 0), (10_000_000_000_001, 0), (10_000_000_000_000, 1)] {
+            assert!(matches!(untouched(a, bal, nonce), Err(SweepError::Beaten(_))), "{bal} {nonce}");
+        }
+        assert!(check_admin_rise(5, 15, 10).is_ok());
+        assert!(check_admin_rise(5, 0, 0).is_err(), "a fall");
+        assert!(matches!(check_admin_rise(5, 16, 10), Err(SweepError::Beaten(_))));
+        assert!(matches!(check_admin_rise(5, 14, 10), Err(SweepError::Beaten(_))));
+    }
+
+    /// A stranger emptied A before the sweep (the RS M2 race): refused as
+    /// Beaten before anything is simulated or sent, whether it left 0 or a
+    /// remainder that cannot pay.
+    #[test]
+    fn a_beaten_race_is_refused_before_anything_is_sent() {
+        for (bal, nonce) in [("0", "[1]"), ("3000", "[1]"), ("9999999995568", "[0]")] {
+            let w = World::new("beaten");
+            let t = w.rpc.transport();
+            t.push("getAccountBalance", bal);
+            t.push("getAccountsNonces", nonce);
+            let e = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err();
+            assert!(matches!(&e, SweepError::Beaten(m) if m.contains(PUBLISHED[0].account_id)), "{e}");
+            assert!(w.wallet.runs().is_empty(), "nothing simulated or sent");
+            assert!(w.log.entries().unwrap().is_empty(), "nothing logged");
+        }
+    }
+
+    /// A stranger sends from the account during the sweep: its nonce after
+    /// is above the transfers sent.
+    #[test]
+    fn a_stranger_sending_during_the_sweep_is_refused() {
+        let a = id(0);
+        let w2 = World::new("during");
+        let t2 = w2.rpc.transport();
+        // One round as script_one_round scripts it, with nonces 0 then 2.
+        for b in ["10000000000000", "10000000000000"] {
+            t2.push("getAccountBalance", b);
+        }
+        t2.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[2]");
+        w2.wallet.push(&report(&a, 554, None), "", 1).push(&report(&a, 554, None), "", 1);
+        t2.push("getAccountBalance", "30000000000000");
+        w2.wallet.push(&format!("Transaction hash is {}\n", ids::to_hex(&[0x51; 32])), "", 0);
+        t2.push("getTransaction", "[\"AAAA\", 11]").push("getTransactionReceipt", &receipt(true, 554));
+        t2.push("getAccountBalance", &(30_000_000_000_000u128 + 10_000_000_000_000 - 4432).to_string());
+        t2.push("getAccountBalance", "0").push("getAccountBalance", "0");
+        w2.wallet.push("", "Error: Can not pay for operation\n", 1);
+        let e = sweep_account(&w2.env(), &PUBLISHED[0], &ADMIN).unwrap_err();
+        assert!(matches!(&e, SweepError::Beaten(m) if m.contains("nonce 2")), "{e}");
+        assert_eq!(w2.wallet.sends(), 1);
+    }
+
+    /// The admin's rise must equal the swept sum: a stranger's deposit to
+    /// the admin, or a fall, refuses the sweep after it ran.
+    #[test]
+    fn the_admin_rise_must_equal_the_swept_sum() {
+        for admin_after in [60_000_000_000_000u128 - 8864 + 1, 60_000_000_000_000 - 8864 - 1, 29_000_000_000_000] {
+            let w = World::new("rise");
+            w.wallet.push("", "", 0);
+            w.wallet.push(&format!("Imported public account Public/{}\n", PUBLISHED[1].account_id), "", 0);
+            w.script_pre(10_000_000_000_000, 20_000_000_000_000);
+            w.rpc.transport().push("getAccountBalance", "30000000000000");
+            w.script_one_round(&id(0), 10_000_000_000_000, 554, [0x51; 32], 30_000_000_000_000);
+            w.script_one_round(&id(1), 20_000_000_000_000, 554, [0x52; 32], 40_000_000_000_000 - 4432);
+            w.rpc.transport().push("getAccountBalance", &admin_after.to_string());
+            let e = sweep_all(&w.env(), &ADMIN).unwrap_err();
+            assert!(matches!(&e, SweepError::Beaten(m) if m.contains("admin's balance")), "{e}");
+        }
+    }
+
+    /// A LEZ built with patch 0001 (N02): both accounts hold nothing and
+    /// never sent (LEZ answers 0 and 0 for an absent account); the sweep
+    /// imports, simulates and sends nothing, and completes.
+    #[test]
+    fn a_lez_without_funded_test_accounts_passes() {
+        let w = World::new("unfunded");
+        let t = w.rpc.transport();
+        // The pre-reads, the admin, each account before and after, the admin
+        // (the nonces default to [0]).
+        for b in ["0", "0", "30000000000000", "0", "0", "0", "0", "30000000000000"] {
+            t.push("getAccountBalance", b);
+        }
+        let swept = sweep_all(&w.env(), &ADMIN).unwrap();
+        assert!(swept.accounts.iter().all(|s| !s.funded && s.swept == 0 && s.residue == 0 && s.transfers.is_empty()));
+        assert!(swept.accounts.iter().all(|s| s.unable_to_pay == NOTHING_TO_SWEEP));
+        assert!(w.wallet.runs().is_empty(), "no import, no dry run, no transfer");
+        assert!(w.log.entries().unwrap().is_empty());
+        let r = record(&swept, true);
+        assert_eq!((r["swept_to_admin"].as_str(), r["complete"].as_bool()), (Some("0"), Some(true)));
+        assert_eq!(r["accounts"][0]["pre_genesis_funded"], json!(false));
+    }
+
+    /// Round 2 (N02, V01): an absent or empty account is nothing to sweep,
+    /// not a failure; a send from it or a deposit to it meanwhile is still
+    /// Beaten; and only a funded account's secret is imported.
+    #[test]
+    fn an_absent_or_empty_account_is_nothing_to_sweep() {
+        let w = World::new("empty");
+        w.rpc.transport().push("getAccountBalance", "0").push("getAccountBalance", "0");
+        let s = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap();
+        assert_eq!((s.funded, s.swept, s.residue, s.fees, s.nonce_before, s.nonce_after), (false, 0, 0, 0, 0, 0));
+        assert_eq!(s.unable_to_pay, NOTHING_TO_SWEEP);
+        assert!(w.wallet.runs().is_empty() && w.log.entries().unwrap().is_empty());
+        for (after, nonce) in [("5", "[0]"), ("0", "[1]")] {
+            let w = World::new("empty-beaten");
+            let t = w.rpc.transport();
+            t.push("getAccountBalance", "0").push("getAccountBalance", after);
+            t.push("getAccountsNonces", "[0]").push("getAccountsNonces", nonce);
+            let e = sweep_account(&w.env(), &PUBLISHED[0], &ADMIN).unwrap_err();
+            assert!(matches!(&e, SweepError::Beaten(m) if m.contains(PUBLISHED[0].account_id)), "{after} {nonce}: {e}");
+            assert!(w.wallet.runs().is_empty());
+        }
+        // Only B funded: only B's secret is imported (as the wallet's first
+        // run), and A has nothing to sweep.
+        let w = World::new("only-b");
+        w.wallet.push("", "", 0);
+        let t = w.rpc.transport();
+        t.push("getAccountBalance", "0").push("getAccountBalance", "20000000000000"); // A, B before any import
+        t.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[0]");
+        t.push("getAccountBalance", "30000000000000"); // the admin
+        t.push("getAccountBalance", "0").push("getAccountBalance", "0"); // A before and after
+        t.push("getAccountsNonces", "[0]").push("getAccountsNonces", "[0]");
+        w.script_one_round(&id(1), 20_000_000_000_000, 554, [0x52; 32], 30_000_000_000_000);
+        t.push("getAccountBalance", &(50_000_000_000_000u128 - 4432).to_string()); // the admin after
+        let swept = sweep_all(&w.env(), &ADMIN).unwrap();
+        assert!(!swept.accounts[0].funded && swept.accounts[1].funded && swept.accounts[1].residue == 0);
+        assert_eq!(swept.swept(), 20_000_000_000_000 - 4432);
+        let runs = w.wallet.runs();
+        assert_eq!(runs[0], import_args(PUBLISHED[1].secret));
+        assert!(runs.iter().all(|a| *a != import_args(PUBLISHED[0].secret)), "A's secret is never imported");
+        assert_eq!(w.wallet.sends(), 2, "B's import and its one transfer");
     }
 }

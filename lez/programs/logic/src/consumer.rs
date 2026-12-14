@@ -6,7 +6,7 @@
 //!
 //! 1. more than 2,048 message bytes: `MessageTooLarge`;
 //! 2. a receiver whose state starts with a pending tag is a reply in that
-//!    flow: `USED-pending` (0x23) goes to the `Consume` continuations C7-C23
+//!    flow: `USED-pending` (0x28) goes to the `Consume` continuations C7-C23
 //!    ([`consume`]), `AGR-pending` (0x21) to `CreateAgreement`'s clock reply
 //!    (step 6, [`admin`]);
 //! 3. otherwise the message is decoded strictly as a [`ConsumerMsg`]
@@ -15,9 +15,11 @@
 //!    (C24-C26), and the admin instructions of 4.6 (`SetConfig`, `SetPaused`,
 //!    `CreateAgreement`, `BlockAgreement`).
 //!
-//! P's address is the compiled-in parameter `ConsumerParams::attest_program`
-//! (design 2.5); C reads `VP` only through P's `Read` reply, from
-//! `Actor(account(P_ADDR, vp_seed), P_ADDR)` (2.4 item 3).
+//! P's address is not compiled in (ABI v2, B1): the first `SetConfig` for an
+//! app fixes it in that app's `CFG.attest_program`, and each `Consume` names
+//! it (`attest_program`). C reads `VP` only through P's `Read` reply, from
+//! `Actor(account(P_ADDR, vp_seed), P_ADDR)` (2.4 item 3). C's admin is C's
+//! own header account (A1).
 //!
 //! Every refusal is an exit code (gate rule 2): no `unwrap`, `expect`,
 //! `panic!`, `assert!`, slice indexing or unchecked arithmetic on any path,
@@ -64,17 +66,20 @@ fn on_pending(input: &ReceiveInput, params: &ConsumerParams, tag: u8) -> Outcome
 fn on_message(input: &ReceiveInput, params: &ConsumerParams, message: ConsumerMsg) -> Outcome {
     match message {
         ConsumerMsg::Read => common::handle_read(input),
-        ConsumerMsg::Consume { statement, action_reference } => consume::consume(input, params, statement, action_reference),
+        ConsumerMsg::Consume { statement, action_reference, attest_program } => {
+            consume::consume(input, params, statement, action_reference, attest_program)
+        }
         ConsumerMsg::Complete { app_id, agreement_id, statement_hash, action_reference, beneficiary, completed_at_lez_height } => {
             consume::complete(
                 input,
                 ActRecord { app_id, agreement_id, action_reference, beneficiary, statement_hash, completed_at_lez_height },
             )
         }
-        ConsumerMsg::SetConfig { app_id, min_threshold, max_amount_atomic, allowed_sets } => {
-            admin::set_config(input, params, CfgRecord { app_id, paused: true, min_threshold, max_amount_atomic, allowed_sets })
-        }
-        ConsumerMsg::SetPaused { app_id, paused } => admin::set_paused(input, params, &app_id, paused),
+        ConsumerMsg::SetConfig { app_id, min_threshold, max_amount_atomic, allowed_sets, attest_program } => admin::set_config(
+            input,
+            CfgRecord { app_id, paused: true, min_threshold, max_amount_atomic, allowed_sets, attest_program },
+        ),
+        ConsumerMsg::SetPaused { app_id, paused } => admin::set_paused(input, &app_id, paused),
         ConsumerMsg::CreateAgreement {
             app_id,
             agreement_id,
@@ -105,6 +110,6 @@ fn on_message(input: &ReceiveInput, params: &ConsumerParams, message: ConsumerMs
                 created_at_lez_height: 0,
             },
         ),
-        ConsumerMsg::BlockAgreement { app_id, agreement_id } => admin::block_agreement(input, params, &app_id, &agreement_id),
+        ConsumerMsg::BlockAgreement { app_id, agreement_id } => admin::block_agreement(input, &app_id, &agreement_id),
     }
 }

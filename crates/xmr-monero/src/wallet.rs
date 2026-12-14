@@ -34,6 +34,17 @@
 //! not be left there by a crash (review finding F7). The log goes wherever
 //! `log_file` says; a caller with a runtime folder puts it there too.
 //!
+//! Every start names the wallet's shared ring database folder with
+//! `--shared-ringdb-dir` (review finding RS L1): wallet-rpc's default is
+//! `~/.shared-ringdb`, outside the app's data, and the store any real
+//! Monero wallet of the user shares. The caller names the folder
+//! ([`WalletRpc::start_with`]; the app's is `<data>/<mode>/secrets/ringdb`);
+//! a start that names none uses [`WalletRpcConfig::fallback_ringdb_dir`],
+//! beside its own files. The folder is created mode 0700. On stagenet
+//! wallet-rpc v0.18.5.5 keeps the database in a `stagenet` subfolder of it
+//! (`wallet2::make_basic`); regtest wallets run with mainnet rules and use
+//! the folder itself.
+//!
 //! `incoming_transfers` and `get_transfer_by_txid` report account 0 only
 //! (`wallet_rpc_server.cpp`, v0.18.5.5: both filter on `account_index`,
 //! default 0). The observers only accept payments to the primary address,
@@ -106,7 +117,16 @@ impl WalletRpcConfig {
         ["conf", "key.pem", "cert.pem"].map(|ext| dir.join(format!("wallet-rpc-{}.{ext}", self.port)))
     }
 
-    /// The child's command line, with this start's login file and TLS pair.
+    /// The shared ring database folder of a start whose caller names none
+    /// ([`WalletRpc::start`], [`WalletRpc::start_in`]): `ringdb` in
+    /// `runtime_dir` if given, else in the wallet directory. Never
+    /// wallet-rpc's own default, `~/.shared-ringdb`.
+    pub fn fallback_ringdb_dir(&self, runtime_dir: Option<&Path>) -> PathBuf {
+        runtime_dir.unwrap_or(&self.wallet_dir).join("ringdb")
+    }
+
+    /// The child's command line, with this start's login file and TLS pair;
+    /// [`prepare_start`] adds the ring database folder.
     fn command(&self, config_file: &Path, key_file: &Path, cert_file: &Path) -> Command {
         let mut cmd = Command::new(&self.binary);
         match self.network {
@@ -237,16 +257,22 @@ fn tls_identity() -> Result<(Zeroizing<String>, String, [u8; 32]), WalletError> 
     Ok((Zeroizing::new(key.serialize_pem()), cert.pem(), crate::tls::fingerprint(cert.der())))
 }
 
+/// `dir`, mode 0700 with any missing parents; an existing folder is left
+/// as it is.
+fn private_dir(dir: &Path) -> Result<(), WalletError> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(|e| WalletError::Spawn(format!("{}: {e}", dir.display())))
+}
+
 /// The wallet directory (wallet-rpc needs it) and, if given, the runtime
 /// folder, mode 0700 with any missing parents.
 fn make_dirs(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>) -> Result<(), WalletError> {
     fs::create_dir_all(&cfg.wallet_dir).map_err(|e| WalletError::Spawn(e.to_string()))?;
     if let Some(dir) = runtime_dir {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|e| WalletError::Spawn(format!("{}: {e}", dir.display())))?;
+        private_dir(dir)?;
     }
     Ok(())
 }
@@ -265,6 +291,24 @@ fn write_run_files(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>) -> Result<
     files.write(cert_file.clone(), tls_cert.as_bytes())?;
     let http = DigestClient::new(cfg.port, user, password, tls_pin).map_err(WalletError::Spawn)?;
     Ok((files, http, cfg.command(&config_file, &key_file, &cert_file)))
+}
+
+/// Everything a start does before it spawns the child: its folders, the
+/// ring database folder (0700), `port_free` (the port check), then its
+/// runtime files, and the command line that names them and
+/// `--shared-ringdb-dir <ringdb_dir>`. The only way a child is started.
+fn prepare_start(
+    cfg: &WalletRpcConfig,
+    runtime_dir: Option<&Path>,
+    ringdb_dir: &Path,
+    port_free: impl FnOnce(u16) -> Result<(), WalletError>,
+) -> Result<(RunFiles, DigestClient, Command), WalletError> {
+    make_dirs(cfg, runtime_dir)?;
+    private_dir(ringdb_dir)?;
+    port_free(cfg.port)?;
+    let (files, http, mut cmd) = write_run_files(cfg, runtime_dir)?;
+    cmd.arg("--shared-ringdb-dir").arg(ringdb_dir);
+    Ok((files, http, cmd))
 }
 
 fn random_hex(n: usize) -> Result<String, WalletError> {
@@ -326,11 +370,27 @@ impl WalletRpc {
     /// `runtime_dir` instead of the wallet directory when it is given. A
     /// missing runtime folder is created, mode 0700 (with any missing
     /// parents); nothing is then written in the wallet directory, which is
-    /// still created if missing, as wallet-rpc needs it.
+    /// still created if missing, as wallet-rpc needs it. The ring database
+    /// goes in [`WalletRpcConfig::fallback_ringdb_dir`].
     pub fn start_in(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>) -> Result<Self, WalletError> {
-        make_dirs(cfg, runtime_dir)?;
-        ensure_port_free(cfg.port)?;
-        let (files, http, mut cmd) = write_run_files(cfg, runtime_dir)?;
+        Self::start_with(cfg, runtime_dir, &cfg.fallback_ringdb_dir(runtime_dir))
+    }
+
+    /// [`WalletRpc::spawn_in`], with the wallet's shared ring database in
+    /// `ringdb_dir` (`--shared-ringdb-dir`; the app's is
+    /// `<data>/<mode>/secrets/ringdb`).
+    pub fn spawn_with(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>, ringdb_dir: &Path) -> Result<Self, WalletError> {
+        let mut w = Self::start_with(cfg, runtime_dir, ringdb_dir)?;
+        w.wait_ready()?;
+        Ok(w)
+    }
+
+    /// [`WalletRpc::start_in`], with the wallet's shared ring database in
+    /// `ringdb_dir` (`--shared-ringdb-dir`), created mode 0700 with any
+    /// missing parents if it is missing. Several wallet RPCs may share one
+    /// folder (it is an LMDB store, opened by each).
+    pub fn start_with(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>, ringdb_dir: &Path) -> Result<Self, WalletError> {
+        let (files, http, mut cmd) = prepare_start(cfg, runtime_dir, ringdb_dir, ensure_port_free)?;
         let child = cmd.spawn().map_err(|e| WalletError::Spawn(e.to_string()))?;
         Ok(WalletRpc { child, http, files })
     }
@@ -562,3 +622,123 @@ impl Drop for WalletRpc {
 #[cfg(test)]
 #[path = "wallet_tests.rs"]
 mod tests;
+
+/// Review finding RS L1: every start names its shared ring database folder.
+/// Binds no port and runs no wallet-rpc: they run a start's own steps up
+/// to the spawn.
+#[cfg(test)]
+mod ringdb_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("xmr-monero-ringdb-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch directory");
+        dir
+    }
+
+    fn config(dir: &Path, network: WalletNetwork) -> WalletRpcConfig {
+        WalletRpcConfig {
+            binary: "/opt/monero/monero-wallet-rpc".into(),
+            network,
+            daemon_address: "127.0.0.1:47999".into(),
+            daemon_tls_pin: None,
+            trusted_daemon: true,
+            wallet_dir: dir.join("data/dev/payer"),
+            port: 47950,
+            log_file: dir.join("data/dev/secrets/payer-wallet-rpc.log"),
+        }
+    }
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// Every value given with `flag`.
+    fn values_of(cmd: &Command, flag: &str) -> Vec<String> {
+        let a = args(cmd);
+        a.iter().enumerate().filter(|(_, x)| *x == flag).map(|(i, _)| a.get(i + 1).cloned().unwrap_or_default()).collect()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).expect("exists").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn a_start_names_the_callers_ringdb_folder_once_and_makes_it_0700() {
+        for network in [WalletNetwork::Regtest, WalletNetwork::Stagenet] {
+            let dir = scratch("caller");
+            let cfg = config(&dir, network);
+            let ringdb = dir.join("data/dev/secrets/ringdb");
+            let runtime = dir.join("data/dev/secrets/payer-rpc");
+            for runtime_dir in [None, Some(runtime.as_path())] {
+                let mut checked = None;
+                let (_files, _http, cmd) = prepare_start(&cfg, runtime_dir, &ringdb, |port| {
+                    checked = Some(port);
+                    Ok(())
+                })
+                .expect("prepared");
+                assert_eq!(checked, Some(cfg.port), "the port is still checked");
+                assert_eq!(values_of(&cmd, "--shared-ringdb-dir"), vec![ringdb.display().to_string()]);
+                assert!(ringdb.is_dir());
+                assert_eq!(mode(&ringdb), 0o700);
+                // Nothing else moved: the args marker and the runtime files.
+                let line = std::iter::once(cmd.get_program()).chain(cmd.get_args()).map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+                assert!(line.contains(&cfg.args_marker()), "{line:?}");
+                assert_eq!(values_of(&cmd, "--config-file"), vec![cfg.run_files(runtime_dir)[0].display().to_string()]);
+                assert_eq!(values_of(&cmd, "--log-file"), vec![cfg.log_file.display().to_string()]);
+            }
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn missing_parents_of_the_ringdb_folder_are_made_0700_and_an_existing_folder_is_kept() {
+        let dir = scratch("parents");
+        let cfg = config(&dir, WalletNetwork::Stagenet);
+        let secrets = dir.join("data/stagenet/secrets");
+        let ringdb = secrets.join("ringdb");
+        prepare_start(&cfg, None, &ringdb, |_| Ok(())).expect("prepared");
+        assert_eq!((mode(&secrets), mode(&ringdb)), (0o700, 0o700));
+        // A second start (another wallet RPC of the same mode) reuses it.
+        fs::write(ringdb.join("data.mdb"), b"kept").expect("write");
+        prepare_start(&cfg, None, &ringdb, |_| Ok(())).expect("prepared again");
+        assert_eq!(fs::read(ringdb.join("data.mdb")).expect("kept"), b"kept");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_refused_port_leaves_no_runtime_files() {
+        let dir = scratch("refused");
+        let cfg = config(&dir, WalletNetwork::Regtest);
+        let ringdb = dir.join("data/dev/secrets/ringdb");
+        let err = prepare_start(&cfg, None, &ringdb, |p| Err(WalletError::Spawn(format!("{p} taken")))).err().expect("refused");
+        assert_eq!(err, WalletError::Spawn("47950 taken".into()));
+        assert!(cfg.run_files(None).iter().all(|f| !f.exists()));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A start whose caller names no folder (`start`, `spawn`, `start_in`,
+    /// `spawn_in`) still passes one, beside its own files and never under
+    /// the home folder.
+    #[test]
+    fn the_fallback_ringdb_folder_is_beside_the_starts_own_files() {
+        let dir = scratch("fallback");
+        let cfg = config(&dir, WalletNetwork::Stagenet);
+        let runtime = dir.join("data/stagenet/secrets/funder-rpc");
+        assert_eq!(cfg.fallback_ringdb_dir(None), cfg.wallet_dir.join("ringdb"));
+        assert_eq!(cfg.fallback_ringdb_dir(Some(&runtime)), runtime.join("ringdb"));
+        for runtime_dir in [None, Some(runtime.as_path())] {
+            let fallback = cfg.fallback_ringdb_dir(runtime_dir);
+            let (_files, _http, cmd) = prepare_start(&cfg, runtime_dir, &fallback, |_| Ok(())).expect("prepared");
+            assert_eq!(values_of(&cmd, "--shared-ringdb-dir"), vec![fallback.display().to_string()]);
+            assert!(fallback.starts_with(&dir));
+            if let Some(home) = std::env::var_os("HOME") {
+                assert!(!fallback.starts_with(Path::new(&home).join(".shared-ringdb")));
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+}

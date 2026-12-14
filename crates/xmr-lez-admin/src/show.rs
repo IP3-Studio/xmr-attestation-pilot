@@ -100,9 +100,18 @@ pub fn show(a: &Args) -> Out {
                 None => Value::Null,
             })
         };
+        let (hp, hc) = (r.header(&progs.attest)?, r.header(&progs.consumer)?);
+        // RS H1 fix 3: the deployed image ids beside the compiled-in ones.
+        let verified = crate::checks::check_bound_programs(&d.policy, hp.as_ref(), hc.as_ref());
         let headers = json!({
-            "attest": rjson::opt(&r.header(&progs.attest)?, rjson::header),
-            "consumer": rjson::opt(&r.header(&progs.consumer)?, rjson::header),
+            "attest": rjson::opt(&hp, rjson::header),
+            "consumer": rjson::opt(&hc, rjson::header),
+            "expected_image_ids": {
+                "attest": crate::expected_images::expected(&d.policy, "xmr_attest").map(|e| e.image_id),
+                "consumer": crate::expected_images::expected(&d.policy, "xmr_consumer").map(|e| e.image_id),
+            },
+            "verified": verified.is_ok(),
+            "verify_detail": verified.err().map(|e| e.detail),
         });
         let app_rec = r.app(&app)?;
         let cfg = r.cfg(&app)?;
@@ -136,6 +145,12 @@ pub fn show(a: &Args) -> Out {
             "headers": headers,
             "app": rjson::opt(&app_rec, rjson::app),
             "cfg": rjson::opt(&cfg, rjson::cfg),
+            // B1 (design 2.2, 2.3): the P that CFG is bound to, write-once,
+            // and whether it is this deployment's P.
+            "cfg_attest_program": cfg.as_ref().map(|c| json!({
+                "attest_program": ids::to_base58(&c.attest_program),
+                "is_this_deployments_p": c.attest_program == progs.attest,
+            })),
             "sets": sets,
             "agreements": agrs,
         })))

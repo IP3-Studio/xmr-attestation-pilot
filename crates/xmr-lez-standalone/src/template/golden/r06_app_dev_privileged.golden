@@ -1,0 +1,8 @@
+# lez_standalone.py's output for case r06_app_dev_privileged (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "1023", "--app-dev"]
+== exit 1
+== stdout
+== stderr
+error: port 1023: the RPC port P and the ops port P+1 must both lie in 1024-65535
+== tree
+== end

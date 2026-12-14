@@ -2265,13 +2265,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "xmr-lez-image-id"
-version = "0.1.0"
-dependencies = [
- "risc0-binfmt",
-]
-
-[[package]]
 name = "xmr-lez-logic"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,72 @@
+Cap the sequencer's RocksDB write-ahead log (phase G, design R7, task K01).
+
+LEZ v0.4.1 (3478211) opens the sequencer database with max_total_wal_size
+left at 0, so RocksDB's limit is 4 x the column families' total memtable
+budget (about 3 GiB). Families written rarely keep every log file since
+their last flush alive: a dev chain with 2 s blocks wrote 1.9 GB of WAL in
+22 minutes. This sets the limit to 64 MiB, so RocksDB flushes the families
+holding the oldest log once the live logs pass it, and adds a test that the
+option reaches the database.
+
+Apply with `patch -p1` (or `git apply`) at the LEZ source root.
+
+diff --git a/lez/sequencer/actors/storage/src/actor/db.rs b/lez/sequencer/actors/storage/src/actor/db.rs
+index e239f2c..51bbd7c 100644
+--- a/lez/sequencer/actors/storage/src/actor/db.rs
++++ b/lez/sequencer/actors/storage/src/actor/db.rs
+@@ -32,6 +32,15 @@ const TYPE_NAME_SEPARATOR_END: u8 = TYPE_NAME_SEPARATOR + 1;
+ /// negligible.
+ const ZSTD_LEVEL: i32 = 19;
+ 
++/// Total size of the live write-ahead log files at which RocksDB flushes the
++/// column families holding the oldest one, so that file can be deleted.
++///
++/// Left at 0, RocksDB's limit is four times the families' total memtable
++/// budget, about 3 GiB here: a family written rarely (Meta, Pending) keeps
++/// every log file since its last flush alive, and a dev chain with 2 s blocks
++/// wrote 1.9 GB of logs in 22 minutes.
++pub const MAX_TOTAL_WAL_SIZE: u64 = 64 * 1024 * 1024;
++
+ pub type Result<T> = std::result::Result<T, Error>;
+ 
+ #[derive(Debug, thiserror::Error)]
+@@ -89,6 +98,7 @@ impl<C: ColumnFamilies> Database<C> {
+         let mut db_opts = rocksdb::Options::default();
+         db_opts.create_missing_column_families(true);
+         db_opts.create_if_missing(true);
++        db_opts.set_max_total_wal_size(MAX_TOTAL_WAL_SIZE);
+         let db = rocksdb::DB::open_cf_descriptors(&db_opts, path, cfs)?;
+ 
+         Ok(Self {
+@@ -430,6 +440,31 @@ mod tests {
+             .collect()
+     }
+ 
++    /// The database is opened with the write-ahead log cap, which RocksDB
++    /// records in the options file it writes at every open.
++    #[test]
++    fn a_new_database_caps_its_write_ahead_log() {
++        let dir = tempfile::tempdir().expect("Failed to create temp dir");
++        let _db = database_with(&dir, &[0]);
++
++        let expected = format!("max_total_wal_size={MAX_TOTAL_WAL_SIZE}");
++        let capped = std::fs::read_dir(dir.path())
++            .expect("Failed to list the db dir")
++            .map(|entry| entry.expect("Failed to read a dir entry").path())
++            .filter(|path| {
++                path.file_name()
++                    .and_then(|name| name.to_str())
++                    .is_some_and(|name| name.starts_with("OPTIONS-"))
++            })
++            .any(|path| {
++                std::fs::read_to_string(&path)
++                    .expect("Failed to read an options file")
++                    .lines()
++                    .any(|line| line.trim() == expected)
++            });
++        assert!(capped, "no OPTIONS file records {expected}");
++    }
++
+     /// Restoring a dump has to bring back every family's entries under the keys
+     /// they were stored at, and nothing else.
+     #[test]

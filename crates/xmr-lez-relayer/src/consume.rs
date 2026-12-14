@@ -28,11 +28,20 @@ use crate::render;
 
 const CMD: &str = "consume";
 
-/// The `Consume` call of 3.4, paid by the relayer.
+/// The `Consume` call of 3.4, paid by the relayer. ABI v2 (design 2.3): the
+/// message names the deployment's P (`attest_program`), the same P whose
+/// `VP` the call declares; the shape builds both from one id.
 pub fn consume_call(ids: &Ids, pkg: &Package, action_reference: [u8; 32]) -> ProgramCall {
     let st = &pkg.statement;
-    let msg = ConsumerMsg::Consume { statement: pkg.statement_bytes.clone(), action_reference };
-    shapes::consume(&ids.programs.consumer, &ids.programs.attest, &st.app_id, &st.agreement_id, &msg, &ids.relayer)
+    shapes::consume(
+        &ids.programs.consumer,
+        &ids.programs.attest,
+        &st.app_id,
+        &st.agreement_id,
+        pkg.statement_bytes.clone(),
+        action_reference,
+        &ids.relayer,
+    )
 }
 
 /// C13's fields, in its order, where the agreement differs from the statement.
@@ -70,17 +79,30 @@ fn k4(code: ExitCode, why: impl Into<String>) -> K4Refusal {
 }
 
 /// K4: C8 to C19 in C's order on the records read back. Returns the action
-/// reference to send (`AGR.action_reference`).
+/// reference to send (`AGR.action_reference`). `attest_program` is the P
+/// the `Consume` will name (the deployment's); v2's stage 1 refuses it
+/// `AttestProgramMismatch` (83) unless `CFG.attest_program` holds it.
 pub fn check_records(
     st: &Statement,
     hash: &[u8; 32],
+    attest_program: &[u8; 32],
     cfg: Option<&CfgRecord>,
     agr: Option<&AgrRecord>,
     vp: Option<&VpRecord>,
     requested_action: Option<[u8; 32]>,
 ) -> Result<[u8; 32], K4Refusal> {
-    // C8, C9.
+    // C8, then v2's stage-1 binding (B1), then C9.
     let cfg = cfg.ok_or_else(|| k4(ExitCode::NotConfigured, "no CFG record for this app"))?;
+    if &cfg.attest_program != attest_program {
+        return Err(k4(
+            ExitCode::AttestProgramMismatch,
+            format!(
+                "CFG.attest_program {} is not the deployment's P {}",
+                ids::to_base58(&cfg.attest_program),
+                ids::to_base58(attest_program)
+            ),
+        ));
+    }
     if cfg.paused {
         return Err(k4(ExitCode::Paused, "consumption is paused for this app (CFG.paused)"));
     }
@@ -182,7 +204,8 @@ pub fn carries_consume(bytes: &[u8], hash: &[u8; 32]) -> bool {
         if len > limits::MAX_MESSAGE_BYTES {
             return false;
         }
-        let Some(slice) = at.checked_add(5 + 32).and_then(|e| e.checked_add(len)).and_then(|end| bytes.get(at..end)) else {
+        // tag, len, statement, action_reference, attest_program (v2).
+        let Some(slice) = at.checked_add(5 + 32 + 32).and_then(|e| e.checked_add(len)).and_then(|end| bytes.get(at..end)) else {
             return false;
         };
         matches!(ConsumerMsg::decode(slice), Ok(ConsumerMsg::Consume { statement, .. })
@@ -346,7 +369,7 @@ pub fn consume<T: Transport, W: WalletExec>(env: &Env<'_, T, W>, package_path: &
         Ok(Consistent::LezError(why)) => return env.outcome(CMD, &local(Op::Consume, Stage::LezError, None, why), extra),
         Ok(Consistent::Ok { value, .. }) => value,
     };
-    let action = match check_records(st, &hash, cfg.as_ref(), agr_rec.as_ref(), vp.as_ref(), requested_action) {
+    let action = match check_records(st, &hash, &ids.programs.attest, cfg.as_ref(), agr_rec.as_ref(), vp.as_ref(), requested_action) {
         Ok(a) => a,
         Err(r) => {
             if !r.fields.is_empty() {

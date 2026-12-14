@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Phase D integration runner (design spec/LEZ-PROGRAMS-v1-alpha.md 9.2). Run with the sandbox off.
+"""LEZ integration runner (design spec/LEZ-PROGRAMS-v1-alpha.md 9.2) on a programs-ABI-v2 deployment
+(phase G design T3). Run with the sandbox off.
 
-  python3 -I alpha/lez/tests/phase_d_standalone.py --ports 18850,18852 [--cases all|ID,ID…]
-        [--root DIR] [--block-seconds 2] [--evidence PATH] [--label runner] [--keep-root]
+  python3 -I lez/tests/phase_d_standalone.py --ports 19600,19602 --tools-dir DIR --lez-bin-dir DIR
+        [--cases all|ID,ID…] [--root DIR] [--block-seconds 2] [--evidence PATH] [--label runner] [--keep-root]
+        [--released-lez-bin-dir DIR]
 
-Sets up one throwaway deployment (8.2) on the first port pair, runs the selected cases of every
+--tools-dir holds the v2 xmr-lez-admin, xmr-lez-relayer and xmr-coordinator (the Nix build's
+alpha-programs bin/); --lez-bin-dir holds sequencer_service and wallet (the Nix LEZ build, patches
+0001 and 0002). The guests are lez/programs/prebuilt/v2 (install-programs). v1 is frozen: the v2
+tools refuse a v1 deployment, so no v1 case is run here. --released-lez-bin-dir is LEZ as released
+(its published test accounts funded), for DEP-6's beaten sweep; without it DEP-6 checks only that
+the Nix LEZ funds nothing.
+
+Sets up one app-dev deployment (8.2) on the first port pair, runs the selected cases of every
 pd/cases_*.py on that one chain (cases that leave shared state alone first, then those that change
 it, each group in table order), writes the evidence file (9.4), and always stops every sequencer it
 started, Ctrl-C included. The second port is for a fallback chain a case may ask for
@@ -26,6 +35,7 @@ from pd import cases as cases_mod  # noqa: E402
 from pd.chain import ALPHA, Ctx  # noqa: E402
 from pd.evidence import Evidence, default_path  # noqa: E402
 from pd.setup import SetupError, setup  # noqa: E402
+from pd import ref  # noqa: E402
 
 def tmp_base():
     # $TMPDIR. It can differ inside and outside a sandbox: give --root, --lez-bin-dir
@@ -33,21 +43,20 @@ def tmp_base():
     return os.path.realpath(os.environ.get("TMPDIR", "/tmp"))
 
 
-LEZ_BIN = os.path.join(tmp_base(), "lez-standalone-d", "target-prove", "release")
+# Ports: P and P+1 for each chain, all inside one block outside 18800-18899 (app-dev's rule).
+PORT_LO, PORT_HI = 19600, 19699
 
 
 def log(msg):
     print(msg, flush=True)
 
 
-def build_tools(target, tools_dir):
+def check_tools(tools_dir, lez_bin_dir):
     need = [os.path.join(tools_dir, b) for b in ("xmr-lez-admin", "xmr-lez-relayer", "xmr-coordinator")]
-    if all(os.path.exists(p) for p in need):
-        return
-    log(f"building xmr-lez-admin, xmr-lez-relayer, xmr-coordinator into {target}")
-    env = dict(os.environ, CARGO_HOME=os.path.join(ALPHA, ".cargo-home"), CARGO_TARGET_DIR=target)
-    subprocess.run(["cargo", "build", "--offline", "-p", "xmr-lez-admin", "-p", "xmr-lez-relayer", "-p", "xmr-coordinator"],
-                   cwd=ALPHA, env=env, check=True)
+    need += [os.path.join(lez_bin_dir, b) for b in ("sequencer_service", "wallet")]
+    missing = [p for p in need if not os.access(p, os.X_OK)]
+    if missing:
+        raise SystemExit(f"missing programs: {missing} (build them first: nix build .#alpha-programs .#lez)")
 
 
 class Runner:
@@ -57,11 +66,9 @@ class Runner:
         self.ctxs = []
         base = tmp_base()
         self.label = args.label
-        self.cargo_target = os.path.join(base, f"xmr-t-{self.label}")
-        # Its own folder: build.sh puts the target and out folders next to the root, so roots directly
-        # under the shared base made every label share one guest target (review-programs M-1).
-        self.build_root = os.path.join(base, f"xmr-t-build-{self.label}", "src")
-        self.tools_dir = args.tools_dir or os.path.join(self.cargo_target, "debug")
+        self.cargo_target = None
+        self.build_root = None     # v2: the guests are installed from prebuilt/v2, nothing is built
+        self.tools_dir = args.tools_dir
         stamp = time.strftime("%Y%m%d-%H%M%S")
         self.root = args.root or os.path.join(base, f"xmr-lez-it-{self.label}-{stamp}")
         self.ports = args.ports
@@ -107,22 +114,21 @@ class Runner:
 def parse_args(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ports", required=True, help="A,B: RPC ports of the main and the fallback chain (each uses P and P+1)")
-    p.add_argument("--root", help="throwaway root (default <tmp>/xmr-lez-it-<label>-<time>)")
+    p.add_argument("--root", help="the runs' root (default <tmp>/xmr-lez-it-<label>-<time>)")
     p.add_argument("--cases", default="all", help="all, or a comma-separated list of ids")
     p.add_argument("--block-seconds", type=int, default=2)
-    p.add_argument("--evidence", help="evidence path (default spec/evidence/phase-d-standalone-<date>.json)")
+    p.add_argument("--evidence", help="evidence path (default <tmp>/xmr-lez-it-evidence-<date>.json)")
     p.add_argument("--label", default="runner", help="names target and build dirs, roots and deployments (one per agent)")
-    p.add_argument("--tools-dir", help="folder with xmr-lez-admin, xmr-lez-relayer, xmr-coordinator (default: build them)")
-    p.add_argument("--lez-bin-dir", default=LEZ_BIN, help="sequencer_service and wallet (in-process build)")
-    p.add_argument("--keep-root", action="store_true", help="keep the throwaway root after the run")
+    p.add_argument("--tools-dir", required=True, help="folder with the v2 xmr-lez-admin, xmr-lez-relayer, xmr-coordinator")
+    p.add_argument("--lez-bin-dir", required=True, help="sequencer_service and wallet (the Nix LEZ build)")
+    p.add_argument("--released-lez-bin-dir", help="LEZ as released (test accounts funded), for DEP-6's beaten sweep")
+    p.add_argument("--keep-root", action="store_true", help="keep the root after the run")
     p.add_argument("--list", action="store_true", help="list the registered cases and exit")
     a = p.parse_args(argv)
     a.ports = [int(x) for x in a.ports.split(",") if x]
     for port in a.ports:
-        if not (18850 <= port <= 18868):
-            p.error(f"port {port}: throwaway ports are 18850-18868 (P+1 up to 18869)")
-        if 18840 <= port <= 18849:
-            p.error("18840-18849 are kept for the real deployments")
+        if not (PORT_LO <= port < PORT_HI):
+            p.error(f"port {port}: this runner uses {PORT_LO}-{PORT_HI} (P and P+1)")
     return a
 
 
@@ -154,7 +160,8 @@ def main(argv=None):
     results = {}
     status = 1
     try:
-        build_tools(runner.cargo_target, runner.tools_dir)
+        check_tools(runner.tools_dir, args.lez_bin_dir)
+        ref.use_run_keys(os.urandom(16))
         ctx = runner.make_ctx(args.ports[0], args.block_seconds, "a")
         log(f"root {runner.root}; cases: {', '.join(ids)}")
         try:

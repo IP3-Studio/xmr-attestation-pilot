@@ -1,4 +1,5 @@
-"""Independent encodings for the phase D integration runner (design 2.1, 2.3, 3.1, 3.2, 4.1).
+"""Independent encodings for the LEZ integration runner, programs ABI v2 (design 2.1, 2.3, 3.1, 3.2, 4.1;
+phase G design 2.2: Consume and SetConfig name P, CFG 0x27, USED-pending 0x28, exit 83).
 
 Python stdlib only. Nothing here imports or reads the Rust code under test: seeds, PDAs,
 record decoders and message encoders are written from the design text, so a case that
@@ -35,6 +36,7 @@ EXIT = {
     "AlreadyConsumed": 70, "NotConfigured": 71, "NoAgreement": 72, "ActionMismatch": 73, "AgreementMismatch": 74,
     "NotPublished": 75, "StatementHashMismatch": 76, "BelowConsumerMinimum": 77, "AgreementTooLate": 78,
     "AmountAboveCap": 79, "AgreementExists": 80, "BadConfig": 81, "AgreementBlocked": 82,
+    "AttestProgramMismatch": 83,
 }
 EXIT_NAME = {v: k for k, v in EXIT.items()}
 
@@ -223,16 +225,16 @@ def msg_set_app_paused(app_id: str, paused: bool) -> bytes:
     return W().u8(9).string(app_id).boolean(paused).bytes()
 
 
-# ConsumerMsg (3.2)
-def msg_consume(statement: bytes, action_ref: bytes) -> bytes:
-    return W().u8(1).vec(statement).fixed(action_ref).bytes()
+# ConsumerMsg (3.2), ABI v2: Consume and SetConfig name the attest program P last (B1, P01).
+def msg_consume(statement: bytes, action_ref: bytes, attest_program) -> bytes:
+    return W().u8(1).vec(statement).fixed(action_ref).fixed(as_bytes32(attest_program)).bytes()
 
 
-def msg_set_config(app_id: str, min_threshold: int, max_amount: int, sets) -> bytes:
+def msg_set_config(app_id: str, min_threshold: int, max_amount: int, sets, attest_program) -> bytes:
     w = W().u8(3).string(app_id).u8(min_threshold).u64(max_amount).u32(len(sets))
     for s in sets:
         w.fixed(as_bytes32(s))
-    return w.bytes()
+    return w.fixed(as_bytes32(attest_program)).bytes()
 
 
 def msg_set_paused(app_id: str, paused: bool) -> bytes:
@@ -296,17 +298,18 @@ def decode_record(state: bytes) -> dict:
                  published_at_lez_height=r.u64(), not_after_lez_height=r.u64())
     elif tag == 0x12:
         d.update(kind="OUT", statement_hash=r.h32(), vp_account=r.b58())
-    elif tag == 0x20:
+    elif tag == 0x27:   # v2 CFG (P01): attest_program last; v1's 0x20 is an unknown tag here
         d.update(kind="CFG", app_id=r.string(), paused=r.boolean(), min_threshold=r.u8(), max_amount_atomic=r.u64(),
-                 allowed_sets=[r.h32() for _ in range(r.u32())])
+                 allowed_sets=[r.h32() for _ in range(r.u32())], attest_program=r.b58())
     elif tag in (0x21, 0x22):
         d.update(kind="AGR" if tag == 0x22 else "AGR-pending", app_id=r.string(), agreement_id=r.h32(),
                  recipient_commitment=r.h32(), amount_atomic=r.u64(), xmr_network=r.u8(), xmr_chain_id=r.h32(),
                  confirmations_required=r.u32(), observer_set_id=r.h32(), not_after_lez_height=r.u64(),
                  action_reference=r.h32(), beneficiary=r.b58(), created_at_lez_height=r.u64())
-    elif tag == 0x23:
+    elif tag == 0x28:   # v2 USED-pending (P01): attest_program last; v1's 0x23 is an unknown tag here
         d.update(kind="USED-pending", stage=r.u8(), statement=r.vec().hex(), statement_hash=r.h32(),
-                 action_reference=r.h32(), min_threshold=r.u8(), created_at_lez_height=r.u64(), beneficiary=r.b58())
+                 action_reference=r.h32(), min_threshold=r.u8(), created_at_lez_height=r.u64(), beneficiary=r.b58(),
+                 attest_program=r.b58())
     elif tag == 0x24:
         d.update(kind="USED", statement_hash=r.h32(), action_reference=r.h32(), consumed_at_lez_height=r.u64())
     elif tag == 0x25:

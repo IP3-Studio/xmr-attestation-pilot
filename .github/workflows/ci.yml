@@ -1,0 +1,485 @@
+# Builds and tests the installable app on the three release targets, with no
+# write rights (phase G design 4.1 draft 2, D17, D18; review-security H2 fixes
+# 1, 2 and 8; review-feasibility M2 and M4).
+#
+# Per platform (job `build`):
+#   1. nix build --no-update-lock-file .#lgx-portable (the platform .lgx);
+#   2. nix build --no-update-lock-file .#checks.<system>.bundle: the static
+#      checks of scripts/ci/check-static.sh. They run no bundled program: the
+#      Linux build sandbox has no /lib64 interpreter (RF M2);
+#   3. on the runner, from the extracted variant, with /nix unreadable:
+#      `--version` of each of the nine programs, then scripts/ci/e2e.sh (T6),
+#      then on Linux scripts/ci/linux-checks.sh (T7);
+#   4. peak memory and `df -h` logged (RF M4); the release files and the logs
+#      uploaded as workflow artifacts (nothing is uploaded to a release).
+# Job `merge-check`: an unsigned `lgx merge` of the three files with the pinned
+# lgx (logos-package 4099308, catalogue P6), the variant names and the merged
+# size gates (D18). It writes sizes.json and build-info.json as an artifact.
+#
+# release.yml calls this workflow (workflow_call) for its build, so a release
+# is built and tested exactly as here, then attested and uploaded there.
+name: ci
+
+on:
+  push:
+    branches: ["phase-g", "phase-g/**", "main"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag (vX.Y.Z), set by release.yml; empty for CI"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # bash -eo pipefail on every runner.
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
+env:
+  # The nine programs (design D9), as scripts/ci/check-static.sh lists them.
+  PROGRAMS: "xmr-pilot xmr-observer xmr-coordinator xmr-lez-relayer xmr-lez-admin sequencer_service wallet monerod monero-wallet-rpc"
+  APP_NAME: xmr_attestation_alpha
+  # W02's port block (19800-19899); nothing else listens on a fresh runner.
+  E2E_PORT_BASE: "19800"
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # platform: the release file name (basecamp-apps/scripts/release.sh
+          # :59-71); variant: the name nix-bundle-lgx gives (its flake.nix:56-58).
+          - os: ubuntu-24.04
+            platform: linux-x86_64
+            system: x86_64-linux
+            variant: linux-amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-aarch64
+            system: aarch64-linux
+            variant: linux-arm64
+          - os: macos-15
+            platform: darwin-arm64
+            system: aarch64-darwin
+            variant: darwin-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      SYSTEM: ${{ matrix.system }}
+      VARIANT: ${{ matrix.variant }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Version and tag
+        run: |
+          set -eu
+          version=$(python3 -c 'import json; print(json.load(open("basecamp/metadata.json"))["version"])')
+          echo "metadata.json version: $version"
+          if [ -n "$TAG" ] && [ "v$version" != "$TAG" ]; then
+            echo "::error::tag '$TAG' does not equal metadata.json version v$version (design 4.2)"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/out" "$RUNNER_TEMP/logs"
+          echo "OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          echo "LOGS=$RUNNER_TEMP/logs" >> "$GITHUB_ENV"
+
+      - name: Free disk (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Start the memory and disk log
+        run: |
+          set -eu
+          # Memory in use for the whole machine every 5 s: Nix builds run in
+          # the daemon, so a /usr/bin/time of the client alone would miss them.
+          cat > "$RUNNER_TEMP/memlog.sh" <<'EOF'
+          #!/bin/sh
+          while :; do
+            if [ -r /proc/meminfo ]; then
+              used=$(awk '/^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} END{printf "%d", (t-a)*1024}' /proc/meminfo)
+            else
+              used=$(vm_stat | awk -v ps="$(pagesize)" '
+                /^Pages active:/{a=$3} /^Pages wired down:/{w=$4} /^Pages occupied by compressor:/{c=$5}
+                END{gsub(/\./,"",a); gsub(/\./,"",w); gsub(/\./,"",c); printf "%d", (a+w+c)*ps}')
+            fi
+            echo "$(date +%s) $used"
+            sleep 5
+          done
+          EOF
+          chmod 0755 "$RUNNER_TEMP/memlog.sh"
+          nohup "$RUNNER_TEMP/memlog.sh" > "$LOGS/memory.log" 2>/dev/null &
+          echo $! > "$RUNNER_TEMP/memlog.pid"
+          { echo "== df -h before"; df -h; } | tee "$LOGS/disk.log"
+          # Information only: a missing tool must not fail the job.
+          { uname -a; sysctl -n hw.memsize 2>/dev/null || grep MemTotal /proc/meminfo; nproc 2>/dev/null || sysctl -n hw.ncpu; } | tee "$LOGS/runner.txt" || true
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          # Determinate Nix, as on the Mac that built and checked phase G.
+          determinate: true
+
+      - name: Build the platform .lgx
+        id: build
+        run: |
+          set -eu
+          nix --version | tee -a "$LOGS/runner.txt"
+          start=$(date +%s)
+          nix build --no-update-lock-file -L .#lgx-portable -o result-lgx
+          echo "lgx-portable: $(( $(date +%s) - start )) s" | tee -a "$LOGS/times.txt"
+          set -- result-lgx/*.lgx
+          if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then echo "::error::want exactly one .lgx in result-lgx"; exit 1; fi
+          f="$APP_NAME-$PLATFORM.lgx"
+          cp "$1" "$OUT/$f"
+          chmod 0644 "$OUT/$f"
+          ( cd "$OUT" && shasum -a 256 "$f" > "$f.sha256" && cat "$f.sha256" )
+          ls -l "$OUT"
+
+      - name: Build info (program derivations and narHash)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -eu
+          # The program derivations bundled into the .lgx. RC1 compares the
+          # darwin narHashes with a local build of the same tag (RS H2 fix 6).
+          # Flake package names. xmr-guests is the guest set that
+          # nix/package.nix checks and bundles (`guests` re-exports it).
+          attrs=(alpha-programs lez monero xmr-guests)
+          for a in "${attrs[@]}"; do
+            nix build --no-update-lock-file --no-link ".#$a"
+            nix path-info --no-update-lock-file --json --json-format 1 ".#$a" > "$RUNNER_TEMP/pi-$a.json" 2>/dev/null \
+              || nix path-info --no-update-lock-file --json ".#$a" > "$RUNNER_TEMP/pi-$a.json"
+            nix eval --no-update-lock-file --raw ".#$a.drvPath" > "$RUNNER_TEMP/drv-$a.txt"
+          done
+          python3 - "$RUNNER_TEMP" "${attrs[@]}" > "$OUT/build-info-$PLATFORM.json" <<'EOF'
+          import hashlib, json, os, sys
+          tmp, attrs = sys.argv[1], sys.argv[2:]
+          programs = {}
+          for a in attrs:
+              pi = json.load(open(f"{tmp}/pi-{a}.json"))
+              # Nix 2.19+ gives an object keyed by store path; older, a list.
+              if isinstance(pi, list):
+                  pi = {e["path"]: e for e in pi}
+              programs[a] = {
+                  "drvPath": open(f"{tmp}/drv-{a}.txt").read().strip(),
+                  "outputs": [{"path": p, "narHash": e["narHash"], "narSize": e.get("narSize")}
+                              for p, e in sorted(pi.items())],
+              }
+          lgx = f"{os.environ['OUT']}/{os.environ['APP_NAME']}-{os.environ['PLATFORM']}.lgx"
+          print(json.dumps({
+              "platform": os.environ["PLATFORM"],
+              "system": os.environ["SYSTEM"],
+              "variant": os.environ["VARIANT"],
+              "tag": os.environ.get("TAG", ""),
+              "commit": os.environ["GITHUB_SHA"],
+              "flake_lock_sha256": hashlib.sha256(open("flake.lock", "rb").read()).hexdigest(),
+              "lgx": {"file": os.path.basename(lgx),
+                      "sha256": hashlib.sha256(open(lgx, "rb").read()).hexdigest(),
+                      "bytes": os.path.getsize(lgx)},
+              "programs": programs,
+          }, indent=2, sort_keys=True))
+          EOF
+          cat "$OUT/build-info-$PLATFORM.json"
+
+      - name: Static bundle check (Nix, no execution)
+        id: static
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -eu
+          start=$(date +%s)
+          rc=0
+          nix build --no-update-lock-file -L ".#checks.$SYSTEM.bundle" -o result-check || rc=$?
+          echo "checks.$SYSTEM.bundle: $(( $(date +%s) - start )) s, exit $rc" | tee -a "$LOGS/times.txt"
+          if [ -d result-check ]; then
+            mkdir -p "$LOGS/static"
+            cp result-check/* "$LOGS/static/"
+            cat result-check/report.txt
+            cp result-check/sizes.json "$LOGS/sizes-$PLATFORM.json" 2>/dev/null || true
+          fi
+          exit "$rc"
+
+      - name: Extract the variant
+        id: extract
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -eu
+          x="$RUNNER_TEMP/extract"
+          rm -rf "$x"; mkdir -p "$x"
+          tar -xzf "$OUT/$APP_NAME-$PLATFORM.lgx" -C "$x"
+          v="$x/variants/$VARIANT"
+          [ -x "$v/xmr-pilot" ] || { echo "::error::no executable xmr-pilot in variants/$VARIANT"; exit 1; }
+          echo "V=$v" >> "$GITHUB_ENV"
+          # nonix: run a command with /nix unreadable and an empty environment
+          # (T6: the installed app must not need the Nix store).
+          if [ "$RUNNER_OS" = macOS ]; then
+            cat > "$RUNNER_TEMP/nonix" <<'EOF'
+          #!/bin/sh
+          exec /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-read* file-write* (subpath "/nix"))' /usr/bin/env -i "$@"
+          EOF
+          else
+            # A private mount namespace with an empty read-only tmpfs over
+            # /nix, then back to the runner's own uid.
+            cat > "$RUNNER_TEMP/nonix" <<'EOF'
+          #!/bin/sh
+          exec sudo /usr/bin/unshare --mount --propagation private -- /bin/sh -c '
+            mount -t tmpfs -o ro,size=1m tmpfs /nix || exit 125
+            u=$1 g=$2; shift 2
+            exec /usr/bin/setpriv --reuid="$u" --regid="$g" --init-groups -- /usr/bin/env -i "$@"
+          ' nonix "$(id -u)" "$(id -g)" "$@"
+          EOF
+          fi
+          chmod 0755 "$RUNNER_TEMP/nonix"
+          "$RUNNER_TEMP/nonix" /bin/ls / >/dev/null || { echo "::error::nonix does not run"; exit 1; }
+          if "$RUNNER_TEMP/nonix" /bin/ls /nix/store >/dev/null 2>&1; then
+            echo "::error::nonix: /nix/store is still readable"; exit 1
+          fi
+          echo "nonix: /nix/store is unreadable"
+
+      - name: Programs --version (on the runner)
+        if: ${{ !cancelled() && steps.extract.outcome == 'success' }}
+        run: |
+          set +e -u
+          bad=""
+          for p in $PROGRAMS; do
+            # 30 s each. The alpha programs print their usage, the LEZ and
+            # Monero programs their version (N04 command 8). Only a failure
+            # to start fails: 126/127 (cannot execute, no interpreter or
+            # library) or a signal (>= 128, the alarm included).
+            "$RUNNER_TEMP/nonix" /usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' 30 "$V/$p" --version \
+              > "$LOGS/version-$p.txt" 2>&1
+            rc=$?
+            echo "== $p: exit $rc"; head -5 "$LOGS/version-$p.txt"
+            if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ] || [ "$rc" -ge 128 ]; then bad="$bad $p($rc)"; fi
+          done
+          [ -z "$bad" ] || { echo "::error::programs that did not start:$bad"; exit 1; }
+          echo "9/9 programs start"
+
+      - name: Headless end-to-end (T6, scripts/ci/e2e.sh)
+        if: ${{ !cancelled() && steps.extract.outcome == 'success' }}
+        run: |
+          set -eu
+          [ -x scripts/ci/e2e.sh ] || { echo "::error::scripts/ci/e2e.sh is missing (W02)"; exit 1; }
+          data="$RUNNER_TEMP/e2e-data"
+          rm -rf "$data"; mkdir -p "$data"
+          start=$(date +%s)
+          rc=0
+          if [ "$RUNNER_OS" = macOS ]; then
+            # e2e.sh applies its own sandbox-exec profile (macos-deny.sb); a
+            # second, nested sandbox-exec would be refused.
+            scripts/ci/e2e.sh --pilot "$V" --data "$data" --port-base "$E2E_PORT_BASE" --deny-nix \
+              2>&1 | tee "$LOGS/e2e.log" || rc=$?
+          else
+            "$RUNNER_TEMP/nonix" HOME=/nonexistent PATH=/usr/bin:/bin "$PWD/scripts/ci/e2e.sh" \
+              --pilot "$V" --data "$data" --port-base "$E2E_PORT_BASE" \
+              2>&1 | tee "$LOGS/e2e.log" || rc=$?
+          fi
+          echo "e2e: $(( $(date +%s) - start )) s, exit $rc" | tee -a "$LOGS/times.txt"
+          # The data folder holds throwaway dev keys: it is never uploaded.
+          exit "$rc"
+
+      - name: Linux checks (T7, scripts/ci/linux-checks.sh)
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.extract.outcome == 'success' }}
+        run: |
+          set -eu
+          [ -x scripts/ci/linux-checks.sh ] || { echo "::error::scripts/ci/linux-checks.sh is missing (W03)"; exit 1; }
+          # Its own logs go to $RUNNER_TEMP/linux-checks/logs (uploaded with
+          # the logs); its e2e data folder, $RUNNER_TEMP/linux-checks/e2e,
+          # holds throwaway dev keys and is never uploaded.
+          scripts/ci/linux-checks.sh --lgx "$OUT/$APP_NAME-$PLATFORM.lgx" --variant "$VARIANT" \
+            --work "$RUNNER_TEMP/linux-checks" \
+            2>&1 | tee "$LOGS/linux-checks.log"
+
+      - name: Peak memory and disk
+        if: always()
+        run: |
+          set +e -u
+          kill "$(cat "$RUNNER_TEMP/memlog.pid")" 2>/dev/null || true
+          { echo "== df -h after"; df -h; } | tee -a "$LOGS/disk.log"
+          peak=$(awk 'BEGIN{m=0} $2>m{m=$2} END{printf "%.2f", m/1e9}' "$LOGS/memory.log" 2>/dev/null)
+          echo "peak memory in use (whole runner): ${peak} GB" | tee -a "$LOGS/times.txt"
+          {
+            echo "### $PLATFORM"
+            echo '```'
+            cat "$LOGS/times.txt" 2>/dev/null
+            df -h / | tail -1
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release files (workflow artifact)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload the logs (workflow artifact)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.platform }}
+          # The runner's logs and linux-checks.sh's own logs (W03 open 3).
+          # Never an e2e data folder: they hold throwaway dev keys.
+          path: |
+            ${{ runner.temp }}/logs/
+            ${{ runner.temp }}/linux-checks/logs/
+            !${{ runner.temp }}/e2e-data/**
+            !${{ runner.temp }}/linux-checks/e2e/**
+          if-no-files-found: warn
+          retention-days: 14
+
+  merge-check:
+    name: Unsigned merge and merged size gates
+    needs: build
+    # Also after a failed check on one platform, as long as all three .lgx
+    # files were built: the merge is checked in the same round. The workflow
+    # still fails through the failed build job.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Download the three platform files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/in
+          merge-multiple: true
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          determinate: true
+
+      - name: The pinned lgx (logos-package 4099308)
+        run: |
+          set -eu
+          # Follow the input path from the root, as the nix build below does.
+          rev=$(python3 -c '
+          import json
+          n = json.load(open("flake.lock"))["nodes"]
+          k = n["root"]["inputs"]["logos-module-builder"]
+          for i in ("nix-bundle-lgx", "logos-package"):
+              k = n[k]["inputs"][i]
+          print(n[k]["locked"]["rev"])')
+          [ "$rev" = 4099308fde589d300c5d378019d01cfbcdedf169 ] \
+            || { echo "::error::flake.lock has logos-package $rev, want 4099308 (catalogue P6)"; exit 1; }
+          # The same derivation the static check uses (nix/checks.nix), from
+          # this flake's own lock.
+          nix build --no-update-lock-file --impure -o "$RUNNER_TEMP/lgx" --expr \
+            "(builtins.getFlake \"git+file://$PWD\").inputs.logos-module-builder.inputs.nix-bundle-lgx.inputs.logos-package.packages.x86_64-linux.lgx"
+          echo "LGX=$RUNNER_TEMP/lgx/bin/lgx" >> "$GITHUB_ENV"
+
+      - name: Merge, verify, gate
+        run: |
+          set -eu
+          in="$RUNNER_TEMP/in"
+          out="$RUNNER_TEMP/meta"
+          mkdir -p "$out"
+          cd "$in"
+          ls -l
+          for p in darwin-arm64 linux-x86_64 linux-aarch64; do
+            [ -f "xmr_attestation_alpha-$p.lgx" ] || { echo "::error::no xmr_attestation_alpha-$p.lgx (its build failed)"; exit 1; }
+          done
+          sha256sum -c ./*.lgx.sha256
+          for f in ./*.lgx; do "$LGX" verify "$f"; done
+          m="$RUNNER_TEMP/merged/xmr_attestation_alpha-merged.lgx"
+          mkdir -p "$(dirname "$m")"
+          # Unsigned, with no key (design 4.1 merge-check; CAT P6).
+          "$LGX" merge xmr_attestation_alpha-darwin-arm64.lgx xmr_attestation_alpha-linux-x86_64.lgx \
+            xmr_attestation_alpha-linux-aarch64.lgx -o "$m" -y
+          "$LGX" verify "$m"
+          python3 - "$m" "$out" <<'EOF'
+          import glob, json, os, sys, tarfile
+          merged, out = sys.argv[1], sys.argv[2]
+          MB = 10**6
+          fails, warns = [], []
+          def gate(what, n, warn, fail):
+              if n > fail * MB: fails.append(f"{what} {n/MB:.1f} MB > {fail} MB")
+              elif n > warn * MB: warns.append(f"{what} {n/MB:.1f} MB > {warn} MB")
+          def uncompressed(path):
+              with tarfile.open(path, "r:*") as t:
+                  return sum(m.size for m in t.getmembers() if m.isfile())
+          def names(path):
+              with tarfile.open(path, "r:*") as t:
+                  return [m.name[2:] if m.name.startswith("./") else m.name for m in t.getmembers()]
+          def manifest(path):
+              with tarfile.open(path, "r:*") as t:
+                  m = next(m for m in t.getmembers() if m.name in ("manifest.json", "./manifest.json"))
+                  return json.load(t.extractfile(m))
+          sizes = {"unit": "bytes", "platforms": {}}
+          variant_of = {"darwin-arm64": "darwin-arm64", "linux-x86_64": "linux-amd64", "linux-aarch64": "linux-arm64"}
+          for p, v in variant_of.items():
+              f = f"xmr_attestation_alpha-{p}.lgx"
+              n, u = os.path.getsize(f), uncompressed(f)
+              sizes["platforms"][p] = {"file": f, "variant": v, "lgx_bytes": n, "uncompressed_bytes": u}
+              gate(f"{p} .lgx", n, 135, 150)
+              gate(f"{p} variant uncompressed", u, 250, 300)
+          n, u = os.path.getsize(merged), uncompressed(merged)
+          sizes["merged"] = {"lgx_bytes": n, "uncompressed_bytes": u}
+          gate("merged .lgx", n, 400, 450)
+          gate("merged uncompressed", u, 800, 900)
+          man = manifest(merged)
+          want = ["darwin-arm64", "linux-amd64", "linux-arm64"]
+          got = sorted(man.get("main", {}).keys())
+          variants = sorted({m.split("/")[1] for m in names(merged)
+                             if m.startswith("variants/") and m.split("/")[1]})
+          if got != want or variants != want:
+              fails.append(f"variants: manifest main {got}, folders {variants}, want {want} (CAT F24)")
+          sizes["merged"]["variants"] = variants
+          sizes["merged"]["name"], sizes["merged"]["version"] = man.get("name"), man.get("version")
+          json.dump(sizes, open(f"{out}/sizes.json", "w"), indent=2, sort_keys=True)
+          infos = {}
+          for f in sorted(glob.glob("build-info-*.json")):
+              i = json.load(open(f)); infos[i["platform"]] = i
+          commits = {i["commit"] for i in infos.values()}
+          locks = {i["flake_lock_sha256"] for i in infos.values()}
+          if len(infos) != 3 or len(commits) != 1 or len(locks) != 1:
+              fails.append(f"build-info: {len(infos)} platforms, commits {commits}, flake.lock {locks}")
+          json.dump({"tag": os.environ.get("TAG", ""), "commit": next(iter(commits), None),
+                     "flake_lock_sha256": next(iter(locks), None), "platforms": infos},
+                    open(f"{out}/build-info.json", "w"), indent=2, sort_keys=True)
+          print(json.dumps(sizes, indent=2, sort_keys=True))
+          for w in warns: print(f"::warning::size {w}")
+          for x in fails: print(f"::error::{x}")
+          sys.exit(1 if fails else 0)
+          EOF
+
+      - name: Upload sizes.json and build-info.json (workflow artifact)
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-meta
+          path: ${{ runner.temp }}/meta/
+          if-no-files-found: error
+          retention-days: 14

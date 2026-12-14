@@ -19,6 +19,7 @@ class XmrAttestationAlpha
     SLOT(void lezStatus(QString agreementId));
     SLOT(void resetDev());
     SLOT(void revealFunder());
+    SLOT(void acceptNodePin(QString node, QString fingerprint));
     SIGNAL(paymentDetails(QString agreementId, QString json));
     SIGNAL(notice(QString level, QString text));
 }

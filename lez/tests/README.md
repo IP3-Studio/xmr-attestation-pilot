@@ -1,35 +1,47 @@
-# Phase D integration runner (design 9.2)
+# LEZ integration runner (design 9.2), programs ABI v2
 
-`phase_d_standalone.py` sets up one throwaway deployment on a fresh standalone sequencer (design 8.2,
-`--kind throwaway`), runs the cases of design 9.2 on that one chain, writes the evidence file of 9.4,
-and stops every sequencer it started (Ctrl-C included). Cases live in modules `pd/cases_*.py`, one per
-agent; the runner finds them by name.
+`phase_d_standalone.py` sets up one **app-stagenet** deployment (programs ABI v2, policy stage-a, 2 s
+blocks) on a fresh standalone sequencer, runs the cases of design 9.2 on that one chain, writes the
+evidence file of 9.4, and stops every sequencer it started (Ctrl-C included). Cases live in modules
+`pd/cases_*.py`; the runner finds them by name.
+
+v1 is frozen (tag v1-alpha, the alpha's `target/release`): the v2 tools refuse a v1 deployment, so no v1
+case runs here (phase G design T3). The setup is ADMIN_CLI_V2: `init --kind app-stagenet --copy-binaries`,
+`install-programs --from lez/programs/prebuilt/v2`, `deploy --immutable`, `register-set`, `allow-set`,
+`consumer-config`, `show`, `consumer-unpause`. An app deployment refuses every compiled-in test key, so
+the observer set is this run's own: observer i's secret is derived from a random per-run salt
+(`pd/ref.py: use_run_keys`).
+
+The v2 cases (`pd/cases_v2.py`): **DEP-6** the beaten sweep (review-security M2 fix 3), **B1-1** a second
+`SetConfig` naming another P is `BadConfig` on chain, **B1-2** a `Consume` naming another program exits
+83 `AttestProgramMismatch` on chain.
 
 ## Running
 
-Run from `alpha/`, **with the sandbox off** (it binds loopback ports and runs `sequencer_service` and `wallet`):
+From the repository root, **with the sandbox off** (it binds loopback ports and runs `sequencer_service` and `wallet`):
 
 ```text
-python3 -I lez/tests/phase_d_standalone.py --ports A,B [--cases all|ID,ID…] [--block-seconds 2]
-        [--root DIR] [--evidence PATH] [--label NAME] [--tools-dir DIR] [--keep-root] [--list]
+python3 -I lez/tests/phase_d_standalone.py --ports 19600,19602 --tools-dir DIR --lez-bin-dir DIR
+        [--released-lez-bin-dir DIR] [--cases all|ID,ID…] [--block-seconds 2]
+        [--root DIR] [--evidence PATH] [--label NAME] [--keep-root] [--list]
 ```
 
-- `--ports A,B`: the RPC ports of your pair(s) (RULES.md); each chain uses P and P+1. A is the main chain;
-  B is used only if a case asks for the fallback chain (CON-003's 15 s home). Allowed: 18850-18868.
+- `--ports A,B`: each chain uses P and P+1, inside 19600-19699 (outside 18800-18899, as app kinds
+  require). A is the main chain; B is used only if a case asks for the fallback chain (CON-003's 15 s home).
+  DEP-6 uses A+4 and A+5 for its own chain on LEZ as released.
+- `--tools-dir`: the v2 `xmr-lez-admin`, `xmr-lez-relayer`, `xmr-coordinator` (the `bin/` of
+  `nix build .#alpha-programs`). Nothing is built here.
+- `--lez-bin-dir`: `sequencer_service` and `wallet` of `nix build .#lez` (patches 0001 and 0002).
+- `--released-lez-bin-dir`: LEZ v0.4.1 as released (its published test accounts funded), for DEP-6's
+  beaten sweep. Without it DEP-6 fails its "LEZ as released given" check after the Nix part.
 - `--cases`: `all` (default) or ids. `--list` prints the registered cases in run order.
-- `--label`: names your build and target dirs (`$TMPDIR/xmr-t-<label>`, `xmr-t-build-<label>/src`, whose folder also holds the guest target),
-  your root and deployment names. **Use your agent label**, so no two agents share a directory.
-- `--root`: the throwaway root (default `$TMPDIR/xmr-lez-it-<label>-<time>`); deleted at the
-  end unless `--keep-root`. Chain A is `<root>/a`, chain B `<root>/b`.
-- `--evidence`: default `spec/evidence/phase-d-standalone-<date +%F>.json`. For your own runs pass a path in
-  your build-report folder so the final run owns the default file.
-- `--tools-dir`: folder with `xmr-lez-admin`, `xmr-lez-relayer`, `xmr-coordinator`; default
-  `<target>/debug`, built with `cargo build --offline` (`CARGO_HOME=alpha/.cargo-home`) if missing.
-  The LEZ binaries come from `--lez-bin-dir` (default `$TMPDIR/lez-standalone-d/target-prove/release`).
+- `--label`: names your root and deployments. **Use your agent label.**
+- `--root`: the root (default `$TMPDIR/xmr-lez-it-<label>-<time>`); deleted at the end unless
+  `--keep-root`. Chain A is `<root>/a`, chain B `<root>/b`, DEP-6's `<root>/sweep-released`.
+- `--evidence`: default `$TMPDIR/xmr-lez-it-evidence-<date +%F>.json`.
 
 Exit status: 0 all selected cases passed; 1 a case failed; 2 setup failed; 130 interrupted. Each case
 prints one line `[status] ID (secs)` plus every failed check as expected vs actual.
-Setup takes about 2 minutes (init ≈ 15 s, build-programs ≈ 30 s, deploy ≈ 20 s, admin steps).
 
 ## Adding a case module
 

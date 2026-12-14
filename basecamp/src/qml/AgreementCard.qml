@@ -339,8 +339,8 @@ LogosFrame {
             LogosText {
                 Layout.fillWidth: true
                 text: card.a.package && card.a.package.verified
-                      ? qsTr("This Mac decoded the statement, recomputed its hash and verified every approval against the observers' registry. That is this Mac's check, not LEZ's: \"Accepted by LEZ\" comes only from reading LEZ back.")
-                      : qsTr("This Mac's re-check of the package did not pass: do not use it.")
+                      ? qsTr("This computer decoded the statement, recomputed its hash and verified every approval against the observers' registry. That is this computer's check, not LEZ's: \"Accepted by LEZ\" comes only from reading LEZ back.")
+                      : qsTr("This computer's re-check of the package did not pass: do not use it.")
                 color: card.a.package && card.a.package.verified ? Theme.palette.textSecondary : Theme.palette.error
                 font.pixelSize: Theme.typography.secondaryText
                 wrapMode: Text.Wrap
@@ -723,7 +723,7 @@ LogosFrame {
             shown: card.confirmingClose
             severity: LogosNotice.Warning
             title: qsTr("Close this agreement?")
-            message: qsTr("Every observer deletes its view key and wallet for it, and stops watching a payment. The agreement and its package stay on this Mac. It changes nothing on LEZ. This cannot be undone.")
+            message: qsTr("Every observer deletes its view key and wallet for it, and stops watching a payment. The agreement and its package stay on this computer. It changes nothing on LEZ. This cannot be undone.")
             closable: false
             actions: [
                 LogosButton {

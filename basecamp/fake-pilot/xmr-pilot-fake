@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """A scripted stand-in for xmr-pilot, for the app's tests (protocol 2).
 
-    xmr-pilot-fake serve --data DIR --alpha DIR
+    xmr-pilot-fake serve --data DIR --resources DIR [--port-base B]
+    xmr-pilot-fake serve --data DIR --alpha DIR [--port-base B]
 
-It speaks the protocol of spec/APP-v1-alpha.md section 4, draft 3: hello with
-protocol 2 and "fake": true, one reply per command, state, notice and children
+It speaks the protocol of spec/APP-v1-alpha.md section 4, draft 4 (0.2.0):
+hello with protocol 2, "fake": true and the 0.2.0 fields (package_version,
+platform, resources: "bundled" with --resources, "override" with --alpha),
+one reply per command, state, notice and children
 events, at most four state events a second. It keeps a believable state, LEZ
 included, but runs no Monero or LEZ program, and writes nothing outside DIR
 (it only reads the control file). Blocks, payments, observer replies, the
@@ -14,6 +17,31 @@ By default every agreement runs through: create-agreement reads back on LEZ,
 the observers accept, Pay pays, ten confirmations, three approvals and a
 package pre-checked here; then lez_publish and lez_consume each move through
 submitted and included to published and consumed.
+
+0.2.0: both modes set up their own LEZ chain at the first start, with the same
+eight steps (install-programs, not build-programs); stagenet's takes about 4-5
+minutes for real (15 s blocks), here a tick a step. state's lez.programs
+carries attest_image and consumer_image (64 hex). funder_details (stagenet
+only) answers address, uri (monero:<address>, no amount), qr, network,
+balance, balance_atomic and note; dev refuses it.
+
+Round 3 (U02):
+- The image ids are the real ones (R3-D8): the mode's pair from
+  crates/xmr-lez-admin/src/expected_images.rs (development or stage-a).
+- Stagenet's lez carries admin = {"prefix": P, "args": A} (R3-D5): P is the
+  shell-quoted PATH and absolute path of <resources>/xmr-lez-admin, A the
+  shell-quoted --deployment stagenet --root <data>/stagenet/lez --app-id
+  xmr-attestation-pilot-alpha. Dev sends none.
+- Node certificates (R3-D3, pins.rs): with XMR_FAKE_NODE_PIN=<node> a
+  stagenet start finds that node showing a new certificate. Unless the user
+  accepted exactly that one earlier (<data>/stagenet/node-pins-accepted.json),
+  the start sends node_pin_mismatch {mode, node, host, expected, got} and a
+  warning notice, pins nothing, and ends in phase error ("Start failed: …").
+  accept_node_pin {node, fingerprint} is parsed as strictly as pins.rs does,
+  and taken only for the certificate shown in this run; the next start pins
+  it silently.
+- R3-D7: a saved setup step build-programs (0.1.x data, test runs) is read
+  as install-programs.
 
 Scripted amounts (section 8):
   0.404 XMR          create-agreement refused AddressNotWithheld; failed
@@ -30,7 +58,8 @@ Scripted amounts (section 8):
                      data folder
 
 Knobs (environment; with XMR_FAKE_CONTROL=<file> also that JSON object,
-re-read every 250 ms; a key in the file wins over the environment, and a
+re-read every 250 ms and before every command, so a knob written before a
+command is seen by it; a key in the file wins over the environment, and a
 knob acts when its value changes):
   XMR_FAKE_LEZ=ok|down|unknown|setting_up|setup_failed|not_registered
   XMR_FAKE_LEZ_LEDGER=elsewhere  stagenet lez_setup refused SetRegisteredElsewhere
@@ -40,9 +69,18 @@ knob acts when its value changes):
   XMR_FAKE_FUNDER_ATOMIC=<n>     the stagenet funder's unlocked balance
   XMR_FAKE_PAUSE_FAIL=1          the app's consumer-pause after a mark fails
                                  (marks.pause "failed"; consumption stays open)
+  XMR_FAKE_NODE_PIN=<node>       a stagenet start finds <node> (monerodevs-1,
+                                 monerodevs-2, monerodevs-3, boldsuck, kernal)
+                                 showing a new certificate; "none" or unset: all
+                                 five show the shipped ones. <node>:2 shows a
+                                 second new one: after the first was accepted,
+                                 the question's expected is that accepted pin
+                                 (pins.rs recheck), not the shipped one
 
 Knobs for the backend's native tests (environment only):
   XMR_FAKE_TICK=<s>            one scripted step (default 0.2)
+  XMR_FAKE_COMMAND_LOG=<file>  append one JSON line per command received
+                               (time, cmd, the control file's age, the knobs)
   XMR_FAKE_PROTOCOL=<n>        the protocol number said in hello
   XMR_FAKE_NO_HELLO=1          never say hello
   XMR_FAKE_FIRST_LINE=garbage  say something that is not JSON first
@@ -83,11 +121,40 @@ OBSERVERS = ["observer-%d" % i for i in range(1, 6)]
 # Stagenet cross-check nodes, as scripts/phase_c_stagenet.py assigns them.
 CROSS_CHECK = ["boldsuck", "kernal", "boldsuck", "monerodevs-1", "monerodevs-2"]
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-DEV_STEPS = ["init", "build-programs", "deploy", "register-set", "allow-set",
+DEV_STEPS = ["init", "install-programs", "deploy", "register-set", "allow-set",
              "consumer-config", "consumer-unpause", "show"]
-STAGENET_STEPS = ["register-set", "allow-set", "consumer-config"]
+# 0.2.0 (design D3): stagenet sets up the install's own chain, as dev does.
+STAGENET_STEPS = list(DEV_STEPS)
+PACKAGE_VERSION = "0.2.0"
+FUNDER_NO_VALUE = "stagenet coins only; they have no value"
+STAGENET_SETUP_TIME = "about 4-5 minutes"
 CONTROL_KNOBS = ("XMR_FAKE_LEZ", "XMR_FAKE_LEZ_LEDGER", "XMR_FAKE_LEZ_PAUSED",
-                 "XMR_FAKE_MODE", "XMR_FAKE_FUNDER_ATOMIC", "XMR_FAKE_PAUSE_FAIL")
+                 "XMR_FAKE_MODE", "XMR_FAKE_FUNDER_ATOMIC", "XMR_FAKE_PAUSE_FAIL",
+                 "XMR_FAKE_NODE_PIN")
+# The trusted image ids (R3-D8): crates/xmr-lez-admin/src/expected_images.rs,
+# the only source of image ids, by policy. The real pilot sends the mode's
+# pair as lez.programs.attest_image and consumer_image.
+IMAGE_IDS = {
+    "development": ("0c2f9544e9b84112e17aa580a1cecf6223fb641b7e9d32604afc3a1ccafe8787",
+                    "5e96f320fcc54c40b5e9253eef7a6112f8bd27d92f36e14b100b156a9238ece2"),
+    "stage-a": ("43da885271bb591eda273dd1abd75412dbdd1ad9d2127382d82b39ae01b80403",
+                "a14676a555d42e0db2e576c4390a4fdb01a686a880d0c0766e2605a6be1dd25e"),
+}
+# The five public stagenet nodes (crates/xmr-pilot/src/layout.rs NODES) and
+# the certificates shipped with the app (pins.rs EXPECTED, 9 December).
+NODES = (("monerodevs-1", "node.monerodevs.org", 38089),
+         ("monerodevs-2", "node2.monerodevs.org", 38089),
+         ("monerodevs-3", "node3.monerodevs.org", 38089),
+         ("boldsuck", "xmr-lux.boldsuck.org", 38081),
+         ("kernal", "stagenet.xmr.kernal.eu", 38089))
+SHIPPED_PINS = {
+    "monerodevs-1": "1490714500eb04ffc91fd7b7e6844f85c2771583868cddfbafebca469522d65b",
+    "monerodevs-2": "bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5",
+    "monerodevs-3": "0889b1a1d4b68dd7febf1af056af4e5b6026b06b967557fb312340f107138244",
+    "boldsuck": "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a",
+    "kernal": "4e2e2b4dca36a1839788bb9efaf7c9816439be8cc4781541f30862cb48224e63",
+}
+ACCEPT_NODE_PIN = "accept_node_pin"
 LEZ_KNOB_VALUES = ("ok", "down", "unknown", "setting_up", "setup_failed", "not_registered")
 PUBLISH_FEE = "8662400"
 CONSUME_FEE = "1542072"
@@ -183,9 +250,9 @@ def shown_as(stage, side, block=None, code_name=None):
     if stage == "dropped":
         return "not picked up; will retry"
     if stage in ("published", "consumed", "applied"):
-        return "accepted by LEZ (one sequencer on this Mac), block %s" % block
+        return "accepted by LEZ (one sequencer on this computer), block %s" % block
     if stage in ("already_published", "already_consumed", "already_applied"):
-        return "already accepted by LEZ (one sequencer on this Mac)"
+        return "already accepted by LEZ (one sequencer on this computer)"
     if stage == "transitional":
         return "blocks are landing; reading again"
     if stage == "lez_error":
@@ -193,6 +260,16 @@ def shown_as(stage, side, block=None, code_name=None):
     if stage == "unknown":
         return "sequencer: unknown"
     return "error"
+
+
+def sh_quote(text):
+    """POSIX shell single quoting, as the real pilot's lez.admin is."""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def new_certificate(node):
+    """The certificate a node "renewed" to in the fake (64 hex)."""
+    return hexid("fake renewed certificate " + node)
 
 
 def write_private(path, value):
@@ -228,9 +305,10 @@ def new_step(side):
 
 
 class Fake:
-    def __init__(self, data, alpha):
+    def __init__(self, data, alpha, resources="override"):
         self.data = data
-        self.alpha = alpha
+        self.alpha = alpha  # the --resources or --alpha folder; only named, never read
+        self.resources = resources
         self.timers = []  # [due, seq, fn]
         self.seq = 0
         self.dirty = True
@@ -245,6 +323,7 @@ class Fake:
         self.children = []  # Popen objects, each its own process group
         self.reported_pgids = []
         self.forced_unknown = 0  # >0 while a script holds the sequencer unknown
+        self.pending_pins = {}  # node -> the certificate shown in this run, unanswered
         try:
             self.port_base = int(os.environ.get("XMR_PILOT_PORT_BASE", "18700"))
         except ValueError:
@@ -356,9 +435,10 @@ class Fake:
         if value == "ok":
             self.finish_setup()
         elif value == "setting_up":
-            lez["setup"] = {"phase": "running", "step": "build-programs" if self.mode == "dev" else "register-set",
-                            "code_name": None, "detail": "Building the LEZ programs (about 30 s)"
-                            if self.mode == "dev" else "Registering the observer set on LEZ"}
+            lez["setup"] = {"phase": "running", "step": "install-programs",
+                            "code_name": None, "detail": "Installing the prebuilt LEZ programs"
+                            if self.mode == "dev" else
+                            "Setting up the stagenet LEZ chain (%s)" % STAGENET_SETUP_TIME}
             lez["held"] = True
         elif value == "setup_failed":
             step = "deploy" if self.mode == "dev" else "allow-set"
@@ -366,12 +446,12 @@ class Fake:
                             if self.mode == "dev" else "AllowListFull",
                             "detail": "LEZ setup stopped at %s" % step}
         elif value == "not_registered":
-            lez["setup"] = {"phase": "not_started" if self.mode == "stagenet" else "failed",
-                            "step": None if self.mode == "stagenet" else "register-set",
-                            "code_name": None,
+            # 0.2.0: both modes' setups stop before register-set; lez_setup
+            # resumes there.
+            lez["setup"] = {"phase": "failed", "step": "register-set", "code_name": None,
                             "detail": "The observer set is not registered on LEZ"}
             lez["set"].update({"registered": False, "allowed": False, "in_consumer": False, "ledger": None})
-            lez["configured"] = self.mode == "stagenet"
+            lez["configured"] = False
 
     def finish_setup(self):
         lez = self.lez
@@ -380,7 +460,7 @@ class Fake:
                         "detail": "LEZ is set up for this observer set"}
         lez["set"].update({"registered": True, "allowed": True, "in_consumer": True})
         if lez["set"].get("ledger") is None:
-            lez["set"]["ledger"] = "before_send" if self.mode == "dev" else "already_listed"
+            lez["set"]["ledger"] = "before_send"
         lez["configured"] = True
 
     def switch_mode_by_control(self, mode):
@@ -404,18 +484,16 @@ class Fake:
 
     def default_lez(self):
         dev = self.mode == "dev"
-        lez = {"height": 1 if dev else 4200, "held": False,
-               "setup": {"phase": "not_started", "step": None, "code_name": None,
-                         "detail": "LEZ is set up at the first start" if dev else "LEZ is set up"},
-               "set": {"registered": False, "allowed": False, "in_consumer": False, "ledger": None},
-               "configured": False, "consumer_paused": False, "pause_reason": None,
-               "relayer_balance": 10 ** 12, "read_at_height": None}
-        if not dev:
-            # Stagenet: the deployment exists; by default this mode's set is
-            # registered (XMR_FAKE_LEZ=not_registered says otherwise).
-            self.lez = lez
-            self.finish_setup()
-        return lez
+        # 0.2.0: each mode's chain is the install's own, set up at its first
+        # start (stagenet: about 4-5 minutes on 15 s blocks; design D3).
+        return {"height": 1, "held": False,
+                "setup": {"phase": "not_started", "step": None, "code_name": None,
+                          "detail": "LEZ is set up at the first start" if dev else
+                          "This computer's stagenet LEZ chain is set up at the first start (%s)"
+                          % STAGENET_SETUP_TIME},
+                "set": {"registered": False, "allowed": False, "in_consumer": False, "ledger": None},
+                "configured": False, "consumer_paused": False, "pause_reason": None,
+                "relayer_balance": 10 ** 12, "read_at_height": None}
 
     def load_mode(self):
         saved = read_json(os.path.join(self.mode_dir(), "pilot-state.json"), {})
@@ -425,6 +503,9 @@ class Fake:
         self.lez = self.default_lez()
         self.lez = self.lez if not isinstance(saved.get("lez"), dict) else dict(self.lez, **saved["lez"])
         self.lez["held"] = False
+        # R3-D7: the old name of step 2 is read as the new one.
+        if isinstance(self.lez.get("setup"), dict) and self.lez["setup"].get("step") == "build-programs":
+            self.lez["setup"] = dict(self.lez["setup"], step="install-programs")
         for a in self.agreements:
             # Timers do not survive a restart: a running LEZ step stops running.
             for side in ("publish", "consume"):
@@ -504,18 +585,24 @@ class Fake:
     def lez_state(self):
         lez = self.lez
         mode = self.mode
-        made = mode == "stagenet" or lez["setup"]["phase"] != "not_started"
-        deployed = mode == "stagenet" or lez["setup"]["phase"] == "done" or (
-            lez["setup"]["step"] not in (None, "init", "build-programs"))
-        set_id = hexid("set" + mode + "201" if mode == "stagenet" else "set" + mode + self.data)
-        return {
+        made = lez["setup"]["phase"] != "not_started"
+        deployed = lez["setup"]["phase"] == "done" or (
+            lez["setup"]["step"] not in (None, "init", "install-programs"))
+        # 0.2.0: stagenet's set is a new one, epoch 202 (RS L6).
+        set_id = hexid("set" + mode + "202" + self.data if mode == "stagenet" else "set" + mode + self.data)
+        policy = "development" if mode == "dev" else "stage-a"
+        out = {
             "deployment": mode,
             "sequencer": self.sequencer(),
-            "started_here": mode == "dev" and self.phase in ("running", "starting", "stopping"),
+            "started_here": self.phase in ("running", "starting", "stopping"),
             "height": str(lez["height"]) if made else None,
             "block_interval": "2s" if mode == "dev" else "15s",
-            "zone_id": hexid("zone" + mode + (self.data if mode == "dev" else "")) if made else None,
-            "programs": {"attest": b58id("attest" + mode), "consumer": b58id("consumer" + mode)} if deployed else None,
+            "zone_id": hexid("zone" + mode + self.data) if made else None,
+            # The deployed image ids as show reads them back (RS H1): one pair
+            # per policy, as the prebuilt guests are the same on every install.
+            "programs": {"attest": b58id("attest" + mode + self.data), "consumer": b58id("consumer" + mode + self.data),
+                         "attest_image": IMAGE_IDS[policy][0],
+                         "consumer_image": IMAGE_IDS[policy][1]} if deployed else None,
             "accounts": {"admin": b58id("admin" + mode), "relayer": b58id("relayer" + mode),
                          "relayer_balance": str(lez["relayer_balance"])} if made else None,
             "setup": dict(lez["setup"]),
@@ -527,6 +614,15 @@ class Fake:
                          "min_threshold": 3, "max_amount_atomic": str(MAX_ATOMIC)},
             "ready": self.lez_ready(),
         }
+        if mode == "stagenet":
+            # R3-D5: the installed admin tool's command head, for the
+            # operator's commands; shell-quoted, absolute.
+            out["admin"] = {
+                "prefix": "PATH=/usr/bin:/bin " + sh_quote(os.path.join(os.path.abspath(self.alpha), "xmr-lez-admin")),
+                "args": "--deployment stagenet --root " + sh_quote(os.path.join(os.path.abspath(self.data), "stagenet", "lez"))
+                        + " --app-id " + APP_ID,
+            }
+        return out
 
     def observer_rows(self):
         if self.phase in ("stopped", "stopping"):
@@ -734,7 +830,8 @@ class Fake:
             "observers": OBSERVERS[:3],
         }
         a["stage"] = "attested"
-        a["detail"] = "3 of 5 observers signed; the package passed this Mac's re-check"
+        # The real pilot's text (agreement.rs attested_detail).
+        a["detail"] = "attested: %d observers signed one statement; pre-checked here" % a["package"]["approvals"]
         a["lez"]["publish"]["can_send"] = True
         self.notice("info", "Agreement %s… is attested and pre-checked here." % a["agreement_id"][:8])
         self.changed()
@@ -773,6 +870,24 @@ class Fake:
         if not isinstance(cid, str) or not isinstance(name, str):
             sys.stderr.write("fake pilot: ignored a command without id or cmd\n")
             return
+        if self.control_path:
+            # A knob written before this command is in force for it (the
+            # UI tests' control() then a click; I03 B3).
+            self.read_control()
+            self.apply_knobs()
+        log = os.environ.get("XMR_FAKE_COMMAND_LOG")
+        if log:
+            try:
+                # control_age: seconds since the control file was last written.
+                age = (round(time.time() - os.stat(self.control_path).st_mtime, 3)
+                       if self.control_path and os.path.exists(self.control_path) else None)
+                with open(log, "a") as f:
+                    f.write(json.dumps({"t": round(time.time(), 3), "cmd": name, "control_age": age,
+                                        "phase": self.phase,
+                                        "setup": self.lez["setup"]["phase"],
+                                        "knobs": {k: v for k, v in self.knobs.items() if v is not None}}) + "\n")
+            except OSError:
+                pass
         if name == self.ignore_cmd:
             return
         handler = getattr(self, "cmd_" + name, None)
@@ -801,14 +916,28 @@ class Fake:
     def cmd_start(self, cid, cmd):
         if self.phase not in ("stopped", "error"):
             return self.reply(cid, error="The stack is already running.")
+        if self.mode == "stagenet":
+            # R3-D3 (pins.rs): every node's certificate is checked before
+            # any node is used; a mismatch pins nothing and stops the start.
+            refused = self.check_node_pins()
+            if refused:
+                self.reply(cid)
+                self.phase = "error"
+                self.detail = "Start failed: " + refused
+                self.notice("error", "The stagenet stack did not start: " + refused)
+                self.changed()
+                return
         self.phase = "starting"
+        first = self.lez["setup"]["phase"] == "not_started"
         self.detail = ("Starting monerod, the payer wallet, five observers and the dev LEZ sequencer"
                        if self.mode == "dev"
-                       else "Starting the funder wallet and five observers on public stagenet nodes")
+                       else "Starting the funder wallet, five observers on public stagenet nodes and "
+                            "this computer's stagenet LEZ sequencer"
+                            + ("; the first start sets up its LEZ chain, %s" % STAGENET_SETUP_TIME if first else ""))
         self.reply(cid)
         self.start_child()
-        if self.mode == "dev" and self.lez["setup"]["phase"] in ("not_started", "running") and not self.lez["held"]:
-            self.walk_setup(DEV_STEPS, self.lez["setup"]["step"])
+        if self.lez["setup"]["phase"] in ("not_started", "running") and not self.lez["held"]:
+            self.walk_setup(DEV_STEPS if self.mode == "dev" else STAGENET_STEPS, self.lez["setup"]["step"])
         self.changed()
 
         def up():
@@ -818,11 +947,72 @@ class Fake:
                 self.changed()
         self.after(TICK * 2, up)
 
+    def check_node_pins(self):
+        """pins.rs pin_node for the node XMR_FAKE_NODE_PIN names: None when
+        every node shows the shipped (or an accepted) certificate; else the
+        refusal's text, after the node_pin_mismatch event and the warning."""
+        knob = self.knobs.get("XMR_FAKE_NODE_PIN") or ""
+        node, _, generation = knob.partition(":")
+        if node not in SHIPPED_PINS:
+            return None
+        got = new_certificate(node) if generation in ("", "1") else new_certificate(node + " " + generation)
+        accepted = read_json(os.path.join(self.mode_dir("stagenet"), "node-pins-accepted.json"), {})
+        accepted = accepted if isinstance(accepted, dict) else {}
+        if accepted.get(node) == got:
+            return None
+        host, port = [(h, p) for (n, h, p) in NODES if n == node][0]
+        self.pending_pins[node] = got
+        recorded = accepted.get(node)
+        if recorded:
+            # pins.rs recheck: the node changed again after the user accepted
+            # a certificate for it; expected is that recorded pin.
+            expected = recorded
+            text = ("The certificate of the stagenet node %s (%s:%d) changed since it was pinned "
+                    "(sha256 %s…, pinned %s…), and it is not the one shipped with the app. Nothing was "
+                    "pinned. Accept it only if you trust this network, then start again."
+                    % (node, host, port, got[:16], expected[:16]))
+        else:
+            expected = SHIPPED_PINS[node]
+            text = ("The certificate of the stagenet node %s (%s:%d) is not the one shipped with the app "
+                    "(sha256 %s…, expected %s…). Nothing was pinned. Accept it only if you trust this network, "
+                    "then start again." % (node, host, port, got[:16], expected[:16]))
+        self.send({"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
+                   "host": "%s:%d" % (host, port), "expected": expected, "got": got})
+        self.notice("warning", text)
+        return text
+
+    def cmd_accept_node_pin(self, cid, cmd):
+        """pins.rs parse_command and accept: only the certificate shown for
+        that node in this run, recorded in the mode's accepted file."""
+        for k in cmd:
+            if k not in ("id", "cmd", "node", "fingerprint"):
+                return self.reply(cid, error="%s takes no field %r" % (ACCEPT_NODE_PIN, k[:32]))
+        node = cmd.get("node")
+        if not isinstance(node, str):
+            return self.reply(cid, error='%s needs the field "node"' % ACCEPT_NODE_PIN)
+        if node not in SHIPPED_PINS:
+            return self.reply(cid, error="node: not one of the five stagenet nodes")
+        fp = cmd.get("fingerprint")
+        if not (isinstance(fp, str) and len(fp) == 64 and all(c in "0123456789abcdef" for c in fp)):
+            return self.reply(cid, error="fingerprint: expected 64 lowercase hex characters")
+        shown = self.pending_pins.get(node)
+        if shown is None:
+            return self.reply(cid, error="no certificate of the node %s is waiting for an answer" % node)
+        if shown != fp:
+            return self.reply(cid, error="that is not the certificate shown for the node %s" % node)
+        path = os.path.join(self.mode_dir("stagenet"), "node-pins-accepted.json")
+        accepted = read_json(path, {})
+        accepted = accepted if isinstance(accepted, dict) else {}
+        accepted[node] = fp
+        write_private(path, accepted)
+        del self.pending_pins[node]
+        self.reply(cid, {"node": node, "fingerprint": fp})
+
     def cmd_stop(self, cid, cmd):
         if self.phase not in ("running", "starting", "error"):
             return self.reply(cid, error="The stack is not running.")
         self.phase = "stopping"
-        self.detail = "Stopping the observers, the wallets and the dev sequencer"
+        self.detail = "Stopping the observers, the wallets and the LEZ sequencer"
         self.reply(cid)
         self.changed()
 
@@ -1003,9 +1193,15 @@ class Fake:
         self.save()
 
     def cmd_funder_details(self, cid, cmd):
+        # Stagenet only (X03, RS L4): the install's own funder, its link with
+        # no amount and its QR, the unlocked balance and the no-value note.
         if self.mode != "stagenet":
-            return self.reply(cid, error="Dev mode has no funder: the dev payer is mined to.")
-        self.reply(cid, {"address": fake_address("funder")})
+            return self.reply(cid, error="Dev mode has no funder: funder_details is for stagenet only.")
+        address = fake_address("funder" + self.data)
+        uri = "monero:" + address
+        self.reply(cid, {"address": address, "uri": uri, "qr": fake_qr(uri), "network": "stagenet",
+                         "balance": xmr(self.funder_atomic), "balance_atomic": str(self.funder_atomic),
+                         "note": FUNDER_NO_VALUE})
 
     def cmd_mine(self, cid, cmd):
         if self.mode != "dev":
@@ -1056,18 +1252,12 @@ class Fake:
         setup = self.lez["setup"]
         if setup["phase"] == "running":
             return self.reply(cid)  # already running: merged
-        if self.mode == "dev":
-            if setup["phase"] == "done":
-                return self.reply(cid, error="LEZ is already set up for dev.")
-            self.reply(cid)
-            start = setup["step"] if setup["phase"] == "failed" else None
-            self.walk_setup(DEV_STEPS, start)
-            return
-        s = self.lez["set"]
-        if s["registered"] and s["allowed"] and s["in_consumer"] and setup["phase"] == "done":
-            return self.reply(cid, error="This observer set is already registered on LEZ.")
+        # 0.2.0: both modes run or resume their own setup (spec section 4).
+        if setup["phase"] == "done":
+            return self.reply(cid, error="LEZ is already set up for %s." % self.mode)
         self.reply(cid)
-        self.walk_setup(STAGENET_STEPS, setup["step"] if setup["phase"] == "failed" else None)
+        start = setup["step"] if setup["phase"] == "failed" else None
+        self.walk_setup(DEV_STEPS if self.mode == "dev" else STAGENET_STEPS, start)
 
     def publish_check(self, a):
         if a is None:
@@ -1293,7 +1483,8 @@ class Fake:
             sys.stdout.flush()
         if os.environ.get("XMR_FAKE_NO_HELLO") != "1":
             self.send({"event": "hello", "protocol": int(os.environ.get("XMR_FAKE_PROTOCOL", PROTOCOL)),
-                       "version": VERSION, "fake": True})
+                       "version": VERSION, "fake": True, "package_version": PACKAGE_VERSION,
+                       "platform": platform_name(), "resources": self.resources})
         if starts <= int(os.environ.get("XMR_FAKE_CRASH_TIMES", "0")):
             sys.stderr.write("fake pilot: exiting with 70 as asked (start %d)\n" % starts)
             sys.stderr.flush()
@@ -1353,15 +1544,40 @@ class Fake:
             self.emit_state()
 
 
+def platform_name():
+    """The package variant's name, as the real pilot's hello says it."""
+    system, machine = os.uname().sysname.lower(), os.uname().machine.lower()
+    if machine in ("arm64", "aarch64"):
+        machine = "arm64" if system == "darwin" else "aarch64"
+    elif machine == "amd64":
+        machine = "x86_64"
+    return "%s-%s" % (system, machine) if system in ("darwin", "linux") else "unknown"
+
+
+USAGE = "usage: xmr-pilot-fake serve --data DIR (--resources DIR | --alpha DIR) [--port-base B]\n"
+
+
 def main(argv):
-    if len(argv) != 5 or argv[0] != "serve" or argv[1] != "--data" or argv[3] != "--alpha":
-        sys.stderr.write("usage: xmr-pilot-fake serve --data DIR --alpha DIR\n")
+    # serve --data D, then --resources R (the package's own, 0.2.0) or
+    # --alpha A (a developer override), then optionally --port-base B.
+    if len(argv) not in (5, 7) or argv[0] != "serve" or argv[1] != "--data" \
+            or argv[3] not in ("--resources", "--alpha") or (len(argv) == 7 and argv[5] != "--port-base"):
+        sys.stderr.write(USAGE)
         return 2
-    data, alpha = argv[2], argv[4]
+    data, folder = argv[2], argv[4]
+    port_base = None
+    if len(argv) == 7:
+        if not argv[6].isdigit():
+            sys.stderr.write(USAGE)
+            return 2
+        port_base = int(argv[6])
     if not os.path.isdir(data):
         sys.stderr.write("fake pilot: the data folder does not exist\n")
         return 2
-    Fake(data, alpha).run()
+    fake = Fake(data, folder, resources="bundled" if argv[3] == "--resources" else "override")
+    if port_base is not None:
+        fake.port_base = port_base
+    fake.run()
     return 0
 
 

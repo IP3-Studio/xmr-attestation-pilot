@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 xmr-lez-client = { path = "../xmr-lez-client" }
 xmr-lez-wire = { path = "../xmr-lez-wire" }
+# init sets up, starts and stops the sequencer through the Rust standalone
+# module (phase G design 3.6, D11): no python3, no alpha folder.
+xmr-lez-standalone = { path = "../xmr-lez-standalone" }
 xmr-attest-protocol = { path = "../xmr-attest-protocol" }
 xmr-pilot-json = { path = "../xmr-pilot-json" }
 serde = { version = "1", features = ["derive"] }

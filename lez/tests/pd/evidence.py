@@ -1,4 +1,5 @@
-"""The evidence file of design 9.4: spec/evidence/phase-d-standalone-<date +%F>.json by default.
+"""The evidence file of design 9.4: <$TMPDIR>/xmr-lez-it-evidence-<date +%F>.json by default (pass
+--evidence to keep it elsewhere; spec/evidence is the docs' folder, not a run's default).
 
 Holds the LEZ commit, binary and .bin sha256s, image ids, program ids, set id, every command with
 its exit status, and per case its checks (expected vs actual), exit codes, receipts, gas, fees
@@ -23,14 +24,15 @@ def sha256_file(path):
 
 
 def default_path():
-    return os.path.join(ALPHA, "spec", "evidence", f"phase-d-standalone-{time.strftime('%Y-%m-%d')}.json")
+    base = os.path.realpath(os.environ.get("TMPDIR", "/tmp"))
+    return os.path.join(base, f"xmr-lez-it-evidence-{time.strftime('%Y-%m-%d')}.json")
 
 
 class Evidence:
     def __init__(self, path, argv):
         self.path = path
         self.doc = {
-            "format": "xmr-lez-phase-d-standalone/v1",
+            "format": "xmr-lez-phase-d-standalone/v2",
             "design": "spec/LEZ-PROGRAMS-v1-alpha.md section 9.2",
             "lez_commit": cm.LEZ_COMMIT,
             "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

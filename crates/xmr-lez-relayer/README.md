@@ -106,7 +106,7 @@ The steps:
   - Both hold the hash: `already_consumed`.
   - Both hold another hash: `AlreadyConsumed`.
   - Only one of the two is present: `transitional` while blocks land, and `lez_error` if it persists at a stable height.
-- **K4**: `CFG`, `AGR` and `VP` as one consistent read, then C8 to C19 locally in C's order. `AgreementMismatch` names the first differing field (`field`) and all of them (`fields`). The action reference is `AGR.action_reference`, and an `--action-reference` that differs is refused with `ActionMismatch`.
+- **K4**: `CFG`, `AGR` and `VP` as one consistent read, then C8 to C19 locally in C's order. ABI v2 (phase G design 2.3): right after C8, a `CFG.attest_program` other than the deployment's P is refused with `AttestProgramMismatch` (83), as C's stage 1 does. `AgreementMismatch` names the first differing field (`field`) and all of them (`fields`). The action reference is `AGR.action_reference`, and an `--action-reference` that differs is refused with `ActionMismatch`.
 - **K5**: expiry, as R6.
 - **Submit**: dry run, ceiling of 1,000,000, balance check, send, poll and receipt. `consumed` only when `USED` (tag `0x24`) and `ACT` both read back with the statement hash.
 
@@ -194,7 +194,7 @@ The remaining pre-checks (policy, expiry, `VP`, `OUT`; K3 to K5) are listed unde
  "prechecks_pass":true,…}
 ```
 
-The alpha's three-approval `Publish` is 507 bytes and its `Consume` is 301 bytes, as design 3.3 computes.
+The alpha's three-approval `Publish` is 507 bytes. Its `Consume` is 333 bytes under ABI v2 (phase G design 2.2): the v1 301 bytes plus `attest_program`, the deployment's P, as the last field. The P the message names is the P whose `VP` the call declares; the relayer sends only the v2 layout.
 
 ## Tests
 
@@ -212,7 +212,8 @@ The tests use no chain. A fake sequencer stands behind the client's `Transport`,
 - **Resuming (R9 and K6)**:
   - from each of the 18 stages a `tx-log.jsonl` entry can hold. Only `submitted` and `included` with a hash are followed, and nothing is ever re-sent;
   - a logged transaction that carried another statement for the agreement.
-- **K4**: C8 to C19 run locally, each refusal in C's order.
+- **K4**: C8 to C19 run locally, each refusal in C's order, with v2's `AttestProgramMismatch` after C8.
+- **v2 `Consume`**: the message ends in P's id and the declared `VP` is P's; the dry run carries the same message.
 - **`plan`**: its output and its refusals.
 - **Exit statuses**: every one of 0, 1, 2 and 3 across the commands.
 - **Recorded replies from a live chain** (`tests/fixtures/live-2026-12-11/`, `src/live_fixtures.rs`):

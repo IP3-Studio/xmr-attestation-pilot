@@ -33,8 +33,26 @@
 //! in the deployment's `tx-log.jsonl`; `lez_status` then reads it back
 //! through the pilot.
 //!
+//! **The current flow (0.2.0, F02).** With `XMR_E2E_RESOURCES` set to a
+//! built package's variant folder (an extracted `.lgx`'s
+//! `variants/<platform>`), the pilot runs as the installed app runs it:
+//! `xmr-pilot serve --data D --resources R --port-base B`, every program
+//! (Monero's, LEZ's, the alpha's four and the prebuilt guests) from R, no
+//! `XMR_*` variable at all, hello's `resources` `bundled`, and dev setup's
+//! step 2 `install-programs` (the prebuilt guests). The pilot is still this
+//! build's own `xmr-pilot`. `XMR_PILOT_PROGRAMS` and `XMR_LEZ_BIN_DIR` are
+//! then not used, and the alpha folder's checks (`run/`, `target/`) do not
+//! apply. Without it, the 0.1.x alpha mode below.
+//!
+//! ```text
+//! XMR_PILOT_PORT_BASE=20400 \
+//! XMR_E2E_RESOURCES=$TMPDIR/x/variants/darwin-arm64 \
+//! XMR_E2E_DATA="$TMPDIR/e2e/data dir" \
+//! cargo test --offline -p xmr-pilot --test dev_e2e -- --ignored --nocapture
+//! ```
+//!
 //! It is `#[ignore]`d: it needs the Bash sandbox off (loopback ports, `ps`,
-//! `lsof`, signals) and a few minutes. From `alpha/`:
+//! `lsof`, signals) and a few minutes. Alpha mode, from `alpha/`:
 //!
 //! ```text
 //! export CARGO_HOME=$PWD/.cargo-home CARGO_TARGET_DIR=$TMPDIR/xmr-e-E1
@@ -47,7 +65,7 @@
 //! cargo test --offline -p xmr-pilot -- --ignored --nocapture dev_e2e
 //! ```
 //!
-//! - `XMR_PILOT_PORT_BASE`: required, a test base (19000 to 19900, a
+//! - `XMR_PILOT_PORT_BASE`: required, a test base (19000 to 21900, a
 //!   multiple of 100); the run uses only B to B+99.
 //! - `XMR_PILOT_PROGRAMS`: required; it must hold the four other programs.
 //!   The pilot itself is this build's `xmr-pilot`.
@@ -90,7 +108,7 @@ const PASSED_ON: [&str; 5] = ["XMR_ALPHA_DIR", "XMR_PILOT_PORT_BASE", "XMR_LEZ_B
 /// The eight admin commands of dev setup's six steps (`APP` 4), as
 /// `pilot-state.json` names them.
 const SETUP_STEPS: [&str; 8] =
-    ["init", "build-programs", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"];
+    ["init", "install-programs", "deploy", "register-set", "allow-set", "consumer-config", "consumer-unpause", "show"];
 
 /// Agreement stages that come only after `bootstrap`.
 const AFTER_BOOTSTRAP: [&str; 6] = ["bootstrapped", "waiting_payment", "in_pool", "confirming", "attesting", "attested"];
@@ -101,6 +119,8 @@ const AMOUNT: &str = "1234567890123";
 
 struct Cfg {
     base: u16,
+    /// Resources mode (the installed app's flow): the variant folder.
+    resources: Option<PathBuf>,
     alpha: PathBuf,
     programs: PathBuf,
     lez_bin: PathBuf,
@@ -119,13 +139,20 @@ fn need_env(name: &str) -> String {
 
 fn cfg() -> Cfg {
     let base: u16 = need_env("XMR_PILOT_PORT_BASE").parse().expect("XMR_PILOT_PORT_BASE is a number");
-    assert!((19000..=19900).contains(&base) && base % 100 == 0, "a test base is 19000 to 19900, in steps of 100 (APP 3)");
+    assert!((19000..=21900).contains(&base) && base % 100 == 0, "a test base is 19000 to 21900, in steps of 100 (APP 3)");
     let alpha = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the alpha folder");
-    let programs = PathBuf::from(need_env("XMR_PILOT_PROGRAMS"));
+    let resources = std::env::var_os("XMR_E2E_RESOURCES").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let programs = match &resources {
+        Some(r) => r.clone(),
+        None => PathBuf::from(need_env("XMR_PILOT_PROGRAMS")),
+    };
     for p in ["xmr-observer", "xmr-coordinator", "xmr-lez-relayer", "xmr-lez-admin"] {
-        assert!(programs.join(p).is_file(), "XMR_PILOT_PROGRAMS lacks {p}; build it first");
+        assert!(programs.join(p).is_file(), "{} lacks {p}; build it first", programs.display());
     }
-    let lez_bin = PathBuf::from(need_env("XMR_LEZ_BIN_DIR"));
+    let lez_bin = match &resources {
+        Some(r) => r.clone(),
+        None => PathBuf::from(need_env("XMR_LEZ_BIN_DIR")),
+    };
     for p in ["sequencer_service", "wallet"] {
         assert!(lez_bin.join(p).is_file(), "XMR_LEZ_BIN_DIR lacks {p}");
     }
@@ -142,7 +169,7 @@ fn cfg() -> Cfg {
     let data_canon = parent.canonicalize().expect("canonical parent").join(data.file_name().expect("a folder name"));
     let marker = PathBuf::from(format!("{}.start-marker", data.display()));
     fs::write(&marker, b"dev_e2e start\n").expect("the start marker");
-    Cfg { base, alpha, programs, lez_bin, data, data_canon, marker }
+    Cfg { base, resources, alpha, programs, lez_bin, data, data_canon, marker }
 }
 
 // ----- timings ----------------------------------------------------------------------------------
@@ -212,10 +239,19 @@ struct Pilot {
 impl Pilot {
     fn spawn(c: &Cfg, clock: &Clock) -> Pilot {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_xmr-pilot"));
-        cmd.arg("serve").arg("--data").arg(&c.data).arg("--alpha").arg(&c.alpha);
+        cmd.arg("serve").arg("--data").arg(&c.data);
+        match &c.resources {
+            // The installed app: no XMR_* variable at all, the base as an option.
+            Some(r) => {
+                cmd.arg("--resources").arg(r).arg("--port-base").arg(c.base.to_string());
+            }
+            None => {
+                cmd.arg("--alpha").arg(&c.alpha);
+            }
+        }
         for (k, _) in std::env::vars_os() {
             let k = k.to_string_lossy().into_owned();
-            if k.starts_with("XMR_") && !PASSED_ON.contains(&k.as_str()) {
+            if k.starts_with("XMR_") && (c.resources.is_some() || !PASSED_ON.contains(&k.as_str())) {
                 cmd.env_remove(&k);
             }
         }
@@ -723,7 +759,13 @@ fn dev_e2e_with_lez() {
 
     // ----- hello, status, set_mode --------------------------------------------------------------
     let hello = p.raw_line(Duration::from_secs(10)).expect("the hello line");
-    assert_eq!(hello, r#"{"event":"hello","protocol":2,"version":"0.2.0","fake":false}"#);
+    let h: Value = serde_json::from_str(&hello).expect("hello is JSON");
+    assert_eq!((&h["event"], &h["protocol"], &h["version"], &h["fake"]), (&json!("hello"), &json!(2), &json!("0.2.0"), &json!(false)), "{hello}");
+    if c.resources.is_some() {
+        // X01: the installed app's hello adds its package, platform and resources.
+        assert_eq!(h["resources"], json!("bundled"), "{hello}");
+        assert!(h["package_version"].is_string() && h["platform"].is_string(), "{hello}");
+    }
     let st = p.ok("status", json!({}), Duration::from_secs(30));
     p.apply_state(st);
     assert_eq!(p.state["alpha_dir_ok"], json!(true), "alpha_dir_ok: missing {}", p.state["missing"]);
@@ -798,11 +840,11 @@ fn dev_e2e_with_lez() {
     assert_eq!(show["block_interval"], json!("2s"), "init: block interval");
     assert_eq!(show["published_test_accounts_sweep"]["complete"], json!(true), "init: the test accounts' sweep");
     assert_eq!(show["relayer_funding"]["amount"], json!("1000000000000"), "init: the relayer's funding");
-    // build-programs and deploy: both headers read back immutable, with the
-    // built image ids.
+    // install-programs and deploy: both headers read back immutable, with
+    // the prebuilt guests' image ids.
     for prog in ["attest", "consumer"] {
         let built = &show["programs"][prog]["image_id"];
-        assert!(is_hex64(built), "build-programs: {prog} image id");
+        assert!(is_hex64(built), "install-programs: {prog} image id");
         let h = &show["records"]["headers"][prog];
         assert_eq!((&h["image_id"], &h["immutable"]), (built, &json!(true)), "deploy: {prog}'s header");
     }
@@ -1065,10 +1107,13 @@ fn dev_e2e_with_lez() {
         std::iter::once(own).chain(p.all_pgids.iter().copied()).filter(|g| *g > 1 && unsafe { libc::killpg(*g, 0) } == 0).collect();
     assert!(alive.is_empty(), "reported process groups still have processes: {alive:?}");
     eprintln!("[e2e] the pilot's own group and {} reported groups are empty; no process names the data folder", p.all_pgids.len());
-    let changed = run_changes(&c);
-    assert!(changed.is_empty(), "files under run/ changed during the run: {changed:?}");
-    assert!(!c.alpha.join("target").exists() || mtime(&c.alpha.join("target")) < mtime(&c.marker), "alpha/target was written");
-    clock.step("afterwards: block free, no process of the run, run/ unchanged");
+    if c.resources.is_none() {
+        // Alpha mode only: the installed app has no alpha folder.
+        let changed = run_changes(&c);
+        assert!(changed.is_empty(), "files under run/ changed during the run: {changed:?}");
+        assert!(!c.alpha.join("target").exists() || mtime(&c.alpha.join("target")) < mtime(&c.marker), "alpha/target was written");
+    }
+    clock.step(if c.resources.is_none() { "afterwards: block free, no process of the run, run/ unchanged" } else { "afterwards: block free, no process of the run" });
 
     assert!(p.violations.is_empty(), "protocol or order violations: {:?}", p.violations);
     assert!(p.leaks.is_empty(), "absolute paths on stdout: {:?}", p.leaks);

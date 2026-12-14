@@ -27,6 +27,8 @@ pub fn app(r: &AppRecord) -> Value {
     })
 }
 
+/// `attest_program` is an account id (base58), as `consumer-config`
+/// prints it (B1: written once).
 pub fn cfg(r: &CfgRecord) -> Value {
     json!({
         "app_id": r.app_id,
@@ -34,6 +36,7 @@ pub fn cfg(r: &CfgRecord) -> Value {
         "min_threshold": r.min_threshold,
         "max_amount_atomic": r.max_amount_atomic.to_string(),
         "allowed_sets": r.allowed_sets.iter().map(|s| to_hex(s)).collect::<Vec<_>>(),
+        "attest_program": to_base58(&r.attest_program),
     })
 }
 
@@ -132,5 +135,21 @@ mod tests {
         assert_eq!(vp(&r)["published_at_lez_height"], json!("115"));
         r.protocol_version = 2;
         assert_eq!(vp(&r)["protocol_version"], json!("unknown code 2"));
+    }
+
+    #[test]
+    fn cfg_shows_the_attest_program() {
+        let r = CfgRecord {
+            app_id: "xmr-attestation-pilot-alpha".into(),
+            paused: false,
+            min_threshold: 3,
+            max_amount_atomic: 10_000_000_000_000,
+            allowed_sets: vec![[4; 32]],
+            attest_program: [5; 32],
+        };
+        let v = cfg(&r);
+        assert_eq!(v["attest_program"], json!(to_base58(&[5; 32])));
+        assert_eq!(v["allowed_sets"], json!([to_hex(&[4; 32])]));
+        assert_eq!(v["max_amount_atomic"], json!("10000000000000"));
     }
 }

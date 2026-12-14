@@ -2,8 +2,11 @@
 Rust code under test: the 3-of-5 set of the unit tests' fixed keys, statements, approvals,
 coordinator agreement records and attestation packages.
 
-Test values only. Observer i's secret is [i; 32] (the unit tests' fixed keys, the only keys a
-throwaway deployment accepts). The recipient address is the vectors' synthetic stagenet address.
+Test values only. The runs are on an app-stagenet deployment (programs ABI v2), whose register-set
+refuses every compiled-in test key (the vectors, [i; 32] and LEZ's published keys; A03). So
+observer i's secret is derived from a per-run salt (`use_run_keys`): known to this runner, in no
+list, and kept only in this process (the set file holds public keys only). `fixed_secret(i)` = [i; 32] is kept
+for the case that checks the refusal. The recipient address is the vectors' synthetic stagenet address.
 """
 import dataclasses
 import hashlib
@@ -34,8 +37,24 @@ def h(label: str) -> bytes:
     return hashlib.sha256(("xmr-lez-it/" + label).encode()).digest()
 
 
-def secret(i: int) -> bytes:
+_RUN_SALT = None
+
+
+def use_run_keys(salt: bytes) -> None:
+    """Observer secrets for this run: SHA256("xmr-lez-it/observer-key" || salt || i)."""
+    global _RUN_SALT
+    _RUN_SALT = bytes(salt)
+
+
+def fixed_secret(i: int) -> bytes:
+    """The unit tests' fixed key [i; 32]: a compiled-in test key, refused by an app deployment."""
     return bytes([i]) * 32
+
+
+def secret(i: int) -> bytes:
+    if _RUN_SALT is None:
+        raise RuntimeError("use_run_keys was not called: no observer keys for this run")
+    return hashlib.sha256(b"xmr-lez-it/observer-key\0" + _RUN_SALT + bytes([i])).digest()
 
 
 def observers(n: int = N, first: int = 1):

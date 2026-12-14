@@ -41,26 +41,53 @@ Rectangle {
     property var notices: []
 
     // Show funder address (stagenet): asked for, and the pilot's answer. The
-    // address is held only while shown, never stored (spec sections 5 and 6).
+    // address, its link and QR are held only while shown, never stored (spec
+    // sections 5 and 6; the funder card, design D2 and RS L4).
     property bool funderAsked: false
     property string funderAddress: ""
+    property var funderQr: null
     property string funderError: ""
+
+    // R3-D3: the certificate question (state's node_pins, from the backend).
+    // Trusting a new certificate takes a second, explicit confirmation; then
+    // the view sends acceptNodePin for exactly the certificate shown. Nothing
+    // is ever accepted automatically.
+    readonly property var nodePin: Alpha.nodePinQuestion(root.st)
+    readonly property string nodePinKey: root.nodePin !== null ? root.nodePin.node + ":" + root.nodePin.got : ""
+    property bool nodePinConfirming: false
+    // node:fingerprint of the answer sent, until the question goes.
+    property string nodePinSent: ""
+    onNodePinKeyChanged: {
+        root.nodePinConfirming = false
+        if (root.nodePinKey !== root.nodePinSent)
+            root.nodePinSent = ""
+    }
+
+    function trustNodePin() {
+        var pin = root.nodePin
+        if (pin === null || !root.live)
+            return
+        root.nodePinConfirming = false
+        root.nodePinSent = root.nodePinKey
+        command(function (b) { b.acceptNodePin(pin.node, pin.got) })
+    }
 
     // Spec section 7: the approved app disclaimer, word for word. It heads the
     // limits notice and metadata.json's description.
     readonly property string disclaimer: qsTr("Not an official Logos app. Demo and research only, test coins only, no guarantees: use at your own risk.")
 
-    // Spec section 7, LEZ part: LEZ-PROGRAMS 10.1, word for word.
+    // Spec section 7, LEZ part: LEZ-PROGRAMS 10.1, word for word, but for
+    // "this computer" in place of "this Mac" (R3-D4: the app ships for Linux too).
     readonly property var lezLimits: [
-        qsTr("LEZ here is one standalone sequencer on this Mac. It runs the programs for real, but nobody else re-executes or proves them, and its operator could rewrite its database or, with the sequencer's own key, change the clock its height checks read. 'Accepted by LEZ' means accepted by this sequencer."),
+        qsTr("LEZ here is one standalone sequencer on this computer. It runs the programs for real, but nobody else re-executes or proves them, and its operator could rewrite its database or, with the sequencer's own key, change the clock its height checks read. 'Accepted by LEZ' means accepted by this sequencer."),
         qsTr("LEZ checks that three registered observers signed this statement. It does not check Monero. Three colluding observers could attest a false payment."),
         qsTr("The approval count LEZ records is what the first publisher submitted, never less than the set's threshold; anyone can publish."),
-        qsTr("One admin key on this Mac registers observer sets, allows them, pauses publication and consumption, creates agreements and can block one agreement for good. It is built into the programs: replacing it means a new deployment."),
+        qsTr("One admin wallet on this computer registers observer sets, allows them, pauses publication and consumption, creates agreements and can block one agreement for good. The admin of each program is the program's own header account, whose key is in that wallet: replacing it means a new deployment."),
         qsTr("The statement's fields (agreement, amount, transaction id, deposit block) are public on LEZ."),
         qsTr("LEZ enforces that the consumer agreement existed before publication. That it existed before the payment address was handed out is enforced by these tools, which release the address only after the agreement reads back from LEZ, not by LEZ."),
         qsTr("The consumer's action is a valueless 'workflow completed' record. No token is minted and nothing can be redeemed."),
         qsTr("A reorg warning pauses consumption. After review the operator either resumes it or blocks that one agreement for good; nothing on LEZ is reversed."),
-        qsTr("Nothing on this Mac is private or proven.")
+        qsTr("Nothing on this computer is private or proven.")
     ]
 
     color: Theme.palette.background
@@ -79,6 +106,7 @@ Rectangle {
     function showFunder() {
         root.funderAsked = true
         root.funderAddress = ""
+        root.funderQr = null
         root.funderError = ""
         command(function (b) { b.revealFunder() })
     }
@@ -86,25 +114,20 @@ Rectangle {
     function hideFunder() {
         root.funderAsked = false
         root.funderAddress = ""
+        root.funderQr = null
         root.funderError = ""
     }
 
-    // The funder_details reply: {address} or {error}. Only a base58 address
-    // is shown; anything else is an error, never shown raw.
+    // The funder_details reply, through Alpha.parseFunder: only a standard
+    // stagenet address, and only in stagenet mode (RS L4); anything else is an
+    // error, never shown raw.
     function takeFunder(json) {
-        var raw = null
-        try {
-            raw = JSON.parse(json)
-        } catch (e) {
-            raw = null
-        }
-        if (raw && typeof raw.error === "string" && raw.error.length > 0) {
-            root.funderError = Alpha.noPath(raw.error)
-        } else if (raw && typeof raw.address === "string"
-                   && /^[1-9A-HJ-NP-Za-km-z]{95,106}$/.test(raw.address)) {
-            root.funderAddress = raw.address
+        var f = Alpha.parseFunder(json, root.st.mode)
+        if (f.ok) {
+            root.funderAddress = f.address
+            root.funderQr = f.qr
         } else {
-            root.funderError = qsTr("The pilot's answer could not be read.")
+            root.funderError = f.error
         }
     }
 
@@ -196,7 +219,11 @@ Rectangle {
         if (root.funderAsked && root.st.known && root.st.mode !== "stagenet")
             hideFunder()
     }
-    onLiveChanged: if (!root.live) hideFunder()
+    onLiveChanged: if (!root.live) {
+        hideFunder()
+        root.nodePinConfirming = false
+        root.nodePinSent = ""
+    }
 
     Connections {
         target: logos
@@ -258,7 +285,7 @@ Rectangle {
                 Layout.fillWidth: true
                 title: qsTr("XMR Attestation (Alpha)")
                 shortTitle: qsTr("XMR Attestation")
-                subtitle: qsTr("Run the Monero side of an agreement on this Mac and watch five observers check it: a 3-of-5 attestation package, pre-checked here.")
+                subtitle: qsTr("Run the Monero side of an agreement on this computer and watch five observers check it: a 3-of-5 attestation package, pre-checked here.")
             }
 
             // A Flow, so the badges wrap on phone-wide pages (spec section 6:
@@ -294,6 +321,19 @@ Rectangle {
                     text: badge.text
                     color: root.toneColor(badge.tone)
                     borderColor: color
+                }
+                // 0.2.0: a developer override (XMR_*) chose the programs, so
+                // this is not the package's own build (D5, RS M5).
+                LogosBadge {
+                    objectName: "xmrAlpha.overrideBadge"
+                    readonly property var badge: Alpha.overrideBadge(root.st)
+                    visible: badge.visible
+                    text: badge.text
+                    color: root.toneColor(badge.tone)
+                    borderColor: color
+                    Accessible.name: root.st.overrides.length > 0
+                                     ? qsTr("Developer override: %1").arg(root.st.overrides.join(", "))
+                                     : qsTr("Developer override")
                 }
                 LogosBadge {
                     objectName: "xmrAlpha.lezStateBadge"
@@ -331,7 +371,8 @@ Rectangle {
                 severity: LogosNotice.Warning
                 title: qsTr("Alpha limits")
                 // The approved app disclaimer first, word for word (PUBLISH-RULES), on its own line.
-                message: root.disclaimer + "\n" + qsTr("All five observers and the coordinator run on this Mac as one user: this shows the 3-of-5 mechanics, not independent observation. Secrets are files with owner-only permissions, not encrypted; that includes the LEZ admin, relayer and sequencer keys. On stagenet, observers trust their nodes' operators, and two cooperating operators cover three observers. In dev mode one local chain serves all observers, and the dev LEZ deployment is the app's own. Ten stagenet confirmations are not reorg-safe. Not a trustless bridge; test coins only. Reorg checks run only while the app runs.")
+                message: root.disclaimer + "\n" + qsTr("All five observers and the coordinator run on this computer as one user: this shows the 3-of-5 mechanics, not independent observation. Secrets are files with owner-only permissions, not encrypted; that includes the LEZ admin, relayer and sequencer keys. On stagenet, observers trust their nodes' operators, and two cooperating operators cover three observers. In dev mode one local chain serves all observers, and the dev LEZ deployment is the app's own. Ten stagenet confirmations are not reorg-safe. Not a trustless bridge; test coins only. Reorg checks run only while the app runs.")
+                         + "\n" + qsTr("The local LEZ chains and the regtest chain grow on disk while the app runs. Start dev over deletes dev; stagenet has no reset in this version. Stagenet connects out to the five public stagenet nodes and to nothing else; dev uses no network. Uninstalling leaves the app's data folder, with every key and any stagenet coins, in place.")
                 shown: true
                 closable: false
             }
@@ -367,10 +408,126 @@ Rectangle {
                 Layout.fillWidth: true
                 visible: root.live && root.st.known && !root.st.alpha_dir_ok
                 severity: LogosNotice.Error
-                title: qsTr("The alpha folder is incomplete")
-                message: qsTr("xmr-pilot cannot find every program it needs in the alpha folder. Build the alpha (cargo build --release) and keep its Monero tools in tools/, then start the stack.")
+                // 0.2.0: the error card names the package, or the override
+                // (spec section 3); missing names files, never a path.
+                title: root.st.override ? qsTr("The programs a developer override names are incomplete")
+                                        : qsTr("The app's package is incomplete")
+                message: (root.st.override
+                          ? qsTr("xmr-pilot cannot use every program it needs from the folder a developer override names (%1). Fix that folder, or unset the override to use the app's own programs, then start the stack.")
+                              .arg(root.st.overrides.length > 0 ? root.st.overrides.join(", ") : "XMR_*")
+                          : qsTr("xmr-pilot cannot use every program it needs from the app's package, xmr_attestation_alpha: a file is missing or can be changed by other users. Reinstall XMR Attestation (Alpha) from the catalogue in Basecamp, then start the stack."))
+                         + (root.st.missing.length > 0 ? "\n" + qsTr("Not usable: %1").arg(root.st.missing.join(", ")) : "")
                 shown: true
                 closable: false
+            }
+
+            // R3-D3: a stagenet node showed a certificate other than the one
+            // pinned for it. The pilot pinned nothing and stopped the start
+            // (pins.rs); the user may trust the new one, after a confirmation.
+            LogosNotice {
+                objectName: "xmrAlpha.nodePin"
+                Layout.fillWidth: true
+                visible: root.live && root.nodePin !== null
+                severity: LogosNotice.Warning
+                title: qsTr("A stagenet node's certificate changed")
+                message: root.nodePin !== null ? Alpha.nodePinText(root.nodePin) : ""
+                shown: true
+                closable: false
+            }
+            ColumnLayout {
+                objectName: "xmrAlpha.nodePin.details"
+                Layout.fillWidth: true
+                visible: root.live && root.nodePin !== null
+                spacing: Theme.spacing.small
+
+                LogosText {
+                    objectName: "xmrAlpha.nodePin.node"
+                    Layout.fillWidth: true
+                    text: root.nodePin !== null ? qsTr("Node: %1 · %2").arg(root.nodePin.node).arg(root.nodePin.host) : ""
+                    font.weight: Theme.typography.weightBold
+                    wrapMode: Text.Wrap
+                }
+                // The pinned value is the shipped one or, after the first
+                // stagenet setup, the recorded pin, which may be one the user
+                // accepted earlier (pins.rs recheck; I03 B1).
+                LogosText {
+                    objectName: "xmrAlpha.nodePin.pinnedLabel"
+                    Layout.fillWidth: true
+                    text: qsTr("Pinned, SHA-256:")
+                    font.pixelSize: Theme.typography.secondaryText
+                    wrapMode: Text.Wrap
+                }
+                LogosSelectableText {
+                    objectName: "xmrAlpha.nodePin.pinned"
+                    Layout.fillWidth: true
+                    textFormat: TextEdit.PlainText
+                    text: root.nodePin === null ? ""
+                        : root.nodePin.expected.length > 0 ? Alpha.fingerprintGroups(root.nodePin.expected) : qsTr("none")
+                    font.family: Theme.typography.mono
+                    font.pixelSize: Theme.typography.secondaryText
+                    wrapMode: TextEdit.Wrap
+                }
+                LogosText {
+                    Layout.fillWidth: true
+                    text: qsTr("New, shown by the node now, SHA-256:")
+                    font.pixelSize: Theme.typography.secondaryText
+                    wrapMode: Text.Wrap
+                }
+                LogosSelectableText {
+                    objectName: "xmrAlpha.nodePin.got"
+                    Layout.fillWidth: true
+                    textFormat: TextEdit.PlainText
+                    text: root.nodePin !== null ? Alpha.fingerprintGroups(root.nodePin.got) : ""
+                    font.family: Theme.typography.mono
+                    font.pixelSize: Theme.typography.secondaryText
+                    color: Theme.palette.warning
+                    wrapMode: TextEdit.Wrap
+                }
+                Flow {
+                    Layout.fillWidth: true
+                    spacing: Theme.spacing.small
+
+                    LogosButton {
+                        objectName: "xmrAlpha.nodePin.trust"
+                        text: qsTr("Trust the new certificate…")
+                        visible: !root.nodePinConfirming && root.nodePinSent.length === 0
+                        enabled: root.live
+                        onClicked: root.nodePinConfirming = true
+                    }
+                }
+                LogosNotice {
+                    objectName: "xmrAlpha.nodePin.confirmation"
+                    Layout.fillWidth: true
+                    visible: root.nodePinConfirming && root.nodePin !== null
+                    severity: LogosNotice.Warning
+                    title: qsTr("Trust this certificate?")
+                    message: root.nodePin !== null ? Alpha.nodePinConfirmText(root.nodePin) : ""
+                    shown: true
+                    closable: false
+                    actions: [
+                        LogosButton {
+                            objectName: "xmrAlpha.nodePin.confirm"
+                            text: qsTr("Trust it")
+                            variant: LogosButton.Variant.Primary
+                            enabled: root.live
+                            onClicked: root.trustNodePin()
+                        },
+                        LogosButton {
+                            objectName: "xmrAlpha.nodePin.cancel"
+                            text: qsTr("Keep it refused")
+                            onClicked: root.nodePinConfirming = false
+                        }
+                    ]
+                }
+                LogosText {
+                    objectName: "xmrAlpha.nodePin.waiting"
+                    Layout.fillWidth: true
+                    visible: root.nodePinSent.length > 0
+                    text: qsTr("Sent. Waiting for the pilot to record it; then start the stack again.")
+                    color: Theme.palette.textSecondary
+                    font.pixelSize: Theme.typography.secondaryText
+                    wrapMode: Text.Wrap
+                }
             }
 
             GridLayout {
@@ -395,6 +552,7 @@ Rectangle {
                     onCheckRequested: root.command(function (b) { b.checkObservers() })
                     funderAsked: root.funderAsked
                     funderAddress: root.funderAddress
+                    funderQr: root.funderQr
                     funderError: root.funderError
                     onFunderRequested: root.showFunder()
                     onFunderHidden: root.hideFunder()

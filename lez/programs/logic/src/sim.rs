@@ -192,9 +192,12 @@ impl Tx {
         self
     }
 
-    /// The admin's signature for `program`: `<ADMIN>@<program>:sign`.
-    pub fn admin(self, admin: &[u8; 32], program: &[u8; 32]) -> Tx {
-        self.signer(Actor::new(AccountId::new(*admin), AccountId::new(*program)))
+    /// `signer`'s signature for `program`: `<signer>@<program>:sign`. In ABI
+    /// v2 a program's admin is its own header account (A1), so an admin
+    /// transaction is `.admin(&P, &P)` (or `.admin(&C, &C)`); any other pair
+    /// is a signature the program refuses with `NotAdmin`.
+    pub fn admin(self, signer: &[u8; 32], program: &[u8; 32]) -> Tx {
+        self.signer(Actor::new(AccountId::new(*signer), AccountId::new(*program)))
     }
 
     /// Declares `clock_actor()`.
@@ -705,6 +708,7 @@ mod tests {
     use super::*;
     use crate::common::{self, sync, sync_to_own_pda, Outcome};
     use xmr_lez_wire::clock::decode_block_id;
+    use xmr_lez_wire::records::{ATTEST_PENDING_TAGS, CONSUMER_PENDING_TAGS};
 
     const TOY: [u8; 32] = [0x70; 32];
     const OTHER: [u8; 32] = [0x71; 32];
@@ -862,10 +866,10 @@ mod tests {
     #[test]
     fn grants_signers_and_empty_state() {
         let mut sim = sim();
-        let admin = [0xAD; 32];
-        let tx = Tx::root_pda(&TOY, &[0xAA; 32], vec![11]).admin(&admin, &TOY);
+        // The header-signed shape of ABI v2: `<TOY>@<TOY>:sign`.
+        let tx = Tx::root_pda(&TOY, &[0xAA; 32], vec![11]).admin(&TOY, &TOY);
         let r = sim.execute(&tx).unwrap();
-        assert_eq!(r.deliveries[0].grants, BTreeSet::from([Actor::new(AccountId::new(admin), AccountId::new(TOY))]));
+        assert_eq!(r.deliveries[0].grants, BTreeSet::from([Actor::new(AccountId::new(TOY), AccountId::new(TOY))]));
         assert_eq!(sim.state(&pda_actor(&TOY, &[0xAA; 32])), &[11, 1]);
         // Attaching a grant not held fails.
         let tx = Tx::root_pda(&TOY, &[0xAA; 32], vec![10]);
@@ -968,19 +972,21 @@ mod tests {
                 vec![0x10, 1],
                 vec![0x26],
             ],
-            grants: vec![Actor::new(AccountId::new([0xAD; 32]), AccountId::new(p))],
+            // P's own header grant (the v2 admin) and v1's admin under P.
+            grants: vec![Actor::new(AccountId::new(p), AccountId::new(p)), Actor::new(AccountId::new([0xAD; 32]), AccountId::new(p))],
         };
         let all = |input: &ReceiveInput| -> Outcome {
             let _ = common::check_size(input);
-            let _ = common::pending_tag(input, &[0x10, 0x21, 0x23]);
-            let _ = common::dispatch(input, &[0x10], xmr_lez_wire::AttestMsg::decode, |_| Err(ExitCode::BadState), |_| Err(ExitCode::BadState));
-            let _ = common::dispatch(input, &[0x21, 0x23], xmr_lez_wire::ConsumerMsg::decode, |_| Err(ExitCode::BadState), |_| Err(ExitCode::BadState));
+            let all_pending = [ATTEST_PENDING_TAGS.as_slice(), CONSUMER_PENDING_TAGS.as_slice()].concat();
+            let _ = common::pending_tag(input, &all_pending);
+            let _ = common::dispatch(input, &ATTEST_PENDING_TAGS, xmr_lez_wire::AttestMsg::decode, |_| Err(ExitCode::BadState), |_| Err(ExitCode::BadState));
+            let _ = common::dispatch(input, &CONSUMER_PENDING_TAGS, xmr_lez_wire::ConsumerMsg::decode, |_| Err(ExitCode::BadState), |_| Err(ExitCode::BadState));
             let _ = common::require_receiver(input, &[1; 32]);
             let _ = common::require_root(input);
             let _ = common::require_sender(input, &pda_actor(&p, &[1; 32]));
             let _ = common::require_own_pda_sender(input, &[1; 32]);
             let _ = common::require_actor_sender(input);
-            let _ = common::require_admin(input, &[0xAD; 32]);
+            let _ = common::require_admin(input);
             let _ = common::load::<xmr_lez_wire::records::OutRecord>(input);
             let _ = common::load::<xmr_lez_wire::records::VpPending>(input);
             let _ = common::load_required::<xmr_lez_wire::records::UsedBlocked>(input, ExitCode::BadState);

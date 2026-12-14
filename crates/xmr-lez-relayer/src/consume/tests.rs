@@ -38,6 +38,7 @@ fn config(w: &World) -> CfgRecord {
         min_threshold: 3,
         max_amount_atomic: 100_000_000_000,
         allowed_sets: vec![w.registry.observer_set_id()],
+        attest_program: P,
     }
 }
 
@@ -85,8 +86,9 @@ fn consumed_writes(hash: [u8; 32]) -> Vec<([u8; 32], [u8; 32], Vec<u8>)> {
     vec![(used_account(), C, used(hash).encode()), (act_account(), C, act(hash).encode())]
 }
 
+/// The v2 `Consume` (design 2.3): it names the deployment's P.
 fn consume_msg(w: &World, action: [u8; 32]) -> Vec<u8> {
-    ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: action }.encode()
+    ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: action, attest_program: P }.encode()
 }
 
 fn run(w: &World, action: Option<[u8; 32]>) -> Report {
@@ -127,6 +129,9 @@ fn consumed_with_agrs_action_reference() {
     assert_eq!(runs.len(), 2);
     assert_eq!(runs[0][1..], runs[1][..]);
     assert_eq!(message_arg(&runs[1]), ids::to_hex(&consume_msg(&w, ACTION)));
+    // The dry run is kept (R10): it runs first, with the same v2 message.
+    assert_eq!(runs[0][0], "--dry-run", "{:?}", runs[0]);
+    assert_eq!(message_arg(&runs[0]), message_arg(&runs[1]));
     assert_eq!(w.stages(), ["submitted", "included", "consumed"]);
     // An --action-reference equal to AGR's is accepted (and now already consumed).
     let r = run(&w, Some(ACTION));
@@ -180,10 +185,17 @@ fn k4_runs_c8_to_c19_locally() {
     let agr = agreement(&w);
     let vp = w.vp_record(&w.pkg.statement_bytes, 30);
     let code = |c: Option<&CfgRecord>, a: Option<&AgrRecord>, v: Option<&VpRecord>, req: Option<[u8; 32]>| {
-        check_records(st, &h, c, a, v, req).map_err(|r| r.code)
+        check_records(st, &h, &P, c, a, v, req).map_err(|r| r.code)
     };
     assert_eq!(code(Some(&cfg), Some(&agr), Some(&vp), None), Ok(ACTION));
     assert_eq!(code(None, Some(&agr), Some(&vp), None), Err(ExitCode::NotConfigured));
+    // v2 (B1): CFG bound to another P is refused before C9, even when paused.
+    let other_p = CfgRecord { attest_program: [0x77; 32], ..cfg.clone() };
+    assert_eq!(code(Some(&other_p), Some(&agr), Some(&vp), None), Err(ExitCode::AttestProgramMismatch));
+    let other_p_paused = CfgRecord { paused: true, ..other_p.clone() };
+    assert_eq!(code(Some(&other_p_paused), Some(&agr), Some(&vp), None), Err(ExitCode::AttestProgramMismatch));
+    // The deployment's P is what is compared: the same CFG passes for it.
+    assert_eq!(check_records(st, &h, &[0x77; 32], Some(&other_p), Some(&agr), Some(&vp), None).map_err(|r| r.code), Ok(ACTION));
     let paused = CfgRecord { paused: true, ..cfg.clone() };
     assert_eq!(code(Some(&paused), Some(&agr), Some(&vp), None), Err(ExitCode::Paused));
     let capped = CfgRecord { max_amount_atomic: st.amount_atomic - 1, ..cfg.clone() };
@@ -199,7 +211,7 @@ fn k4_runs_c8_to_c19_locally() {
     let mut differs = agreement(&w);
     differs.0.not_after_lez_height += 1;
     differs.0.amount_atomic += 1;
-    let r = check_records(st, &h, Some(&cfg), Some(&differs), Some(&vp), None).unwrap_err();
+    let r = check_records(st, &h, &P, Some(&cfg), Some(&differs), Some(&vp), None).unwrap_err();
     assert_eq!((r.code, r.fields.clone()), (ExitCode::AgreementMismatch, vec!["amount_atomic", "not_after_lez_height"]));
     for (field, edit) in [
         ("app_id", Box::new(|a: &mut Agreement| a.app_id = "other".into()) as Box<dyn Fn(&mut Agreement)>),
@@ -212,7 +224,7 @@ fn k4_runs_c8_to_c19_locally() {
     ] {
         let mut a = agreement(&w);
         edit(&mut a.0);
-        let r = check_records(st, &h, Some(&cfg), Some(&a), Some(&vp), None).unwrap_err();
+        let r = check_records(st, &h, &P, Some(&cfg), Some(&a), Some(&vp), None).unwrap_err();
         assert_eq!((r.code, r.fields.as_slice()), (ExitCode::AgreementMismatch, [field].as_slice()));
     }
     assert_eq!(code(Some(&cfg), Some(&agr), None, None), Err(ExitCode::NotPublished));
@@ -248,6 +260,13 @@ fn local_refusals_through_the_command() {
     assert_eq!((r.exit, r.json["code_name"].as_str()), (2, Some("Paused")));
     assert!(w.wallet.runs().is_empty());
     assert_eq!(w.stages(), ["refused_locally"; 3]);
+    // v2 (B1): CFG bound to another P: 83 locally, no dry run, nothing sent.
+    let w = ready("con-other-p");
+    put_cfg(&w, &CfgRecord { attest_program: [0x77; 32], ..config(&w) });
+    let r = run(&w, None);
+    assert_eq!((r.exit, r.json["code"].as_u64(), r.json["code_name"].as_str()), (2, Some(83), Some("AttestProgramMismatch")), "{}", r.json);
+    assert!(w.wallet.runs().is_empty());
+    assert_eq!(w.stages(), ["refused_locally"]);
     // K5: not_after 43 at height 40 with margin 3.
     let w = World::with_statement("con-exp", |s| s.not_after_lez_height = 43);
     put_cfg(&w, &config(&w));
@@ -425,7 +444,7 @@ fn k6_settles_a_logged_consume_of_another_statement_then_k3_refuses_the_package(
     let w = ready("k6-other");
     let other = w.statement_bytes_with(|s| s.deposit_height = 7);
     let other_hash = xmr_attest_protocol::statement_hash(&other);
-    let other_msg = ConsumerMsg::Consume { statement: other.clone(), action_reference: ACTION }.encode();
+    let other_msg = ConsumerMsg::Consume { statement: other.clone(), action_reference: ACTION, attest_program: P }.encode();
     log_entry(&w, "submitted", None);
     w.chain.include_on_poll(TX, 41, true, testkit::tx_bytes(&other_msg), consumed_writes(other_hash));
     let r = run(&w, None);
@@ -448,7 +467,7 @@ fn carries_consume_finds_the_statement_among_random_bytes_and_decoys() {
     let w = World::new("carries");
     let real = consume_msg(&w, ACTION);
     let decoy_statement = w.statement_bytes_with(|s| s.deposit_height = 7);
-    let decoy = ConsumerMsg::Consume { statement: decoy_statement.clone(), action_reference: ACTION }.encode();
+    let decoy = ConsumerMsg::Consume { statement: decoy_statement.clone(), action_reference: ACTION, attest_program: P }.encode();
     let mut rng = testkit::Rng(7);
     for round in 0..10 {
         let mut bytes: Vec<u8> = (0..(100 + round * 13)).map(|_| rng.byte()).collect();
@@ -465,4 +484,36 @@ fn carries_consume_finds_the_statement_among_random_bytes_and_decoys() {
     assert!(!carries_consume(&real[..real.len() - 1], &w.pkg.statement_hash));
     assert!(!carries_consume(&decoy, &w.pkg.statement_hash));
     assert!(!carries_consume(&[], &w.pkg.statement_hash));
+}
+
+#[test]
+fn v2_consume_layout_names_p_and_declares_ps_vp() {
+    let w = ready("con-v2");
+    let call = consume_call(
+        &Ids { programs: w.conn.deployment.programs().unwrap(), relayer: testkit::RELAYER, policy: xmr_attest_protocol::Policy::StageA },
+        &w.pkg,
+        ACTION,
+    );
+    let args = call.args(false);
+    let bytes = xmr_attest_protocol::hex::decode(&message_arg(&args)).unwrap();
+    // Borsh: tag, u32 length, statement, action_reference, attest_program.
+    assert_eq!(bytes.len(), 1 + 4 + w.pkg.statement_bytes.len() + 32 + 32);
+    assert_eq!(bytes[0], ConsumerMsg::CONSUME);
+    assert_eq!(bytes[bytes.len() - 32..], P);
+    assert_eq!(
+        ConsumerMsg::decode(&bytes).unwrap(),
+        ConsumerMsg::Consume { statement: w.pkg.statement_bytes.clone(), action_reference: ACTION, attest_program: P }
+    );
+    // The VP actor is P's, the same P the message names.
+    let vp = format!("pda:{}/", ids::to_base58(&P));
+    assert!(args.iter().any(|a| a.starts_with(&vp) && a.ends_with(&format!("@{}", ids::to_base58(&P)))), "{args:?}");
+    // The dry-run form differs only by the flag.
+    let dry = call.args(true);
+    assert_eq!(dry[0], "--dry-run");
+    assert_eq!(dry[1..], args[..]);
+    // A v1 Consume (no attest_program) is not found by carries_consume.
+    let mut v1 = bytes.clone();
+    v1.truncate(bytes.len() - 32);
+    assert!(!carries_consume(&v1, &w.pkg.statement_hash));
+    assert!(carries_consume(&bytes, &w.pkg.statement_hash));
 }

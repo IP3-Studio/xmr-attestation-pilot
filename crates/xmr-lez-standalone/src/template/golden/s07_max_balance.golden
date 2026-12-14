@@ -1,0 +1,89 @@
+# lez_standalone.py's output for case s07_max_balance (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "18898", "--genesis-key", "001ad39d12ff0cd1562c4095f8f937c35292ae1955661e781dba1a6f0f7c3b99a6", "--genesis-balance", "18446744073709551615"]
+== exit 0
+== stdout
++ @BIN@/sequencer_service setup @BASE@/home --config @BASE@/home/local-template.json --funding-public-key 2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26 --create-channel
+{
+  "home": "@BASE@/home",
+  "port": 18898,
+  "ops_port": 18899,
+  "bin_dir": "@BIN@",
+  "lez_src": "@LEZ_SRC@",
+  "block_create_timeout": "15s",
+  "set_up_at": "@TIME@",
+  "genesis_supply": {
+    "key": "001ad39d12ff0cd1562c4095f8f937c35292ae1955661e781dba1a6f0f7c3b99a6",
+    "balance": 18446744073709551615
+  }
+}
+== stderr
+== tree
+home/ 700
+home/fake-setup.txt 600
+home/lez_standalone.json 600
+home/local-template.json 600
+home/sequencer_config.json 600
+== file home/fake-setup.txt
+argv:
+  setup
+  @BASE@/home
+  --config
+  @BASE@/home/local-template.json
+  --funding-public-key
+  2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26
+  --create-channel
+umask: 0077
+RUST_LOG: info,risc0_zkvm=warn,kameo=warn
+SEQUENCER_ variables: 0
+PATH ends with: @USERHOME@/.cargo/bin
+== file home/lez_standalone.json
+{
+  "port": 18898,
+  "ops_port": 18899,
+  "bin_dir": "@BIN@",
+  "lez_src": "@LEZ_SRC@",
+  "block_create_timeout": "15s",
+  "set_up_at": "@TIME@",
+  "genesis_supply": {
+    "key": "001ad39d12ff0cd1562c4095f8f937c35292ae1955661e781dba1a6f0f7c3b99a6",
+    "balance": 18446744073709551615
+  }
+}
+== file home/local-template.json
+{
+    "home": ".",
+    "max_num_tx_in_block": 20,
+    "mempool_max_size": 1000,
+    "block_create_timeout": "15s",
+    "retry_pending_blocks_timeout": "5s",
+    "bedrock_config": {
+        "channel_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "node_url": "http://localhost:18080"
+    },
+    "genesis": {
+        "channel_params": {
+            "minimum_sequencer_stake": 149,
+            "posting_timeframe": 300,
+            "posting_timeout": 25,
+            "max_block_size": 1048576,
+            "finality_depth": 35
+        },
+        "salt": "1111111111111111111111111111111111111111111111111111111111111111",
+        "actions": [
+            {
+                "supply_account": {
+                    "recipient": {
+                        "identified": {
+                            "key": "001ad39d12ff0cd1562c4095f8f937c35292ae1955661e781dba1a6f0f7c3b99a6"
+                        }
+                    },
+                    "balance": 18446744073709551615
+                }
+            }
+        ]
+    },
+    "metrics_listen_address": "127.0.0.1:18899"
+}
+== file home/sequencer_config.json
+{}
+== end

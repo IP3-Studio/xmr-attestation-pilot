@@ -1,0 +1,113 @@
+# lez_standalone.py's output for case s05_app_dev_low_port (make_golden.py; do not edit)
+== step ["--bin-dir", "@BIN@", "setup", "--home", "@BASE@/home", "--port", "1024", "--app-dev"]
+== exit 0
+== stdout
++ @BIN@/sequencer_service setup @BASE@/home --config @BASE@/home/local-template.json --funding-public-key 2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26 --create-channel
+{
+  "home": "@BASE@/home",
+  "port": 1024,
+  "ops_port": 1025,
+  "bin_dir": "@BIN@",
+  "lez_src": "@LEZ_SRC@",
+  "block_create_timeout": "15s",
+  "set_up_at": "@TIME@",
+  "app_dev": true,
+  "ports": [
+    1024,
+    1025
+  ]
+}
+== stderr
+== tree
+home/ 700
+home/fake-setup.txt 600
+home/lez_standalone.json 600
+home/local-template.json 600
+home/sequencer_config.json 600
+== file home/fake-setup.txt
+argv:
+  setup
+  @BASE@/home
+  --config
+  @BASE@/home/local-template.json
+  --funding-public-key
+  2e03b2eff5a45478e7e79668d2a146cf2c5c7925bce927f2b1c67f2ab4fc0d26
+  --create-channel
+umask: 0077
+RUST_LOG: info,risc0_zkvm=warn,kameo=warn
+SEQUENCER_ variables: 0
+PATH ends with: @USERHOME@/.cargo/bin
+== file home/lez_standalone.json
+{
+  "port": 1024,
+  "ops_port": 1025,
+  "bin_dir": "@BIN@",
+  "lez_src": "@LEZ_SRC@",
+  "block_create_timeout": "15s",
+  "set_up_at": "@TIME@",
+  "app_dev": true,
+  "ports": [
+    1024,
+    1025
+  ]
+}
+== file home/local-template.json
+{
+    "home": ".",
+    "max_num_tx_in_block": 20,
+    "mempool_max_size": 1000,
+    "block_create_timeout": "15s",
+    "retry_pending_blocks_timeout": "5s",
+    "bedrock_config": {
+        "channel_id": "0101010101010101010101010101010101010101010101010101010101010101",
+        "node_url": "http://localhost:18080"
+    },
+    "genesis": {
+        "channel_params": {
+            "minimum_sequencer_stake": 149,
+            "posting_timeframe": 300,
+            "posting_timeout": 25,
+            "max_block_size": 1048576,
+            "finality_depth": 35
+        },
+        "salt": "1111111111111111111111111111111111111111111111111111111111111111",
+        "actions": [
+            {
+                "supply_account": {
+                    "recipient": {
+                        "identified": {
+                            "key": "00346980052d24464b9669f2bd0cdec4d441c3ff3b358ffcc9477a5247a096f84c"
+                        }
+                    },
+                    "balance": 10000000000000
+                }
+            },
+            {
+                "supply_account": {
+                    "recipient": {
+                        "identified": {
+                            "key": "001ad39d12ff0cd1562c4095f8f937c35292ae1955661e781dba1a6f0f7c3b99a6"
+                        }
+                    },
+                    "balance": 20000000000000
+                }
+            },
+            {
+                "supply_private_account": {
+                    "address": "44KVvzvh2ephQU9aR5snboGUXKgS1FnPYh1W4KZKwmhm",
+                    "balance": 10000000000000
+                }
+            },
+            {
+                "supply_private_account": {
+                    "address": "478hD6LXFTYu5gRRkWkCyXPRsWgCwAfRredoCUfxr5b9",
+                    "balance": 20000000000000
+                }
+            }
+        ]
+    },
+    "metrics_listen_address": "127.0.0.1:1025"
+}
+== file home/sequencer_config.json
+{}
+== end

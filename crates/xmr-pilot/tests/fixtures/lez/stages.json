@@ -121,7 +121,7 @@
    "expect": {
     "stage": "published",
     "can_send": false,
-    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "shown_as": "accepted by LEZ (one sequencer on this computer), block 50",
     "next": "done",
     "counts_as_try": true,
     "alert": false
@@ -149,7 +149,7 @@
    "expect": {
     "stage": "already_published",
     "can_send": false,
-    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "shown_as": "already accepted by LEZ (one sequencer on this computer)",
     "next": "done",
     "counts_as_try": true,
     "alert": false
@@ -387,7 +387,7 @@
    "expect": {
     "stage": "consumed",
     "can_send": false,
-    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "shown_as": "accepted by LEZ (one sequencer on this computer), block 50",
     "next": "done",
     "counts_as_try": true,
     "alert": false
@@ -415,7 +415,7 @@
    "expect": {
     "stage": "already_consumed",
     "can_send": false,
-    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "shown_as": "already accepted by LEZ (one sequencer on this computer)",
     "next": "done",
     "counts_as_try": true,
     "alert": false
@@ -681,7 +681,7 @@
    "expect": {
     "stage": "applied",
     "can_send": false,
-    "shown_as": "accepted by LEZ (one sequencer on this Mac), block 50",
+    "shown_as": "accepted by LEZ (one sequencer on this computer), block 50",
     "next": "done",
     "counts_as_try": true,
     "alert": false
@@ -695,7 +695,7 @@
    "expect": {
     "stage": "already_applied",
     "can_send": false,
-    "shown_as": "already accepted by LEZ (one sequencer on this Mac)",
+    "shown_as": "already accepted by LEZ (one sequencer on this computer)",
     "next": "done",
     "counts_as_try": true,
     "alert": false

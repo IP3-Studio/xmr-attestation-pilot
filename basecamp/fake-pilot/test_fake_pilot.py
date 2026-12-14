@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the fake pilot (spec/APP-v1-alpha.md section 8, draft 3).
+"""Tests of the fake pilot (spec/APP-v1-alpha.md section 8, draft 4: 0.2.0).
 
     /usr/bin/python3 -I basecamp/fake-pilot/test_fake_pilot.py
 
@@ -23,11 +23,24 @@ import threading
 import time
 import traceback
 
+# fake_constants() loads the fake as a module: no bytecode cache may land in
+# the fake-pilot folder (every scenario checks that folder is unchanged).
+sys.dont_write_bytecode = True
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAKE = os.path.join(HERE, "xmr-pilot-fake")
 TICK = "0.1"
 WAIT = 20.0
 ADDRESS_RE = re.compile(r"\b5[1-9A-HJ-NP-Za-km-z]{94}\b")
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
+STEPS = ["init", "install-programs", "deploy", "register-set", "allow-set",
+         "consumer-config", "consumer-unpause", "show"]
+# Round 3 (U02): the repository files the fake must agree with, when this runs
+# from a checkout (the backend-tests build copies only src, native-tests and
+# fake-pilot, so there these two checks say they were skipped).
+REPO = os.path.dirname(os.path.dirname(HERE))
+EXPECTED_IMAGES_RS = os.path.join(REPO, "crates", "xmr-lez-admin", "src", "expected_images.rs")
+PINS_RS = os.path.join(REPO, "crates", "xmr-pilot", "src", "pins.rs")
 
 
 def xmr_atomic(text):
@@ -53,9 +66,12 @@ class Failure(Exception):
 
 
 class Fake:
-    def __init__(self, root, env=None, name="fake"):
+    def __init__(self, root, env=None, name="fake", args=None):
         self.root = root
         self.name = name
+        # The arguments after --data D: the alpha folder by default (a
+        # developer override); a scenario may pass --resources instead.
+        self.args = args or ["--alpha", os.path.join(root, "alpha")]
         self.data = os.path.join(root, "data")
         self.control = os.path.join(root, "control.json")
         for d in ("data", "alpha", "home", "tmp", "cwd"):
@@ -72,11 +88,12 @@ class Fake:
         self.states = []  # (time, state)
         self.notices = []
         self.children = []  # pgid lists, in order
+        self.pins = []  # node_pin_mismatch events (R3-D3)
         self.replies = {}
         self.other = []
         self.next_id = 0
         self.proc = subprocess.Popen(
-            [sys.executable, "-I", FAKE, "serve", "--data", self.data, "--alpha", os.path.join(self.root, "alpha")],
+            [sys.executable, "-I", FAKE, "serve", "--data", self.data] + self.args,
             cwd=os.path.join(self.root, "cwd"), env=self.env, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.stderr = []
@@ -98,6 +115,8 @@ class Fake:
                     self.notices.append(obj)
                 elif obj.get("event") == "children":
                     self.children.append(obj["pgids"])
+                elif obj.get("event") == "node_pin_mismatch":
+                    self.pins.append(obj)
                 elif "id" in obj:
                     if obj["id"] in self.replies:
                         self.other.append(("duplicate reply", obj))
@@ -262,6 +281,13 @@ def expect(cond, text):
         raise Failure(text)
 
 
+def setup_steps_seen(f):
+    """Every lez.setup.step the state events showed, in order, without repeats."""
+    with f.lock:
+        steps = [s["lez"]["setup"]["step"] for _, s in f.states if s["lez"]["setup"]["step"]]
+    return [x for i, x in enumerate(steps) if i == 0 or steps[i - 1] != x]
+
+
 def find_addresses(obj):
     return ADDRESS_RE.findall(json.dumps(obj))
 
@@ -272,6 +298,10 @@ def sc_hello_and_shape(f):
     h = f.hello
     expect(h and h["protocol"] == 2 and h["fake"] is True and h["version"].startswith("0.2.0"),
            "hello is not protocol 2 with fake true: %s" % h)
+    # 0.2.0 hello fields; --alpha is a developer override.
+    expect(h.get("package_version") == "0.2.0" and h.get("resources") == "override"
+           and re.fullmatch(r"(darwin|linux)-(arm64|aarch64|x86_64)", h.get("platform", "")),
+           "hello lacks the 0.2.0 fields: %s" % h)
     keys = {"mode", "fake", "alpha_dir_ok", "missing", "port_base", "stack", "lez", "agreements"}
     expect(keys <= set(s), "state lacks keys: %s" % (keys - set(s)))
     expect(s["fake"] is True and s["port_base"] == 19000, "fake flag or port base wrong")
@@ -282,12 +312,28 @@ def sc_hello_and_shape(f):
     return "hello %s" % json.dumps(h)
 
 
+def sc_resources(f):
+    s = f.wait(lambda s: True, "first state")
+    h = f.hello
+    expect(h.get("resources") == "bundled" and h.get("package_version") == "0.2.0",
+           "hello with --resources: %s" % h)
+    expect(s["port_base"] == 19050, "--port-base not used: %s" % s["port_base"])
+    return "hello %s; port_base %s from --port-base" % (json.dumps(h), s["port_base"])
+
+
 def sc_default_flow(f):
     f.ok("start")
     s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "running", "dev setup running")
+    steps = setup_steps_seen(f)
+    expect("build-programs" not in steps, "dev setup still says build-programs: %s" % steps)
     with f.lock:
         kids = list(f.children)
     s = f.wait(lambda s: s["lez"]["ready"] and s["stack"]["phase"] == "running", "LEZ ready")
+    seen = setup_steps_seen(f)
+    expect(seen and in_order(seen, STEPS, seen[-1]), "dev setup steps: %s" % seen)
+    progs = s["lez"]["programs"]
+    expect(HEX64_RE.fullmatch(progs.get("attest_image", "")) and HEX64_RE.fullmatch(progs.get("consumer_image", ""))
+           and progs["attest_image"] != progs["consumer_image"], "image ids: %s" % progs)
     with f.lock:
         kids = list(f.children)
     expect(kids and kids[-1], "no children event with a pgid after start: %s" % kids)
@@ -311,6 +357,9 @@ def sc_default_flow(f):
     a = f.wait_agreement(aid, lambda a: a["stage"] == "attested" and a["package"]["verified"], "attested",
                          since=since)
     expect(a["pay"]["state"] == "sent" and a["pay"]["txid"], "pay state %s" % a["pay"])
+    # VR2-2: the real pilot's words (agreement.rs attested_detail).
+    expect(a["detail"] == "attested: 3 observers signed one statement; pre-checked here",
+           "attested detail %r" % a["detail"])
     expect(f.refused("pay", agreement_id=aid), "a second pay was accepted")
     expect(f.refused("lez_consume", agreement_id=aid), "consume before publish was accepted")
     p_since = f.count()
@@ -323,6 +372,9 @@ def sc_default_flow(f):
     pub = a["lez"]["publish"]
     expect(pub["shown_as"].startswith("accepted by LEZ") and pub["tx"] and pub["fee"] and not pub["can_send"],
            "publish step %s" % pub)
+    # VR2-2: the real pilot's words (wording.rs ACCEPTED, R3-D4).
+    expect(pub["shown_as"] == "accepted by LEZ (one sequencer on this computer), block %s" % pub["block"],
+           "publish shown_as %r" % pub["shown_as"])
     c_since = f.count()
     f.ok("lez_consume", agreement_id=aid)
     a = f.wait_agreement(aid, lambda a: a["lez"]["consume"]["stage"] == "consumed", "consumed", since=c_since)
@@ -557,10 +609,21 @@ def sc_mode_stagenet(f):
     s = f.wait(lambda s: True, "first state")
     expect(s["mode"] == "stagenet" and s["lez"]["deployment"] == "stagenet", "mode %s" % s["mode"])
     expect("address" not in s["stack"]["funder"], "funder address in state")
+    # 0.2.0: the install's own stagenet chain is not set up before the first start.
+    expect(s["lez"]["setup"]["phase"] == "not_started" and "about 4-5 minutes" in s["lez"]["setup"]["detail"],
+           "stagenet setup before the first start: %s" % s["lez"]["setup"])
     d = f.ok("funder_details")
     expect(ADDRESS_RE.fullmatch(d["address"]), "funder_details address shape")
+    expect(d["uri"] == "monero:" + d["address"] and d["qr"]["size"] == 33 and len(d["qr"]["rows"]) == 33,
+           "funder_details uri or qr: %s" % {k: d[k] for k in ("uri",)})
+    expect(d["network"] == "stagenet" and d["note"] == "stagenet coins only; they have no value"
+           and d["balance"] == s["stack"]["funder"]["unlocked_xmr"] and d["balance_atomic"].isdigit(),
+           "funder_details fields: %s" % {k: d[k] for k in ("network", "note", "balance", "balance_atomic")})
     f.ok("start")
-    f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "stagenet running")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "stagenet running")
+    seen = setup_steps_seen(f)
+    expect(len(seen) >= 3 and in_order(seen, STEPS, seen[-1]), "stagenet setup steps: %s" % seen)
+    expect(HEX64_RE.fullmatch(s["lez"]["programs"]["attest_image"]), "stagenet image ids")
     aid, since = create(f, "0.3")
     f.wait_agreement(aid, lambda a: a["stage"] in ("bootstrapped", "waiting_payment"), "payable", since=since)
     rev = f.ok("reveal_payment", agreement_id=aid)
@@ -582,6 +645,141 @@ def sc_mode_stagenet(f):
     dt = time.monotonic() - t
     expect(f.refused("funder_details"), "funder_details accepted in dev")
     return "stagenet at start; funder_details; reveal then pay refused; funder pay attested; control to dev in %.2f s" % dt
+
+
+def fake_constants():
+    """IMAGE_IDS, SHIPPED_PINS, NODES and new_certificate as the fake has them."""
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("xmr_pilot_fake_module", FAKE)
+    spec = importlib.util.spec_from_loader("xmr_pilot_fake_module", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def sh_words(text):
+    """The words a POSIX shell makes of `text` (quotes and escapes only)."""
+    import shlex
+    return shlex.split(text, posix=True)
+
+
+def sc_node_pin(f):
+    """R3-D3 and R3-D5: a stagenet node's new certificate is shown, refused
+    and pinned only after accept_node_pin; lez.admin in stagenet only."""
+    mod = fake_constants()
+    node = "monerodevs-1"
+    s = f.wait(lambda s: True, "first state")
+    expect(s["mode"] == "stagenet", "mode %s" % s["mode"])
+    admin = s["lez"].get("admin")
+    expect(isinstance(admin, dict) and set(admin) == {"prefix", "args"}, "stagenet lez.admin: %s" % admin)
+    plugin = os.path.join(f.root, "plugin")
+    words = sh_words(admin["prefix"])
+    expect(words == ["PATH=/usr/bin:/bin", os.path.join(plugin, "xmr-lez-admin")], "lez.admin prefix words: %s" % words)
+    words = sh_words(admin["args"])
+    expect(words == ["--deployment", "stagenet", "--root", os.path.join(f.data, "stagenet", "lez"),
+                     "--app-id", "xmr-attestation-pilot-alpha"], "lez.admin args words: %s" % words)
+    accepted = os.path.join(f.data, "stagenet", "node-pins-accepted.json")
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "error", "start failed", since=since)
+    with f.lock:
+        pins = list(f.pins)
+        notices = list(f.notices)
+    expect(len(pins) == 1, "node_pin_mismatch events: %s" % pins)
+    ev = pins[0]
+    got = mod.new_certificate(node)
+    expect(ev == {"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
+                  "host": "node.monerodevs.org:38089", "expected": mod.SHIPPED_PINS[node], "got": got},
+           "event: %s" % ev)
+    expect(any(n["level"] == "warning" and "Nothing was pinned" in n["text"] for n in notices), "no warning notice")
+    expect(s["stack"]["detail"].startswith("Start failed: The certificate of the stagenet node monerodevs-1"),
+           "detail: %s" % s["stack"]["detail"])
+    expect(s["lez"]["setup"]["phase"] == "not_started", "setup ran despite the mismatch: %s" % s["lez"]["setup"])
+    expect(not os.path.exists(accepted), "something was accepted without an answer")
+    # pins.rs parse_command and accept, strictly.
+    for fields, want in (({"node": node, "fingerprint": "ab" * 32}, "not the certificate shown"),
+                         ({"node": "kernal", "fingerprint": got}, "waiting"),
+                         ({"node": node, "fingerprint": got.upper()}, "fingerprint:"),
+                         ({"node": node, "fingerprint": got, "x": 1}, "takes no field"),
+                         ({"fingerprint": got}, "needs the field"),
+                         ({"node": "mainnet", "fingerprint": got}, "node:")):
+        e = f.refused("accept_node_pin", **fields)
+        expect(want in e, "accept_node_pin %s: %s" % (fields, e))
+    expect(not os.path.exists(accepted), "a refused answer was recorded")
+    r = f.ok("accept_node_pin", node=node, fingerprint=got)
+    expect(r == {"node": node, "fingerprint": got}, "accept reply: %s" % r)
+    expect("waiting" in f.refused("accept_node_pin", node=node, fingerprint=got), "answered twice")
+    with open(accepted) as fh:
+        expect(json.load(fh) == {node: got}, "accepted file")
+    expect(os.stat(accepted).st_mode & 0o777 == 0o600, "accepted file mode %o" % (os.stat(accepted).st_mode & 0o777))
+    # The next start pins it silently and runs.
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "stagenet running", since=since)
+    with f.lock:
+        expect(len(f.pins) == 1, "asked again after the answer")
+    progs = s["lez"]["programs"]
+    expect((progs["attest_image"], progs["consumer_image"]) == mod.IMAGE_IDS["stage-a"], "stagenet image ids %s" % progs)
+    since = f.count()
+    f.ok("stop")
+    f.wait(lambda s: s["stack"]["phase"] == "stopped", "stopped", since=since)
+    since = f.count()
+    f.ok("set_mode", mode="dev")
+    s = f.wait(lambda s: s["mode"] == "dev", "dev", since=since)
+    expect("admin" not in s["lez"], "dev sends lez.admin: %s" % s["lez"].get("admin"))
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "dev running", since=since)
+    progs = s["lez"]["programs"]
+    expect((progs["attest_image"], progs["consumer_image"]) == mod.IMAGE_IDS["development"], "dev image ids %s" % progs)
+    return "mismatch shown (event, warning, Start failed), 6 bad answers refused, the right one recorded 0600, next start silent; lez.admin %s" % json.dumps(admin)
+
+
+def sc_build_programs_alias(f):
+    """R3-D7: a saved step build-programs is read as install-programs."""
+    f.wait(lambda s: True, "first state")
+    f.shutdown()
+    path = os.path.join(f.data, "dev", "pilot-state.json")
+    with open(path) as fh:
+        saved = json.load(fh)
+    saved["lez"]["setup"] = {"phase": "failed", "step": "build-programs", "code_name": None, "detail": "x"}
+    with open(path, "w") as fh:
+        json.dump(saved, fh)
+    f.start()
+    s = f.wait(lambda s: True, "first state after the restart")
+    expect(s["lez"]["setup"]["step"] == "install-programs", "saved build-programs read as %s" % s["lez"]["setup"])
+    since = f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running", "running", since=since)
+    since = f.count()
+    f.ok("lez_setup")
+    s = f.wait(lambda s: s["lez"]["ready"], "set up from install-programs", since=since)
+    seen = setup_steps_seen(f)
+    expect("build-programs" not in seen and "install-programs" in seen, "steps: %s" % seen)
+    return "build-programs from saved data resumes as install-programs: %s" % seen[-4:]
+
+
+def sc_repo_agreement(f):
+    """The fake's image ids are expected_images.rs's and its shipped node
+    certificates pins.rs's (R3-D8, R3-D3), read from the checkout."""
+    f.wait(lambda s: True, "first state")
+    mod = fake_constants()
+    if not (os.path.isfile(EXPECTED_IMAGES_RS) and os.path.isfile(PINS_RS)):
+        return "skipped: not run from a checkout (no crates/ next to basecamp/)"
+    with open(EXPECTED_IMAGES_RS) as fh:
+        rs = fh.read()
+    found = {}
+    for policy, program, image in re.findall(
+            r'policy: "([a-z-]+)",\s*program: "([a-z_]+)",\s*image_id: "([0-9a-f]{64})"', rs):
+        found.setdefault(policy, {})[program] = image
+    want = {p: (v["xmr_attest"], v["xmr_consumer"]) for p, v in found.items()}
+    expect(want == mod.IMAGE_IDS, "IMAGE_IDS %s, expected_images.rs %s" % (mod.IMAGE_IDS, want))
+    with open(PINS_RS) as fh:
+        rs = fh.read()
+    pins = dict(re.findall(r'\("([a-z0-9-]+)", "([0-9a-f]{64})"\)', rs.split("pub const EXPECTED", 1)[1].split("];", 1)[0]))
+    expect(pins == mod.SHIPPED_PINS, "SHIPPED_PINS differ from pins.rs: %s" % pins)
+    return "4 image ids equal expected_images.rs; 5 shipped fingerprints equal pins.rs"
 
 
 def sc_knob_lez_runtime(f):
@@ -667,8 +865,12 @@ def sc_knob_ledger(f):
     expect(s["mode"] == "stagenet" and not s["lez"]["set"]["registered"], "stagenet not registered")
     f.ok("start")
     f.wait(lambda s: s["stack"]["phase"] == "running", "running")
+    # 0.2.0: not_registered stops the setup before register-set in both modes;
+    # lez_setup resumes there and is refused.
+    since = f.count()
     f.ok("lez_setup")
-    s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed", "lez_setup refused")
+    s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed" and s["lez"]["setup"]["code_name"],
+               "lez_setup refused", since=since)
     expect(s["lez"]["setup"]["code_name"] == "SetRegisteredElsewhere" and not s["lez"]["ready"],
            "setup %s" % s["lez"]["setup"])
     t = f.set_control({"XMR_FAKE_LEZ_LEDGER": "none"})
@@ -688,6 +890,74 @@ def sc_knob_ledger(f):
     f.wait(lambda s: s["lez"]["setup"]["code_name"] == "SetRegisteredElsewhere", "refused again by control",
            since=since)
     return "env elsewhere: SetRegisteredElsewhere; control none: registered (ledger before_send); control elsewhere: refused"
+
+
+def sc_knob_before_command(f):
+    """I03 B3: a knob written to the control file just before a command is in
+    force for that command (the fake reads the file before each command), so
+    a UI test's control() then click never races the 250 ms poll."""
+    f.wait(lambda s: True, "first state")
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running", "running")
+    for i in range(6):
+        f.set_control({"XMR_FAKE_LEZ": "ok"})
+        time.sleep(0.6)
+        since = f.count()
+        # The setup reset to before register-set and the refusal knob, both
+        # written right before the command.
+        f.set_control({"XMR_FAKE_LEZ": "not_registered", "XMR_FAKE_LEZ_LEDGER": "elsewhere"})
+        f.ok("lez_setup")
+        s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed" and s["lez"]["setup"]["code_name"],
+                   "refused (%d)" % i, since=since)
+        expect(s["lez"]["setup"]["code_name"] == "SetRegisteredElsewhere", "round %d: %s" % (i, s["lez"]["setup"]))
+        since = f.count()
+        f.set_control({"XMR_FAKE_LEZ": "not_registered", "XMR_FAKE_LEZ_LEDGER": "none"})
+        f.ok("lez_setup")  # at once: no sleep after the knob
+        s = f.wait(lambda s: s["lez"]["ready"] or (s["lez"]["setup"]["phase"] == "failed"
+                                                   and s["lez"]["setup"]["code_name"]),
+                   "an outcome (%d)" % i, since=since)
+        expect(s["lez"]["ready"], "round %d: the knob written before lez_setup was not seen: %s" % (i, s["lez"]["setup"]))
+    with open(f.command_log) as fh:
+        cmds = [json.loads(l)["cmd"] for l in fh]
+    expect(cmds.count("lez_setup") == 12, "command log: %s" % cmds)
+    return "6 of 6: knob then lez_setup at once, set up; command log %d lines" % len(cmds)
+
+
+def sc_node_pin_after_accept(f):
+    """I03 B1 (pins.rs recheck): after the user accepted a node's new
+    certificate, a later change asks with expected = that accepted pin."""
+    mod = fake_constants()
+    node = "kernal"
+    f.wait(lambda s: True, "first state")
+    since = f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "error", "first mismatch", since=since)
+    first = mod.new_certificate(node)
+    f.ok("accept_node_pin", node=node, fingerprint=first)
+    since = f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running", "running after the accept", since=since)
+    since = f.count()
+    f.ok("stop")
+    f.wait(lambda s: s["stack"]["phase"] == "stopped", "stopped", since=since)
+    f.set_control({"XMR_FAKE_NODE_PIN": node + ":2"})
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "error", "second mismatch", since=since)
+    with f.lock:
+        pins = list(f.pins)
+        notices = list(f.notices)
+    second = mod.new_certificate(node + " 2")
+    expect(len(pins) == 2, "node_pin_mismatch events: %s" % pins)
+    expect(pins[1] == {"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
+                       "host": "stagenet.xmr.kernal.eu:38089", "expected": first, "got": second},
+           "second event: %s" % pins[1])
+    expect(any("changed since it was pinned" in n["text"] for n in notices), "no recheck notice")
+    f.ok("accept_node_pin", node=node, fingerprint=second)
+    since = f.count()
+    f.ok("start")
+    f.wait(lambda s: s["stack"]["phase"] == "running", "running after the second accept", since=since)
+    return "second change asked against the accepted pin (expected %s…), then accepted" % first[:8]
 
 
 def sc_knob_funder(f):
@@ -777,6 +1047,7 @@ SCENARIOS = [
     ("children exit with a killed fake", sc_child_outlives_nothing, {}),
     ("XMR_FAKE_CHILD_STAYS", sc_child_stays, {"XMR_FAKE_CHILD_STAYS": "1"}),
     ("hello protocol 2, fake true, state shape", sc_hello_and_shape, {}),
+    ("--resources and --port-base: hello resources bundled", sc_resources, {"__args__": "resources"}),
     ("default flow to consumed; children; stop; shutdown", sc_default_flow, {}),
     ("amount 0.404", sc_404, {}),
     ("amount 0.503", sc_503, {}),
@@ -801,6 +1072,16 @@ SCENARIOS = [
                                              "XMR_FAKE_LEZ_LEDGER": "elsewhere"}),
     ("XMR_FAKE_FUNDER_ATOMIC", sc_knob_funder, {"XMR_FAKE_MODE": "stagenet",
                                                 "XMR_FAKE_FUNDER_ATOMIC": "5000000000000"}),
+    # Round 3 (U02).
+    ("XMR_FAKE_NODE_PIN: mismatch, accept_node_pin, start again; lez.admin; image ids", sc_node_pin,
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "monerodevs-1", "__args__": "resources"}),
+    ("a saved build-programs step reads as install-programs", sc_build_programs_alias, {}),
+    # Repair R4-1-U02 (I03 B3, B1).
+    ("a knob written just before a command is in force for it; command log", sc_knob_before_command,
+     {"XMR_FAKE_MODE": "stagenet", "__command_log__": True}),
+    ("XMR_FAKE_NODE_PIN=<node>:2 after an accept: expected is the accepted pin", sc_node_pin_after_accept,
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "kernal"}),
+    ("image ids and shipped certificates agree with the repository", sc_repo_agreement, {}),
 ] + [("XMR_FAKE_LEZ=%s from the environment" % v, make_env_knob_scenario(v), {"XMR_FAKE_LEZ": v})
      for v in ("ok", "down", "unknown", "setting_up", "setup_failed", "not_registered")]
 
@@ -808,13 +1089,22 @@ SCENARIOS = [
 def run_one(base, index, title, fn, env, results):
     root = os.path.join(base, "s%02d" % index)
     os.makedirs(root)
-    for d in ("data", "alpha", "home", "tmp", "cwd"):
+    for d in ("data", "alpha", "plugin", "home", "tmp", "cwd"):
         os.makedirs(os.path.join(root, d))
     before = snapshot(root)
     fake_dir_before = snapshot(HERE)
     f = None
     try:
-        f = Fake(root, env, name=title)
+        env = dict(env)
+        args = None
+        command_log = None
+        if env.pop("__command_log__", None):
+            command_log = os.path.join(root, "data", "commands.log")
+            env["XMR_FAKE_COMMAND_LOG"] = command_log
+        if env.pop("__args__", None) == "resources":
+            args = ["--resources", os.path.join(root, "plugin"), "--port-base", "19050"]
+        f = Fake(root, env, name=title, args=args)
+        f.command_log = command_log
         detail = fn(f)
         if f.proc.poll() is None:
             f.shutdown()

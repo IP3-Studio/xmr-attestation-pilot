@@ -117,8 +117,9 @@ impl AttestMsg {
 pub enum ConsumerMsg {
     /// 0. Any actor (never the root) to any C actor; reply `StateReply`.
     Read,
-    /// 1. Root, anyone, to `USED`.
-    Consume { statement: Vec<u8>, action_reference: [u8; 32] },
+    /// 1. Root, anyone, to `USED`. `attest_program` names P; C checks it
+    /// against `CFG.attest_program` at stage 1 (B1).
+    Consume { statement: Vec<u8>, action_reference: [u8; 32], attest_program: [u8; 32] },
     /// 2. `USED` to `ACT`.
     Complete {
         app_id: String,
@@ -129,7 +130,15 @@ pub enum ConsumerMsg {
         completed_at_lez_height: u64,
     },
     /// 3. Root, admin, to `CFG`. Carries no pause flag (design 4.6).
-    SetConfig { app_id: String, min_threshold: u8, max_amount_atomic: u64, allowed_sets: Vec<[u8; 32]> },
+    /// `attest_program` is stored by the first `SetConfig` for the app; a
+    /// later different value is C's `BadConfig` (B1).
+    SetConfig {
+        app_id: String,
+        min_threshold: u8,
+        max_amount_atomic: u64,
+        allowed_sets: Vec<[u8; 32]>,
+        attest_program: [u8; 32],
+    },
     /// 4. Root, admin, to `CFG`.
     SetPaused { app_id: String, paused: bool },
     /// 5. Root, admin, to `AGR`.
