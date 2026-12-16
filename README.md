@@ -239,6 +239,10 @@ XMR_LEZ_BIN_DIR=$TMPDIR/lez-standalone-d/target-prove/release \
 
 **What was left out or changed for publication.** The repository leaves out the deployments and their wallets, keys and secrets (`run/`), the Monero binaries (`tools/`), build output, internal working reports and the third-party sources above. Logs and evidence were scrubbed: user and host names and local paths were rewritten (`<repo>`, `$TMPDIR`, `user_1`), and the alpha's own Monero addresses were replaced with placeholders. The funder address used as a test input was replaced with a synthetic stagenet address made from public test keys, and both vector files were regenerated with it. Transaction ids and block heights of public stagenet transactions were kept. Some documents still name files that were left out, such as earlier build reports.
 
+## Acknowledgements
+
+Thanks to [spirobel](https://github.com/spirobel) for the recommendations on attesting Monero (XMR) payments.
+
 ## License
 
 Licensed under either of
