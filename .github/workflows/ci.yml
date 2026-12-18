@@ -458,17 +458,16 @@ jobs:
           # D20): warn above the largest measured size x 1.04, fail above
           # x 1.15, each rounded up to 5 MB. The per-platform pair is the
           # same as scripts/ci/check-static.sh's GATE_*; change both together.
-          # PLACEHOLDER until CI1 (outcome A, LEZ without RISC Zero's proving
-          # data): S-LEZ's darwin-arm64 build, .lgx 50,789,604 B and
-          # uncompressed 137,678,951 B, and for the merged file three
-          # platforms of that size (152.4 and 413.0 MB). CI1's sizes.json
-          # replaces them (CI2). v0.2.0: 135/150, 250/300, 400/450, 800/900.
+          # From CI1's run 50284256119 (afae6cf): the largest platform,
+          # linux-x86_64, .lgx 59,334,639 B and uncompressed 159,784,289 B;
+          # the merged file 166,565,302 B and uncompressed 448,126,649 B.
+          # v0.2.0: 135/150, 250/300, 400/450, 800/900.
           GATES = {
-              "basis": "placeholder: S-LEZ darwin-arm64 (until CI1)",
-              "platform_lgx": [55, 60],
-              "platform_uncompressed": [145, 160],
-              "merged_lgx": [160, 180],
-              "merged_uncompressed": [430, 475],
+              "basis": "CI1: run 50284256119 (afae6cf)",
+              "platform_lgx": [65, 70],
+              "platform_uncompressed": [170, 185],
+              "merged_lgx": [175, 195],
+              "merged_uncompressed": [470, 520],
           }
           fails, warns = [], []
           def gate(what, n, warn, fail):

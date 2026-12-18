@@ -459,13 +459,13 @@ else fail "/nix/store in load commands of:$store_refs"; fi
 # The rule (D20): warn above the largest measured size x 1.04, fail above
 # x 1.15, each rounded up to 5 MB (10^6 B). The same numbers are in ci.yml's
 # merge-check (GATES); change both together.
-# PLACEHOLDER until CI1 (outcome A, LEZ without RISC Zero's proving data):
-# S-LEZ's darwin-arm64 build, .lgx 50,789,604 B (warn 55, fail 60 MB) and
-# variant files 137,657,894 B (warn 145, fail 160 MB). CI1's three
-# platforms replace them (CI2). v0.2.0's gates were 135/150 and 250/300.
-GATE_LGX_WARN=55000000 GATE_LGX_FAIL=60000000
-GATE_VAR_WARN=145000000 GATE_VAR_FAIL=160000000
-GATE_BASIS="placeholder: S-LEZ darwin-arm64 (until CI1)"
+# From CI1's run 50284256119 (afae6cf), the largest platform linux-x86_64:
+# .lgx 59,334,639 B (warn 65, fail 70 MB) and uncompressed 159,784,289 B
+# (ci.yml's measure, all tar members; warn 170, fail 185 MB).
+# v0.2.0's gates were 135/150 and 250/300.
+GATE_LGX_WARN=65000000 GATE_LGX_FAIL=70000000
+GATE_VAR_WARN=170000000 GATE_VAR_FAIL=185000000
+GATE_BASIS="CI1: run 50284256119 (afae6cf), largest linux-x86_64 .lgx 59334639 B, uncompressed 159784289 B"
 lgx_bytes=$(wc -c < "$lgx_file" | tr -d ' ')
 var_bytes=$(awk -F'\t' '$1 == "f" { s += $3 } END { printf "%d", s }' "$work/variant.tsv")
 gate() { # name bytes warn fail
