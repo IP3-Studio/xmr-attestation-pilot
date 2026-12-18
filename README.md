@@ -24,7 +24,7 @@ Versions 0.2.0 and later install from inside Basecamp, and 0.2.1 is the current 
 
 **What you need**
 
-- Logos Basecamp **0.4.0** or **0.4.2**, the versions this release was tested with. In 0.4.2 the app loads, runs, and upgrades from 0.2.0 with its data kept; installing it through 0.4.2's own package manager has not been tested yet. Later versions have not been tested.
+- Logos Basecamp **0.4.0** or **0.4.2**, the versions this release was tested with. In 0.4.2 it installs and upgrades from the catalogue through Basecamp's own Applications screen, and an upgrade from 0.2.0 keeps its data. Later versions have not been tested.
 - macOS on an Apple chip, or 64-bit Linux (x86_64 or ARM64) with **glibc 2.39 or later**: Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 40 or newer. Not Windows, not Intel Macs, not older Linux releases.
 - **A download of about 167 MB.** Basecamp downloads the package for all three platforms in one file and gives up after 10 minutes, so you need a connection of about **2.3 Mbit/s** or faster. Installed, the app takes about 139 to 160 MB (138.5 MB on macOS; CI's and a local build are the same), and Basecamp needed about 0.7 GB of memory while it installed 0.2.0.
 - Free disk space for the local chains the app runs. Each mode's first start adds about 110 MB to `<data>` (see **Disk** below), so about 0.4-0.5 GB once both modes have run, and the chains then grow while the app runs.
