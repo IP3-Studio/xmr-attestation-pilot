@@ -38,9 +38,10 @@ NAME="xmr_attestation_alpha"
 PLATFORMS="darwin-arm64 linux-x86_64 linux-aarch64"
 GH="${GH:-gh}"
 
-# RC-SHA256SUMS of each tested release candidate, as recorded in
-# alpha/build-reports/phase-g-installable-2026-12-12/build/RC1.md (v0.2.0:
-# downloaded, rebuilt and attested 16 Dec 2026, then installed and run in LC1-LC3).
+# RC-SHA256SUMS of each tested release candidate, as recorded in the build
+# reports' RC1.md (v0.2.0: alpha/build-reports/phase-g-installable-2026-12-12,
+# downloaded, rebuilt and attested 16 Dec 2026; v0.2.1: alpha/build-reports/v0.2.1,
+# the same on 18 Dec 2026, all eight files). Each was then installed and run in LC1-LC3.
 recorded_sums() {
   case "$1" in
     v0.2.0) cat <<'EOF'
@@ -50,12 +51,24 @@ recorded_sums() {
 1ad9ac0c1e4ed2b4624f48a38ddd382efa16e161dd39f6904694e91ed1bfbab9  sizes.json
 EOF
       ;;
+    v0.2.1) cat <<'EOF'
+992a8875ed15f41b5eaf32e77435ee7c29bdda3545ead939bc17d1eaf5cdbdd9  xmr_attestation_alpha-darwin-arm64.lgx
+d16767be96fbe4573e3e43d92aebf8039c2fb89b7d1a71148f74a6af39ce39ae  xmr_attestation_alpha-linux-aarch64.lgx
+f52ce3b1966247bdf1c076dd177577a4c317bd9d98cc7f257d80ceb5a63d4f2d  xmr_attestation_alpha-linux-x86_64.lgx
+42c897db5d1e71ac10098196d5dce6ff1856ac0466d6c52b079efab598a10a2f  xmr_attestation_alpha-darwin-arm64.lgx.sha256
+361cb08ade75336350389f8f28e5d71b5b7d0aa27f6a3a23bcd4ad272a54359b  xmr_attestation_alpha-linux-aarch64.lgx.sha256
+cd1d28e264094804223c3c8375073bdfbe8fd04d2b6e0e6a42a62388a860702a  xmr_attestation_alpha-linux-x86_64.lgx.sha256
+a7e5f973405f9270b82abcfffe18f1be0ea0fb8e1a7b597b1f9c98247061297c  sizes.json
+43f1a2a16087c212c0a59607a02b4b4a9c44bb9fd5c9017625ef2d9afc4a0d8a  build-info.json
+EOF
+      ;;
     *) return 1 ;;
   esac
 }
 recorded_commit() {
   case "$1" in
     v0.2.0) echo ce268e6de9bb97503baaa98a38503136a77f361c ;;
+    v0.2.1) echo 344295d8c8aec09f28a4dd84885a74735f7097dc ;;
     *) return 1 ;;
   esac
 }
@@ -91,7 +104,7 @@ if [ -n "$SUMS_FILE" ]; then
   sums="$(cat "$SUMS_FILE")" || refuse "cannot read $SUMS_FILE"
 else
   sums="$(recorded_sums "$TAG")" \
-    || refuse "no RC-SHA256SUMS recorded for $TAG (this script knows v0.2.0). Check the tag, or pass --sums FILE with the sha256s recorded when $TAG was tested."
+    || refuse "no RC-SHA256SUMS recorded for $TAG (this script knows v0.2.0 and v0.2.1). Check the tag, or pass --sums FILE with the sha256s recorded when $TAG was tested."
 fi
 if [ -z "$COMMIT" ]; then
   COMMIT="$(recorded_commit "$TAG")" || refuse "no commit recorded for $TAG; pass --commit SHA"
@@ -109,10 +122,12 @@ for p in $PLATFORMS; do
 done
 recorded() { awk -v f="$1" '$2 == f || $2 == "*" f {print $1; exit}' <<< "$sums"; }
 # The assets the tested candidate had: the files in RC-SHA256SUMS, one .sha256
-# per .lgx, and build-info.json.
-expected="$sum_files"
-for p in $PLATFORMS; do expected="$expected ${NAME}-${p}.lgx.sha256"; done
-expected="$expected build-info.json"
+# per .lgx, and build-info.json, each once (RC-SHA256SUMS may list them too).
+expected=""
+add_expected() { case " $expected " in *" $1 "*) ;; *) expected="$expected $1" ;; esac; }
+for f in $sum_files; do add_expected "$f"; done
+for p in $PLATFORMS; do add_expected "${NAME}-${p}.lgx.sha256"; done
+add_expected build-info.json
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/check-candidate.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -166,7 +181,8 @@ done <<< "$assets"
 # ---- 2. download -----------------------------------------------------------------
 patterns=()
 for f in $expected; do patterns+=(--pattern "$f"); done
-say "Downloading the assets of $TAG (about 400 MB) into a temporary folder"
+mb="$(for f in $expected; do awk -v f="$f" '$2 == f {print $3}' <<< "$assets"; done | awk '{s += $1} END {printf "%d", (s + 500000) / 1000000}')"
+say "Downloading the assets of $TAG (about $mb MB) into a temporary folder"
 mkdir -p "$work/files"
 if ! "$GH" release download "$TAG" --repo "$REPO" --dir "$work/files" "${patterns[@]}" 2>"$work/download.err"; then
   bad "download failed: $(tr '\n' ' ' < "$work/download.err")"
