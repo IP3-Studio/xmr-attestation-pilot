@@ -1,0 +1,35 @@
+XMR attestation pilot 0.2.1, change 5 (design D15-A; S-LEZ, N2): a proving call
+returns an error instead of aborting.
+
+Applied by nix/lez.nix to the vendored crates.io crate risc0-zkvm 3.1.0 (LEZ
+3478211's Cargo.lock), with `patch -p1` inside the crate folder (crane's
+overrideVendorCargoPackage).
+
+LEZ's build has no proving kernels (RISC0_SKIP_BUILD_KERNELS=1 and
+nix/lez/prover_stubs.c, whose stubs abort) and, with the two
+risc0-circuit-recursion-*zkrs patches, no recursion programs. The `prove`
+feature stays on, because it is also what gives the in-process executor
+(ExecutorImpl, LocalProver as Executor) that sequencer_service and the
+wallet run guests with.
+
+get_prover_server is the one place every local proving path starts from
+(LocalProver::prove_with_ctx and ::compress, Session::prove, the API
+server). It now returns an error for a real prover. Dev mode
+(RISC0_DEV_MODE, fake receipts, no kernels) is left as it was.
+
+diff -u a/src/host/server/prove/mod.rs b/src/host/server/prove/mod.rs
+--- a/src/host/server/prove/mod.rs
++++ b/src/host/server/prove/mod.rs
+@@ -420,5 +420,11 @@
+         return Ok(Rc::new(DevModeProver::new()));
+     }
+ 
+-    Ok(Rc::new(ProverImpl::new(opts.clone())))
++    // XMR attestation pilot (nix/lez.nix): this build cannot prove. It has
++    // no proving kernels (RISC0_SKIP_BUILD_KERNELS, nix/lez/prover_stubs.c)
++    // and no recursion programs (the risc0-circuit-recursion-*zkrs patches),
++    // so every local proving call returns this error here instead of
++    // aborting in a kernel stub.
++    let _ = ProverImpl::new;
++    bail!("this LEZ build cannot prove: it has no RISC Zero proving kernels and no recursion programs (nix/lez.nix)")
+ }

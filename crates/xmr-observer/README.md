@@ -1,6 +1,6 @@
 # xmr-observer and xmr-coordinator (phase C)
 
-The observer service and the coordinator of the XMR attestation pilot alpha. The design is `../../spec/OBSERVER-v1-alpha.md` (revision 3); read its section 1 for what an observer trusts and section 2 for the alpha's security gaps. In the alpha, every observer and the coordinator run on one Mac as one user. That is not independent observation, and the 3-of-5 threshold does not protect against a compromise of that account.
+The observer service and the coordinator of the XMR attestation pilot alpha. The design is `../../spec/OBSERVER-v1-alpha.md` (revision 3, with revision 4's changes for the app's 0.2.1); read its section 1 for what an observer trusts and section 2 for the alpha's security gaps. In the alpha, every observer and the coordinator run on one Mac as one user. That is not independent observation, and the 3-of-5 threshold does not protect against a compromise of that account.
 
 ## Build and test
 
@@ -66,6 +66,7 @@ Then write `observer.json` in the data directory:
 Rules the loader enforces:
 
 - A daemon on any host other than 127.0.0.1 must use `https://` with a pinned certificate fingerprint. Record the fingerprint at setup with `xmr-observer tls-fingerprint HOST:PORT`, and check it out of band where you can. If a node restarts with a new self-signed certificate, its observers answer `DaemonUnreachable` until the fingerprint is updated.
+- Since 0.2.1, a daemon may instead be checked by its certificate authority: `{"url": "https://HOST:PORT", "tls_fingerprint": "", "tls_roots": "kernal"}` (or `"boldsuck"`), a root set compiled into `xmr-monero` (`crates/xmr-monero/src/roots/`). The client then checks the chain, the dates and the host name at every connection, and the observer pins its `monero-wallet-rpc` to the certificate it verified, re-pinning it when the node renews its certificate. `xmr-observer tls-verify HOST:PORT --roots kernal|boldsuck` prints one line, `{"valid":…,"fingerprint":…,"reason":…}`.
 - Stagenet needs a `cross_check_daemon` from a different operator than the main daemon.
 - `min_confirmations` is at least 10.
 - The tip-age check may be off (`"0"`) only on regtest.
@@ -83,6 +84,8 @@ The observer talks to its own `monero-wallet-rpc` only over TLS 1.3. The certifi
 
 The API (spec section 3) is served only over TLS 1.3, on 127.0.0.1 at `api_port`, with that certificate. Clients accept only the pinned certificate, and they complete the handshake, in which the observer proves it holds the certificate's key, before they send the token or any other request byte. So a process that takes the API port while the observer is down receives nothing: not the token, and not a bootstrap's view key. Inside TLS the API serves one request per connection. A POST needs a `Content-Length`; chunked bodies are refused. The whole request must arrive within 5 seconds, bodies are limited to 16 KiB, and at most 32 connections are open at once.
 
+Requests run one at a time. Since 0.2.1, `GET /v1/health` is answered at once from the last computed health while a request or a pre-scan runs, with `"busy": {"request", "since"}` and `"as_of"`, and also while that health is younger than `recheck_seconds` (at most 60 s); otherwise it is computed, and waited for at most 15 s on stagenet (5 s in dev). A health queued while another was computed gets that one, and a request that waits goes before the idle health tick. A queued request whose client has gone is skipped. Each request line in the log carries its time and duration (spec section 3).
+
 ## The coordinator
 
 `coordinator.json` holds:
@@ -92,7 +95,8 @@ The API (spec section 3) is served only over TLS 1.3, on 127.0.0.1 at `api_port`
 - `wallet_rpc_binary` and `wallet_rpc_port`;
 - `app_id`, `confirmations_required` and `not_after_lez_height`;
 - the same `deployment` block;
-- for each observer, `{observer_id, api_url, tls_fingerprint, token_file}`.
+- for each observer, `{observer_id, api_url, tls_fingerprint, token_file}`;
+- since 0.2.1, optionally `observer_timeout_seconds` (default 120): how long one request to one observer may take.
 
 ```json
 "observers": [
@@ -130,7 +134,7 @@ target/debug/xmr-coordinator attest --data DIR --agreement ID --wait 3600
 target/debug/xmr-coordinator show --data DIR --agreement ID
 ```
 
-`attest` writes `DIR/agreements/ID/attestation.json` once three observers have signed. That file is the input phase D's relayer will publish on LEZ. Its `observer_replies`, like the replies `attest` prints, are the observers' answers about that statement hash. After a reorg flips the deposit view back, an observer's answer about the other block is not listed.
+`attest` writes `DIR/agreements/ID/attestation.json` once three observers have signed. Since 0.2.1, `bootstrap`, `candidate` and `attest` ask the observers in parallel, `candidate` and `attest` ask only the observers that accepted the bootstrap, and `attest` returns as soon as three have signed, without waiting for the rest. `bootstrap --skip observer-N` and `show --skip observer-N` (repeatable) leave that observer out: the app skips, at bootstrap, an observer that refused a later pass, and at `show`, one whose last health said busy (`show` then reports it as `{"skipped": "busy"}`). That file is the input phase D's relayer will publish on LEZ. Its `observer_replies`, like the replies `attest` prints, are the observers' answers about that statement hash. After a reorg flips the deposit view back, an observer's answer about the other block is not listed.
 
 ## Files with secrets
 

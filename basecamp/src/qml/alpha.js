@@ -57,6 +57,28 @@ var APP_ID = "xmr-attestation-pilot-alpha"
 // absolute paths, shell-quoted).
 var MAX_ADMIN_TEXT = 4096
 
+// 0.2.1 (design 1.2-1.3): the stagenet nodes in xmr-pilot's NODES order, each
+// observer's (main, cross-check) node as layout.rs ASSIGN has them, and the
+// coordinator's and funder's preference orders (COORD_ORDER, FUNDER_ORDER).
+// node-tests/v021-view-tests.mjs checks them against layout.rs.
+var NODE_ORDER = ["monerodevs-1", "monerodevs-2", "monerodevs-3", "boldsuck", "kernal"]
+var NODE_ASSIGN = [["monerodevs-1", "boldsuck"], ["monerodevs-2", "kernal"], ["monerodevs-3", "boldsuck"],
+                   ["boldsuck", "monerodevs-1"], ["kernal", "monerodevs-2"]]
+var COORD_ORDER = ["kernal", "boldsuck", "monerodevs-1", "monerodevs-3", "monerodevs-2"]
+var FUNDER_ORDER = ["monerodevs-3", "boldsuck", "monerodevs-1", "kernal", "monerodevs-2"]
+// The stack starts when at least this many observers can run (layout.rs THRESHOLD).
+var THRESHOLD = 3
+// Why a CA node's certificate failed its check (shared_inputs TLS_VERIFY_CLI).
+var CA_REASONS = ["unknown_issuer", "not_valid_for_name", "expired"]
+// What a busy observer is doing (shared_inputs STATE).
+var BUSY_WHAT = ["attest", "candidate", "bootstrap", "close", "prescan"]
+// The sequencer's reason (design 5.3 D18; shared_inputs STATE, and draft 2's
+// binaries_changed).
+var SEQUENCER_REASONS = ["never_started", "older_version", "binaries_changed", "port_held", "not_ours",
+                         "other_chain", "unreadable"]
+// A health answered from the observer's cache older than this shows "(as of …)".
+var AS_OF_STALE_SECONDS = 120
+
 // ------------------------------------------------------------------ values
 
 function str(value) {
@@ -147,6 +169,7 @@ function emptyState() {
         override: false,
         overrides: [],
         node_pins: [],
+        nodes: null,
         port_base: 0,
         stack: { phase: "", detail: "", chain: null, auto_mine: false, funder: null, observers: [] },
         lez: null,
@@ -217,12 +240,16 @@ function parseLez(raw) {
         step = LEZ_STEP_ALIASES[step]
     var deployment = str(o.deployment)
     var ledger = str(set.ledger)
+    var reasonOf = str(o.sequencer_reason)
     // Anything the view does not know is treated as unknown: never as ok.
     if (sequencer !== "ok" && sequencer !== "down")
         sequencer = "unknown"
     return {
         deployment: deployment === "dev" || deployment === "stagenet" ? deployment : "",
         sequencer: sequencer,
+        // 0.2.1 (design 5.3 D18): why the sequencer is not ok; "" when the
+        // pilot says none or a reason the view does not know.
+        sequencer_reason: SEQUENCER_REASONS.indexOf(reasonOf) >= 0 ? reasonOf : "",
         started_here: bool(o.started_here),
         height: digits(o.height),
         block_interval: /^[0-9]+(?:\.[0-9]+)?(?:ms|s|m)$/.test(str(o.block_interval)) ? str(o.block_interval) : "",
@@ -238,7 +265,9 @@ function parseLez(raw) {
             relayer_balance: digits(accounts.relayer_balance)
         },
         setup: {
-            phase: ["not_started", "running", "done", "failed"].indexOf(phase) >= 0 ? phase : "not_started",
+            // 0.2.1 (design 5.2 D17): older_version, a chain an earlier
+            // version made, which this one does not set up or start.
+            phase: ["not_started", "running", "done", "failed", "older_version"].indexOf(phase) >= 0 ? phase : "not_started",
             step: LEZ_SETUP_STEPS.indexOf(step) >= 0 ? step : "",
             code_name: /^[A-Za-z0-9_]+$/.test(str(setup.code_name)) ? str(setup.code_name) : "",
             detail: lezText(setup.detail)
@@ -295,10 +324,30 @@ function parseAdmin(raw) {
     return { prefix: prefix, args: args }
 }
 
+// A stagenet node's name as the pilot writes it ("monerodevs-2"), or "".
+function nodeName(value) {
+    var s = str(value)
+    return /^[a-z0-9][a-z0-9-]{0,31}$/.test(s) ? s : ""
+}
+
+// A list of node names: each valid one once, at most five.
+function nodeNames(value) {
+    var out = []
+    list(value).forEach(function (v) {
+        var n = nodeName(v)
+        if (n.length > 0 && out.indexOf(n) < 0)
+            out.push(n)
+    })
+    return out.slice(0, 5)
+}
+
 // The node certificates the pilot showed and refused (R3-D3), as the backend
-// adds them to state ("node_pins"): [{ mode, node, host, expected, got }]. A
-// node name, its "host:port", and two certificate fingerprints (SHA-256 of
-// the DER, 64 lowercase hex; expected "" when the pilot had none). Anything
+// adds them to state ("node_pins"): [{ mode, node, host, expected, got,
+// reason }]. A node name, its "host:port", and two certificate fingerprints
+// (SHA-256 of the DER, 64 lowercase hex; expected "" when the pilot had
+// none). 0.2.1 (design 1.9): reason is why a CA node's certificate failed its
+// certificate authority's check, one of CA_REASONS, "other" for any other
+// text, or "" when the question carries none (a pinned node). Anything
 // malformed is dropped.
 function parseNodePins(raw) {
     return list(raw).map(function (r) {
@@ -308,12 +357,23 @@ function parseNodePins(raw) {
         var host = str(o.host)
         var expected = o.expected === null ? "" : str(o.expected)
         var got = str(o.got)
+        var why = str(o.reason)
         if ((mode !== "dev" && mode !== "stagenet") || !/^[a-z0-9][a-z0-9-]{0,31}$/.test(node)
                 || !/^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?:[0-9]{1,5}$/.test(host)
                 || !/^[0-9a-f]{64}$/.test(got) || (expected.length > 0 && !/^[0-9a-f]{64}$/.test(expected)))
             return null
-        return { mode: mode, node: node, host: host, expected: expected, got: got }
+        return { mode: mode, node: node, host: host, expected: expected, got: got,
+                 reason: CA_REASONS.indexOf(why) >= 0 ? why : (why.length > 0 ? "other" : "") }
     }).filter(function (p) { return p !== null }).slice(0, 16)
+}
+
+// 0.2.1 (shared_inputs STATE): what a busy observer does and since when, or
+// null. `since` is unix seconds, a number or a string of digits.
+function parseBusy(raw) {
+    var o = obj(raw)
+    if (!o || BUSY_WHAT.indexOf(str(o.what)) < 0)
+        return null
+    return { what: str(o.what), since: digits(o.since) }
 }
 
 function parseObserver(raw) {
@@ -327,8 +387,24 @@ function parseObserver(raw) {
         cross_check: str(o.cross_check),
         open: num(o.open),
         signed: num(o.signed),
-        suspect: suspect
+        suspect: suspect,
+        // 0.2.1 (design 1.2, 3.4): the nodes whose certificate this observer
+        // waits for; what it is busy with; when its health was computed (unix
+        // seconds as a string, "" when not known).
+        waiting_for: nodeNames(o.waiting_for),
+        busy: parseBusy(o.busy),
+        as_of: digits(o.as_of)
     }
+}
+
+// 0.2.1 (design 1.3 D2): the nodes the coordinator and the funder use at this
+// start, and the nodes that wait, or null. funder is "" when no node could
+// take it.
+function parseNodes(raw) {
+    var o = obj(raw)
+    if (!o)
+        return null
+    return { coordinator: nodeName(o.coordinator), funder: nodeName(o.funder), waiting: nodeNames(o.waiting) }
 }
 
 function parseAgreement(raw) {
@@ -420,6 +496,10 @@ function parseState(json) {
         }).slice(0, 12),
         // Added by the backend (R3-D3): certificates waiting for the user.
         node_pins: parseNodePins(raw.node_pins),
+        // 0.2.1 (design 1.3 D2): the coordinator's and funder's nodes, as
+        // stack.nodes (the fake pilot, F1) or a top-level nodes (shared_inputs
+        // STATE names no parent); the stack's wins.
+        nodes: parseNodes(obj(stack.nodes) ? stack.nodes : raw.nodes),
         port_base: num(raw.port_base),
         lez: parseLez(raw.lez),
         stack: {
@@ -1081,16 +1161,46 @@ function canReadLez(state) {
 
 // ------------------------------------------------- node certificates (R3-D3)
 
-// The certificate question to show: the newest waiting pin of the current
-// mode (the last; the bridge keeps one per mode, VR2-1), or null. An older
-// one is stale: the latest start of that mode no longer asks it.
-function nodePinQuestion(state) {
+// The certificate questions to show (0.2.1, design 1.7): every question of
+// the current mode, one per node (the bridge keeps one per mode and node; if
+// it held two for a node, the newer, later one counts), in NODE_ORDER, any
+// other node after them. Each is a card with its own Trust button and
+// confirmation.
+function nodePinQuestions(state) {
     var pins = list(state ? state.node_pins : null)
-    for (var i = pins.length - 1; i >= 0; --i) {
-        if (pins[i].mode === state.mode)
-            return pins[i]
+    var byNode = {}
+    var extra = []
+    pins.forEach(function (p) {
+        if (p.mode !== state.mode)
+            return
+        if (!byNode.hasOwnProperty(p.node) && NODE_ORDER.indexOf(p.node) < 0)
+            extra.push(p.node)
+        byNode[p.node] = p
+    })
+    return NODE_ORDER.concat(extra).filter(function (n) { return byNode.hasOwnProperty(n) })
+                     .map(function (n) { return byNode[n] })
+}
+
+// The key of a question (design 1.7: the confirmation key is per node): its
+// node and the certificate shown. A new certificate of the same node is a
+// new question, so a confirmation or an answer of the old one does not carry
+// over to it.
+function nodePinKey(pin) {
+    return pin ? pin.node + ":" + pin.got : ""
+}
+
+// The marks the view keeps per node ({ node: key }: a confirmation open, an
+// answer sent), without those whose question went or changed.
+function keepNodePinMarks(marks, questions) {
+    var keys = {}
+    list(questions).forEach(function (q) { keys[q.node] = nodePinKey(q) })
+    var kept = {}
+    var m = obj(marks) || {}
+    for (var node in m) {
+        if (m.hasOwnProperty(node) && keys.hasOwnProperty(node) && keys[node] === m[node])
+            kept[node] = m[node]
     }
-    return null
+    return kept
 }
 
 // A fingerprint in groups of four hex digits ("1490 7145 00eb …"), to read
@@ -1100,20 +1210,312 @@ function fingerprintGroups(hex) {
     return /^[0-9a-f]{64}$/.test(s) ? s.match(/.{4}/g).join(" ") : ""
 }
 
-// The question's text (R3-D3): the node, its host, that nothing was pinned,
-// and that this may be a routine renewal or an attack.
-function nodePinText(pin) {
-    return "The stagenet node " + pin.node + " (" + pin.host + ") showed a certificate that is not the one "
-        + "pinned for it, so the stack did not start and nothing was pinned. This may be a routine renewal of "
-        + "the node's certificate, or an attack: someone between this computer and the node showing their own "
-        + "certificate. Trust the new one only if you are sure of the network you are on."
+// The observers (1-5) whose main or cross-check node is `node` (layout.rs
+// ASSIGN).
+function nodeObservers(node) {
+    var out = []
+    for (var i = 0; i < NODE_ASSIGN.length; ++i) {
+        if (NODE_ASSIGN[i][0] === node || NODE_ASSIGN[i][1] === node)
+            out.push(i + 1)
+    }
+    return out
 }
 
-// The confirmation's text: what trusting it does.
+// The nodes that wait in the current mode, in NODE_ORDER: the pilot's
+// nodes.waiting, the nodes of the mode's questions and those its observers
+// wait for.
+function waitingNodes(state) {
+    var set = []
+    var add = function (n) { if (n.length > 0 && set.indexOf(n) < 0) set.push(n) }
+    if (state && state.nodes)
+        state.nodes.waiting.forEach(add)
+    nodePinQuestions(state).forEach(function (q) { add(q.node) })
+    list(state ? state.stack.observers : null).forEach(function (o) { list(o.waiting_for).forEach(add) })
+    return NODE_ORDER.filter(function (n) { return set.indexOf(n) >= 0 })
+        .concat(set.filter(function (n) { return NODE_ORDER.indexOf(n) < 0 }))
+}
+
+// The observers (1-5) that can run with `waiting` nodes waiting: both of
+// their nodes pass (design 1.2 D1).
+function runnableObservers(waiting) {
+    var w = list(waiting)
+    var out = []
+    for (var i = 0; i < NODE_ASSIGN.length; ++i) {
+        if (w.indexOf(NODE_ASSIGN[i][0]) < 0 && w.indexOf(NODE_ASSIGN[i][1]) < 0)
+            out.push(i + 1)
+    }
+    return out
+}
+
+// "a", "a and b", "a, b and c".
+function andList(items) {
+    var l = list(items)
+    if (l.length <= 1)
+        return l.join("")
+    return l.slice(0, -1).join(", ") + " and " + l[l.length - 1]
+}
+
+var NUMBER_WORDS = ["no", "one", "two", "three", "four", "five"]
+
+function numberWord(n) {
+    return n >= 0 && n < NUMBER_WORDS.length ? NUMBER_WORDS[n] : String(n)
+}
+
+// The host name of "host:port".
+function hostName(host) {
+    var s = str(host)
+    var i = s.lastIndexOf(":")
+    return i > 0 ? s.slice(0, i) : s
+}
+
+// The question's text (design 1.9, word for word): the node, its host, what
+// was wrong with its certificate, that nothing was pinned, the observers that
+// wait for it, whether the stack runs without them, and that this may be a
+// routine renewal or an attack. The stack-running form when at least
+// THRESHOLD observers can run with the mode's waiting nodes, else the
+// stack-stopped form. A CA node's question (one with a reason) says what its
+// certificate authority found.
+function nodePinText(pin, state) {
+    var first = "The stagenet node " + pin.node + " (" + pin.host + ") showed a certificate that "
+    if (pin.reason === "not_valid_for_name")
+        first += "its certificate authority does not vouch for (reason: not valid for " + hostName(pin.host) + ")."
+    else if (pin.reason === "expired")
+        first += "its certificate authority does not vouch for (reason: expired)."
+    else if (pin.reason === "unknown_issuer")
+        first += "its certificate authority does not vouch for (reason: unknown issuer)."
+    else if (pin.reason === "other")
+        first += "its certificate authority does not vouch for."
+    else
+        first += "is not the one pinned for it."
+    var users = nodeObservers(pin.node).map(function (i) { return "observer-" + i })
+    var second = users.length === 1
+        ? "Nothing was pinned, and the observer that uses this node (" + users[0] + ") waits."
+        : "Nothing was pinned, and the observers that use this node (" + andList(users) + ") wait."
+    var waiting = waitingNodes(state)
+    if (waiting.indexOf(pin.node) < 0)
+        waiting.push(pin.node)
+    var runnable = runnableObservers(waiting).length
+    var third
+    if (runnable < THRESHOLD)
+        third = "Fewer than three observers could run, so the stack did not start."
+    else if (state && (state.stack.phase === "running" || state.stack.phase === "starting"))
+        third = "The stack runs with the other " + numberWord(runnable) + ", which is enough to attest."
+    else
+        // Stopped since (not in design 1.9's two forms): what a start does.
+        third = "The stack can run with the other " + numberWord(runnable) + ", which is enough to attest."
+    return first + " " + second + " " + third + " This may be a routine renewal of the node's certificate, or an "
+        + "attack: someone between this computer and the node showing their own certificate. Trust the new one "
+        + "only if you are sure of the network you are on."
+}
+
+// The confirmation's text (design 1.9): what trusting it does.
 function nodePinConfirmText(pin) {
-    return "Trust the new certificate of " + pin.node + " (" + pin.host + ")? The app records it, and the next "
-        + "start pins it and uses the node with it. If it is an attacker's, whoever holds it can see and change "
-        + "what the observers that use this node read from it. Nothing is trusted until you confirm."
+    return "Trust the new certificate of " + pin.node + " (" + pin.host + ")? The app records it, and the observers "
+        + "that use this node start with it now (or at the next start). If it is an attacker's, whoever holds it "
+        + "can see and change what the observers that use this node read from it. Nothing is trusted until you "
+        + "confirm."
+}
+
+// The line under a question once its answer is sent.
+function nodePinSentText(state) {
+    return stackRunning(state)
+        ? "Sent. Waiting for the pilot to record it; the observers that wait for it then start."
+        : "Sent. Waiting for the pilot to record it; then start the stack again."
+}
+
+// ----------------------------------------------- coordinator, funder, observers
+
+// The nodes earlier in `order` than `chosen` that wait: why the pilot fell
+// back (design 1.3 D2).
+function passedOver(order, chosen, waiting) {
+    var i = order.indexOf(chosen)
+    if (i <= 0)
+        return []
+    return order.slice(0, i).filter(function (n) { return waiting.indexOf(n) >= 0 })
+}
+
+function isAre(nodes) {
+    return nodes.length === 1 ? " is waiting" : " are waiting"
+}
+
+// Stagenet (design 1.3 D2): "Coordinator on boldsuck (kernal is waiting) ·
+// funder on monerodevs-3"; "" without the pilot's nodes.
+function nodesLine(state) {
+    if (!state || state.mode !== "stagenet" || !state.nodes || state.nodes.coordinator.length === 0)
+        return ""
+    var waiting = waitingNodes(state)
+    var c = state.nodes.coordinator
+    var cOver = passedOver(COORD_ORDER, c, waiting)
+    var line = "Coordinator on " + c + (cOver.length > 0 ? " (" + andList(cOver) + isAre(cOver) + ")" : "")
+    var f = state.nodes.funder
+    if (f.length === 0)
+        return line + " · funder unavailable (no node can take it)"
+    var fOver = passedOver(FUNDER_ORDER, f, waiting)
+    return line + " · funder on " + f + (fOver.length > 0 ? " (" + andList(fOver) + isAre(fOver) + ")" : "")
+}
+
+// "waiting" (its nodes' certificates wait for an answer), "busy" (it answers
+// health from its cache while a request runs) or "".
+function observerState(o) {
+    var h = str(o ? o.health : "").trim()
+    if (list(o ? o.waiting_for : null).length > 0 || h === "waiting" || h.indexOf("waiting ") === 0
+            || h.indexOf("waiting:") === 0)
+        return "waiting"
+    if ((o && o.busy) || h === "busy" || h.indexOf("busy ") === 0)
+        return "busy"
+    return ""
+}
+
+// "Observers: 3 of 5 running · 2 waiting for an answer about monerodevs-2's
+// certificate" (design 1.7), while the stack runs; "" otherwise.
+function observerSummary(state) {
+    var obs = list(state ? state.stack.observers : null)
+    if (!state || !stackRunning(state) || obs.length === 0)
+        return ""
+    var waiting = []
+    var nodes = []
+    var running = 0
+    obs.forEach(function (o, i) {
+        if (observerState(o) === "waiting") {
+            waiting.push(i)
+            o.waiting_for.forEach(function (n) { if (nodes.indexOf(n) < 0) nodes.push(n) })
+        } else if (str(o.health).trim() !== "stopped") {
+            ++running
+        }
+    })
+    var line = "Observers: " + running + " of " + obs.length + " running"
+    if (waiting.length === 0)
+        return line
+    if (nodes.length === 0)
+        nodes = waitingNodes(state)
+    nodes = NODE_ORDER.filter(function (n) { return nodes.indexOf(n) >= 0 })
+        .concat(nodes.filter(function (n) { return NODE_ORDER.indexOf(n) < 0 }))
+    if (nodes.length === 0)
+        return line + " · " + waiting.length + " waiting"
+    return line + " · " + waiting.length + " waiting for an answer about "
+        + andList(nodes.map(function (n) { return n + "'s" })) + (nodes.length === 1 ? " certificate" : " certificates")
+}
+
+// "18:58": a unix time (seconds, digits) in this computer's local time; "".
+function clockTime(unix) {
+    var s = digits(unix)
+    if (s.length === 0 || s.length > 12)
+        return ""
+    var d = new Date(Number(s) * 1000)
+    var two = function (n) { return (n < 10 ? "0" : "") + n }
+    return two(d.getHours()) + ":" + two(d.getMinutes())
+}
+
+// Design 3.6: "busy checking the payment (since 18:58)".
+function busyWords(busy) {
+    var what = "busy"
+    switch (busy ? busy.what : "") {
+    case "attest":
+    case "candidate": what = "busy checking the payment"; break
+    case "bootstrap": what = "busy setting up an agreement"; break
+    case "close": what = "busy closing an agreement"; break
+    case "prescan": what = "busy pre-scanning a payment's wallet"; break
+    }
+    var since = clockTime(busy ? busy.since : "")
+    return since.length > 0 ? what + " (since " + since + ")" : what
+}
+
+// The observer's row in words: waiting (the pilot's words, design 1.6:
+// "waiting: the certificate of N changed"), busy (design 3.6) or the pilot's
+// friendly words; then "(as of 18:57)" when its health came from a cache
+// older than two minutes. `now` is unix seconds (0: not known).
+function observerWords(o, now) {
+    var words
+    var s = observerState(o)
+    if (s === "waiting") {
+        var f = str(o.friendly)
+        if (f.indexOf("waiting") === 0)
+            words = f
+        else if (o.waiting_for.length === 1)
+            words = "waiting: the certificate of " + o.waiting_for[0] + " changed"
+        else if (o.waiting_for.length > 1)
+            words = "waiting: the certificates of " + andList(o.waiting_for) + " changed"
+        else
+            words = "waiting"
+    } else if (s === "busy") {
+        words = o.busy ? busyWords(o.busy) : (str(o.friendly).length > 0 ? o.friendly : "busy")
+    } else {
+        words = str(o ? o.friendly : "").length > 0 ? o.friendly : friendlyReply(o ? o.health : "", 0, 10)
+    }
+    var asOf = digits(o ? o.as_of : "")
+    if (asOf.length > 0 && num(now) > 0 && num(now) - Number(asOf) > AS_OF_STALE_SECONDS)
+        words += " (as of " + clockTime(asOf) + ")"
+    return words
+}
+
+// The observer row's badge tone: "ok", "bad", "busy", "waiting" (neutral: it
+// waits for the user's answer, design 1.7) or "wait" (retrying).
+function observerTone(o) {
+    var s = observerState(o)
+    if (s === "waiting")
+        return "waiting"
+    if (s === "busy")
+        return "busy"
+    var t = healthTone(o ? o.health : "")
+    return t === "neutral" ? "wait" : t
+}
+
+// ------------------------------------------------------- the sequencer
+
+// The LEZ sequencer's line (design 5.3 D18): { text, tone }. Height and block
+// interval follow when known. "failed its identity check" only for the four
+// identity reasons.
+function sequencerLine(lez) {
+    if (!lez)
+        return { text: "", tone: "neutral" }
+    var words
+    var tone = "neutral"
+    if (lez.sequencer === "ok") {
+        words = "ok"
+        tone = "ok"
+    } else {
+        switch (lez.sequencer_reason) {
+        case "never_started": words = "not started yet"; break
+        case "older_version": words = "not started: this chain was made by an earlier version of the app"; tone = "warn"; break
+        case "binaries_changed": words = "not started: its programs are not the ones this chain was set up with"; tone = "warn"; break
+        case "port_held": words = "failed its identity check: another program holds its port"; tone = "bad"; break
+        case "not_ours": words = "failed its identity check: the process is not this app's sequencer"; tone = "bad"; break
+        case "other_chain": words = "failed its identity check: it serves a different chain"; tone = "bad"; break
+        case "unreadable": words = "failed its identity check: it could not be checked"; tone = "bad"; break
+        default:
+            // A pilot that gives no reason (0.2.0): stopped, or unknown.
+            if (lez.sequencer === "down") {
+                words = "stopped"
+            } else {
+                words = "unknown"
+                tone = "bad"
+            }
+        }
+    }
+    var parts = ["Sequencer: " + words]
+    if (lez.height.length > 0)
+        parts.push("height " + lez.height)
+    if (lez.block_interval.length > 0)
+        parts.push("a block every " + lez.block_interval)
+    return { text: parts.join(" · "), tone: tone }
+}
+
+// Design 5.2 D17: a chain an earlier version of the app made. { visible,
+// text, offerReset }: dev offers Start dev over beside the message; stagenet
+// has no button (the app does not delete stagenet chains).
+function olderChain(state) {
+    var lez = state ? state.lez : null
+    if (!lez || (lez.setup.phase !== "older_version" && lez.sequencer_reason !== "older_version"))
+        return { visible: false, text: "", offerReset: false }
+    var stagenet = lez.deployment === "stagenet" || (lez.deployment === "" && state.mode === "stagenet")
+    if (stagenet)
+        return { visible: true, offerReset: false,
+                 text: "This stagenet chain was made by an earlier version of the app. The app does not delete "
+                     + "stagenet chains, which hold keys and may hold coins; see the README, 'A stagenet chain from "
+                     + "an earlier version'." }
+    return { visible: true, offerReset: true,
+             text: "This Dev chain was made by an earlier version of the app. Press Start dev over to make a new "
+                 + "one (Dev holds test data only)." }
 }
 
 // "Pre-checked here" (the package) and "Accepted by LEZ" (the readback) are
@@ -1254,7 +1656,8 @@ var WAIT_PAYMENT = ["TxNotFound", "TxInPool"]
 var CANT_CHECK = ["DaemonUnreachable", "DaemonError", "DaemonUntrusted", "DaemonNotSynced", "StaleTip",
                   "DaemonBehind", "OutputLocked", "DepositBlockMismatch", "DepositViewMismatch",
                   "WalletSyncing", "WalletDaemonMismatch", "WalletUnavailable", "DaemonDisagreement",
-                  "CrossCheckUnavailable", "StorageError", "SigningFailed", "RandomnessUnavailable"]
+                  "AmountDisagreement", "CrossCheckUnavailable", "StorageError", "SigningFailed",
+                  "RandomnessUnavailable"]
 var MISMATCH = ["NotPaidToAgreement", "WrongAmount", "AmbiguousOutputs", "Coinbase", "NonZeroUnlockTime",
                 "OutputIndexOutOfRange", "RestoreHeightAboveDeposit", "DoubleSpendSeen"]
 var MISCONFIGURED = ["WrongNetwork", "WrongChain", "UnsupportedHardFork"]

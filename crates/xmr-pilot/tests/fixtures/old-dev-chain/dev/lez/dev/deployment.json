@@ -1,0 +1,30 @@
+{
+  "format": "xmr-lez-deployment/v1-alpha",
+  "name": "dev",
+  "kind": "dev",
+  "port": 18740,
+  "zone_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+  "policy": "development",
+  "app_id": "xmr-attestation-pilot-alpha",
+  "lez_commit": "fixture",
+  "block_interval": "2s",
+  "sequencer_home": "@DATA@/dev/lez/secrets/dev/sequencer",
+  "bin_dir": "/Users/user_1/alpha/run/lez/bin",
+  "binaries_sha256": {
+    "sequencer_service": "1111111111111111111111111111111111111111111111111111111111111111",
+    "wallet": "2222222222222222222222222222222222222222222222222222222222222222"
+  },
+  "admin": {
+    "account_id": "fixture-admin-account",
+    "initial_key": "none (fixture, no keys)"
+  },
+  "relayer": {
+    "account_id": "fixture-relayer-account",
+    "initial_key": "none (fixture, no keys)"
+  },
+  "app_dev": true,
+  "init": {
+    "complete": true,
+    "at": "2026-12-12T18:00:00Z"
+  }
+}

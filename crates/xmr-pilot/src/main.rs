@@ -222,6 +222,9 @@ enum Step {
     Skip,
     /// Write this reply.
     Reply(serde_json::Value),
+    /// Write this reply to an ok `accept_node_pin`, then let the waiting
+    /// observers of this node join (design D4, `Job::Join`).
+    Join(serde_json::Value, String),
     /// Run this request through the engine.
     Engine(protocol::AnyRequest),
     /// Reply to `shutdown` (this id), stop everything, exit.
@@ -242,7 +245,12 @@ fn step(input: Input) -> Step {
     }
     // X05 (RS L5): the answer to a shown node certificate mismatch.
     match pins::parse_command(&line) {
-        Some(Ok((id, node, fp))) => return Step::Reply(protocol::reply(&id, pins::accept(&node, &fp))),
+        Some(Ok((id, node, fp))) => {
+            let r = pins::accept(&node, &fp);
+            let ok = r.is_ok();
+            let reply = protocol::reply(&id, r);
+            return if ok { Step::Join(reply, node) } else { Step::Reply(reply) };
+        }
         Some(Err((id, e))) => return Step::Reply(protocol::reply_err(id.as_deref(), &e)),
         None => {}
     }
@@ -343,6 +351,10 @@ fn serve(args: ServeArgs) -> Result<(), String> {
         match step(next) {
             Step::Skip => {}
             Step::Reply(v) => out.line(&v),
+            Step::Join(v, node) => {
+                out.line(&v);
+                pilot.join(&node);
+            }
             // fix-pilot (review-pilot M4): a command that can wait on a tool
             // or an RPC (up to 20 or 60 s) replies from its own thread, so
             // `shutdown` and the end of stdin are read at once.
@@ -485,6 +497,30 @@ mod tests {
         }
         // Other commands still go to the protocol's parse.
         assert!(matches!(step(Input::Line(r#"{"id":"s","cmd":"status"}"#.into())), Step::Engine(_)));
+    }
+
+    /// 0.2.1 (design D4): an ok answer to a shown mismatch is replied to,
+    /// then the node's waiting observers join (`Step::Join`).
+    #[test]
+    fn an_ok_accept_node_pin_lets_the_waiting_observers_join() {
+        let _pins = pins::test_lock();
+        let dir = std::env::temp_dir().join(format!("xmr-p1b-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let md = Layout::new(dir.join("data"), dir.join("alpha")).mode(protocol::Mode::Stagenet);
+        std::fs::create_dir_all(&md.root).unwrap();
+        let got = [0x22; 32];
+        let seen = [("monerodevs-2".to_string(), pins::NodeSeen::Pinless { fingerprint: got })].into_iter().collect();
+        let mut recorded = std::collections::BTreeMap::new();
+        let _ = pins::check_nodes(&md, &mut recorded, &seen, &|_| {});
+        let line = format!(r#"{{"id":"j1","cmd":"accept_node_pin","node":"monerodevs-2","fingerprint":"{}"}}"#, "22".repeat(32));
+        match step(Input::Line(line)) {
+            Step::Join(v, node) => {
+                assert_eq!((v["id"].as_str(), v["ok"].as_bool(), node.as_str()), (Some("j1"), Some(true), "monerodevs-2"));
+            }
+            other => panic!("{other:?}"),
+        }
+        pins::clear_pending(protocol::Mode::Stagenet);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

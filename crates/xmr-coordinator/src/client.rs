@@ -24,11 +24,13 @@ use crate::config::{api_port, Endpoint};
 /// An agent for one observer: TLS 1.3 accepting only the certificate with
 /// SHA-256 `pin` ([`xmr_monero::tls::pinned_config`]); no idle connections,
 /// as the API serves one request per connection; and no redirects, so
-/// nothing but the configured endpoint is ever asked.
-pub fn observer_agent(pin: [u8; 32]) -> Result<ureq::Agent, String> {
+/// nothing but the configured endpoint is ever asked. `timeout` bounds the
+/// whole request, connection and reply included: `observer_timeout_seconds`
+/// of `coordinator.json` (0.2.1, design D12; 0.2.0 waited up to 900 s).
+pub fn observer_agent(pin: [u8; 32], timeout: Duration) -> Result<ureq::Agent, String> {
     Ok(ureq::AgentBuilder::new()
         .tls_config(xmr_monero::tls::pinned_config(pin)?)
-        .timeout(Duration::from_secs(900))
+        .timeout(timeout)
         .redirects(0)
         .max_idle_connections(0)
         .max_idle_connections_per_host(0)
@@ -37,11 +39,11 @@ pub fn observer_agent(pin: [u8; 32]) -> Result<ureq::Agent, String> {
 
 /// One request to an observer's API. Replies with an HTTP error status
 /// carry the observer's JSON reason too, so their body is returned as well.
-pub fn call_observer(e: &Endpoint, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+pub fn call_observer(e: &Endpoint, timeout: Duration, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
     if api_port(&e.api_url).is_none() {
         return Err(format!("{}: observer APIs are called only as https://127.0.0.1:PORT, over pinned TLS", e.api_url));
     }
-    let agent = observer_agent(e.tls_pin)?;
+    let agent = observer_agent(e.tls_pin, timeout)?;
     let token = fs::read_to_string(&e.token_file).map_err(|err| format!("{}: {err}", e.token_file.display()))?;
     let req = agent.request(method, &format!("{}{path}", e.api_url)).set("Authorization", &format!("Bearer {}", token.trim()));
     let resp = match body {
@@ -60,7 +62,8 @@ mod tests {
     //! The servers here stand in for an observer (a TLS 1.3 server with an
     //! rcgen ECDSA P-256 certificate, as `xmr-observer` makes) and for a
     //! process that took its port. The ignored tests bind ports of
-    //! 127.0.0.1:47960-47969, which sandboxes may forbid; run them with
+    //! 127.0.0.1:47960-47969 (or ten from `XMR_COORDINATOR_TEST_PORT_BASE`),
+    //! which sandboxes may forbid; run them with
     //! `cargo test -p xmr-coordinator -- --ignored`.
 
     use super::*;
@@ -79,6 +82,7 @@ mod tests {
     use serde_json::json;
     use xmr_monero::tls::fingerprint;
 
+    const T: Duration = Duration::from_secs(30);
     const TOKEN: &str = "70ce2b1f0d4c3a5e6b7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5";
     const VIEW_KEY: &str = "VIEW-KEY-SECRET";
 
@@ -136,14 +140,16 @@ mod tests {
         }
     }
 
-    /// A free port of this suite's range.
+    /// A free port of this suite's range: 127.0.0.1:47960-47969, or the ten
+    /// ports from `XMR_COORDINATOR_TEST_PORT_BASE` (a build task's block).
     fn listener() -> (TcpListener, u16) {
-        for port in 47960..=47969 {
+        let base: u16 = std::env::var("XMR_COORDINATOR_TEST_PORT_BASE").ok().and_then(|b| b.parse().ok()).unwrap_or(47960);
+        for port in base..=base + 9 {
             if let Ok(l) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
                 return (l, port);
             }
         }
-        panic!("no free port in 127.0.0.1:47960-47969");
+        panic!("no free port in 127.0.0.1:{base}-{}", base + 9);
     }
 
     fn accept(l: &TcpListener) -> TcpStream {
@@ -213,7 +219,7 @@ mod tests {
         let token = token_file("only-https");
         for url in ["http://127.0.0.1:1", "https://localhost:1", "https://127.0.0.1:1/", "https://127.0.0.1:1@observer.example:1"] {
             let e = Endpoint { api_url: url.into(), ..endpoint(1, [1; 32], token.clone()) };
-            let err = call_observer(&e, "POST", "/v1/agreements", Some(&bootstrap_body())).unwrap_err();
+            let err = call_observer(&e, T, "POST", "/v1/agreements", Some(&bootstrap_body())).unwrap_err();
             assert!(err.contains("called only as https://127.0.0.1:PORT"), "{url}: {err}");
         }
         let _ = fs::remove_file(token);
@@ -228,7 +234,7 @@ mod tests {
         let token = token_file("pinned");
         let (l, port) = listener();
         let server = tls_server(l, cfg.clone(), ok());
-        let reply = call_observer(&endpoint(port, pin, token.clone()), "POST", "/v1/agreements", Some(&bootstrap_body()));
+        let reply = call_observer(&endpoint(port, pin, token.clone()), T, "POST", "/v1/agreements", Some(&bootstrap_body()));
         assert_eq!(reply, Ok(json!({"status": "ok"})));
         let seen = server.join().expect("server");
         assert_eq!(seen.version, Some(rustls::ProtocolVersion::TLSv1_3));
@@ -236,7 +242,7 @@ mod tests {
         // An HTTP error status still returns the observer's JSON reason.
         let (l, port) = listener();
         let server = tls_server(l, cfg, http_reply("401 Unauthorized", r#"{"status":"rejected","reason":"Unauthorized"}"#));
-        let reply = call_observer(&endpoint(port, pin, token.clone()), "GET", "/v1/health", None);
+        let reply = call_observer(&endpoint(port, pin, token.clone()), T, "GET", "/v1/health", None);
         assert_eq!(reply, Ok(json!({"status": "rejected", "reason": "Unauthorized"})));
         server.join().expect("server");
         let _ = fs::remove_file(token);
@@ -258,7 +264,7 @@ mod tests {
         ] {
             let (l, port) = listener();
             let server = tls_server(l, cfg, ok());
-            let err = call_observer(&endpoint(port, fingerprint(&observer_cert), token.clone()), "POST", "/v1/agreements", Some(&bootstrap_body()))
+            let err = call_observer(&endpoint(port, fingerprint(&observer_cert), token.clone()), T, "POST", "/v1/agreements", Some(&bootstrap_body()))
                 .unwrap_err();
             assert!(err.contains(refusal), "{err}");
             let seen = server.join().expect("server");
@@ -284,7 +290,7 @@ mod tests {
             let _ = s.read_to_end(&mut got);
             got
         });
-        let reply = call_observer(&endpoint(port, fingerprint(&cert), token.clone()), "POST", "/v1/agreements", Some(&bootstrap_body()));
+        let reply = call_observer(&endpoint(port, fingerprint(&cert), token.clone()), T, "POST", "/v1/agreements", Some(&bootstrap_body()));
         assert!(reply.is_err(), "a plain HTTP answer was accepted: {reply:?}");
         let got = impostor.join().expect("impostor");
         assert_eq!(got.first(), Some(&0x16), "only a TLS handshake record may arrive");
@@ -317,12 +323,38 @@ mod tests {
             }
             connections
         });
-        let agent = observer_agent(pin).expect("agent");
+        let agent = observer_agent(pin, T).expect("agent");
         for _ in 0..2 {
             let v: Value = agent.get(&format!("https://127.0.0.1:{port}/v1/health")).call().expect("call").into_json().expect("json");
             assert_eq!(v, json!({}));
         }
         assert_eq!(server.join().expect("server"), 2, "one connection per request");
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47960-47969"]
+    fn a_silent_observer_times_out() {
+        // An observer that takes the request and never answers (busy, in
+        // 0.2.0 for up to 900 s): the request ends at the timeout given
+        // (`observer_timeout_seconds`, design D12).
+        let (cert, key) = identity();
+        let pin = fingerprint(&cert);
+        let cfg = server_config(cert, key);
+        let token = token_file("silent");
+        let (l, port) = listener();
+        let server = thread::spawn(move || {
+            let mut r = BufReader::new(StreamOwned::new(ServerConnection::new(cfg).expect("server"), accept(&l)));
+            let got = read_request(&mut r);
+            thread::sleep(Duration::from_secs(4));
+            got.map(|g| g.is_some())
+        });
+        let started = Instant::now();
+        let reply = call_observer(&endpoint(port, pin, token.clone()), Duration::from_secs(1), "POST", "/v1/agreements/ab/attest", Some(&json!({"statement": "00"})));
+        let took = started.elapsed();
+        assert!(reply.is_err(), "{reply:?}");
+        assert!(took >= Duration::from_millis(900) && took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(server.join().expect("server"), Ok(true), "the request was sent before the wait");
+        let _ = fs::remove_file(token);
     }
 
     #[test]
@@ -352,7 +384,7 @@ mod tests {
         let (l, port) = listener();
         let redirect = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/v1/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         let server = tls_server(l, server_config(cert, key), redirect);
-        let reply = call_observer(&endpoint(port, pin, token.clone()), "GET", "/v1/health", None);
+        let reply = call_observer(&endpoint(port, pin, token.clone()), T, "GET", "/v1/health", None);
         server.join().expect("server");
         stop.store(true, Ordering::SeqCst);
         assert!(!watcher.join().expect("watcher"), "the client followed the redirect");

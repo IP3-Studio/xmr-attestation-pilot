@@ -88,7 +88,7 @@ test("parseState keeps the contract's fields and survives anything else", () => 
   assert.equal(s.stack.funder.ok_to_pay, true);
   assert.deepEqual(plain(s.stack.observers[0]), {
     id: "observer-1", health: "ok", friendly: "ready", daemon_height: "130", cross_check: "", open: 1,
-    signed: 0, suspect: ["x"] });
+    signed: 0, suspect: ["x"], waiting_for: [], busy: null, as_of: "" });
   // Newest first; an agreement without an id is dropped; an unknown stage is
   // not trusted and a non-number count is 0.
   assert.deepEqual(plain(s.agreements.map((a) => a.agreement_id)), ["2".repeat(64), "1".repeat(64)]);
@@ -133,8 +133,10 @@ test("observer replies read as the contract's plain words", () => {
   assert.equal(f("retryable TxInPool"), "waiting for the payment to be mined");
   assert.equal(f("retryable Shallow"), "3 of 10 confirmations");
   for (const r of ["DaemonUnreachable", "WalletUnavailable", "CrossCheckUnavailable", "DepositViewMismatch",
-                   "DaemonDisagreement", "StaleTip"])
+                   "DaemonDisagreement", "AmountDisagreement", "StaleTip"])
     assert.equal(f(`retryable ${r}`), "can't check right now (retrying)", r);
+  // 0.2.1 (VR V6): the nodes read a different amount; retryable, amber.
+  assert.equal(alpha.replyTone("retryable AmountDisagreement"), "wait");
   assert.equal(f("unreachable connection refused"), "can't check right now (retrying)");
   for (const r of ["NotPaidToAgreement", "WrongAmount", "AmbiguousOutputs", "Coinbase", "NonZeroUnlockTime",
                    "OutputIndexOutOfRange", "RestoreHeightAboveDeposit", "DoubleSpendSeen"])

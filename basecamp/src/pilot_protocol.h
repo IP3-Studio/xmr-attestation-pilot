@@ -148,6 +148,11 @@ bool isMineCount(int blocks);                    // 1..100
 // SHA-256 of the DER, as accept_node_pin takes it).
 bool isNodeName(const QString& node);
 bool isFingerprint(const QString& fingerprint);
+// 0.2.1 (design D24): a hello's package_version, platform or resources
+// ("0.2.1", "darwin-arm64", "linux-x86_64", "bundled"): 1 to 32 of
+// [0-9a-z._-]. The "_" is not in D24's list, but the Linux platforms carry
+// it (protocol.rs PLATFORM).
+bool isHelloWord(const QString& word);
 
 // A node certificate the pilot showed and refused (R3-D3): the
 // node_pin_mismatch event of pins.rs, {"event":"node_pin_mismatch","mode":…,
@@ -175,6 +180,12 @@ struct PilotLine {
     int protocol = 0;      // Hello
     QString version;       // Hello
     bool fake = false;     // Hello: "fake": true (the fake pilot)
+    // Hello (0.2.1, design D24): what the pilot says of its package, each
+    // optional. A value that is not isHelloWord, or is missing, is "?": it
+    // only reaches the log, where a bad value must not land as such.
+    QString packageVersion = QStringLiteral("?");
+    QString platform = QStringLiteral("?");
+    QString resources = QStringLiteral("?");
     QList<qint64> pgids;   // Children: each > 1, at most kMaxChildGroups, no duplicates
     QJsonObject state;     // State
     QString level;         // Notice: info, warning or error

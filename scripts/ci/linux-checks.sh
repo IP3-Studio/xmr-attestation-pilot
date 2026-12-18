@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Linux checks of the installable app (phase G design T7; review-feasibility
-# M1 and L4; review-security M3 and M4). CI only: it needs Linux, docker,
+# M1 and L4; review-security M3 and M4). CI only: it needs Linux, docker, curl,
 # passwordless sudo, nix and python3 (a GitHub ubuntu-24.04 runner).
 #
 #   scripts/ci/linux-checks.sh --lgx FILE --variant NAME
 #       [--port-base B] [--work DIR] [--only LIST] [--e2e-apt PKGS|auto]
 #
 # In order (each prints PASS/FAIL lines; the script exits 1 if any failed):
-#   install    the variant installed with Linux lgpm (logos-package-manager
-#              88fd48e, Basecamp 0.4.0's pin) into a scratch folder; every
-#              file keeps its .lgx mode (owner-write added, catalogue F18)
+#   install    the variant installed with the Linux lgpm that each Basecamp
+#              release in lgpm_pins pins (0.4.0 and 0.4.2; 0.2.1 B42a) into a
+#              scratch folder; every file keeps its .lgx mode (owner-write
+#              added, catalogue F18). Also: each release's flake.lock, read
+#              at its tag's commit, names that lgpm; each lgpm refuses the
+#              unsigned .lgx under --require-signatures with an empty
+#              keyring; two different lgpm revisions install the same files
 #   versions   each of the nine programs runs --version in ubuntu:24.04,
 #              debian:13 and fedora:latest (the glibc 2.39 floor, RF M1,
 #              R5-D1: ubuntu:24.04's glibc is the floor itself)
@@ -40,9 +44,18 @@ lgx="" variant="" only="install,versions,e2e,squatter,orphans"
 base="${E2E_PORT_BASE:-19800}"
 work="${RUNNER_TEMP:-/tmp}/linux-checks"
 e2e_apt="auto"
-# Basecamp 0.4.0 (4ae39f3) flake.lock, root input logos-package-manager
-# (narHash sha256-sCKymsV9ytrJ33lly24OpO3vwY6lQkE0hccKdaTZ5QY=).
-lgpm_rev=88fd48e985fb566b2dfd50b1a5b69b3264a7125e
+# The lgpm of each Basecamp release the app is tested on: the root input
+# logos-package-manager of logos-basecamp's flake.lock at the release tag's
+# commit (tags 0.4.0 = 4ae39f3, 0.4.2 = 12e3506, read 18 Dec 2026). One line
+# each: release, tag commit, lgpm rev, lgpm narHash. lgpm is built from the
+# rev with the narHash in the flake ref, so neither a branch nor a moved tag
+# can change it. 0.4.2 moved package-manager-ui, the downloader module and
+# installer-common, not lgpm: both lines name 88fd48e, so one build and one
+# install cover both (a release that pins another lgpm gets its own).
+lgpm_pins="
+0.4.0 4ae39f36da61b9b0dda3d0ac3aecaf1eba73f40c 88fd48e985fb566b2dfd50b1a5b69b3264a7125e sha256-sCKymsV9ytrJ33lly24OpO3vwY6lQkE0hccKdaTZ5QY=
+0.4.2 12e35064e0342d8be94341efe8768a4fcddb9f19 88fd48e985fb566b2dfd50b1a5b69b3264a7125e sha256-sCKymsV9ytrJ33lly24OpO3vwY6lQkE0hccKdaTZ5QY=
+"
 programs="xmr-pilot xmr-observer xmr-coordinator xmr-lez-relayer xmr-lez-admin sequencer_service wallet monerod monero-wallet-rpc"
 images="ubuntu:24.04 debian:13 fedora:latest"
 
@@ -118,29 +131,87 @@ listeners() { ss -Htln 2>/dev/null | awk -v lo="$base" -v hi="$((base + 99))" \
 
 # ------------------------------------------------------------------ install
 if want install; then
-  section "install: Linux lgpm $lgpm_rev into $inst"
-  rm -rf "$inst"; mkdir -p "$inst/plugins" "$inst/modules"
-  if nix build --no-write-lock-file -o "$work/lgpm" "github:logos-co/logos-package-manager/$lgpm_rev#cli-portable" \
-       > "$logs/lgpm-build.log" 2>&1; then
-    "$work/lgpm/bin/lgpm" --version || true
-    if "$work/lgpm/bin/lgpm" --ui-plugins-dir "$inst/plugins" --modules-dir "$inst/modules" --allow-unsigned \
-         install --file "$lgx" 2>&1 | tee "$logs/lgpm-install.log"; then
-      if [ -x "$plugin/xmr-pilot" ]; then
-        pass "install: lgpm installed the $variant variant into $plugin"
-        if python3 -I "$here/linux/checks.py" modes "$lgx" "$variant" "$plugin" > "$logs/modes.log" 2>&1; then
-          tail -1 "$logs/modes.log"; pass "install: modes kept"
+  section "install: the lgpm of each Basecamp release in lgpm_pins"
+  # Each release's flake.lock, at its tag's commit (an immutable URL), names
+  # the lgpm on its line.
+  mkdir -p "$work/pins"
+  while read -r bc commit rev nar; do
+    [ -n "$bc" ] || continue
+    lock="$work/pins/basecamp-$bc-flake.lock"
+    url="https://raw.githubusercontent.com/logos-co/logos-basecamp/$commit/flake.lock"
+    rc=0
+    curl -fsSL --retry 3 -o "$lock" "$url" > "$logs/pin-$bc.log" 2>&1 || rc=$?
+    if [ "$rc" != 0 ]; then
+      tail -3 "$logs/pin-$bc.log"; fail "install: pin of Basecamp $bc: curl $url: exit $rc"
+    elif python3 -I "$here/linux/checks.py" pin "$lock" --basecamp "$bc" --commit "$commit" --rev "$rev" --nar "$nar" \
+           >> "$logs/pin-$bc.log" 2>&1; then
+      grep '^PASS' "$logs/pin-$bc.log"; pass "install: pin of Basecamp $bc"
+    else
+      grep '^FAIL' "$logs/pin-$bc.log" | head -5; fail "install: pin of Basecamp $bc"
+    fi
+  done <<< "$lgpm_pins"
+
+  # One build and one install per distinct lgpm (rev and narHash). The first
+  # installs into $inst, which the later checks run; any other into its own
+  # folder, compared with the first.
+  first="" n=0
+  # shellcheck disable=SC2013 # one word per distinct lgpm (rev@narHash); a
+  # for loop keeps stdin away from nix and lgpm
+  for rn in $(awk 'NF == 4 && !seen[$3 " " $4]++ { print $3 "@" $4 }' <<< "$lgpm_pins"); do
+    rev=${rn%%@*} nar=${rn#*@} n=$((n + 1))
+    short=${rev:0:7} id=$n-${rev:0:7}
+    bcs=$(awk -v r="$rev" -v h="$nar" 'NF == 4 && $3 == r && $4 == h { printf "%s%s", s, $1; s = ", " }' <<< "$lgpm_pins")
+    what="lgpm $short (Basecamp $bcs)"
+    if [ -z "$first" ]; then dir=$inst; else dir="$work/install-lgpm-$id"; fi
+    lg="$work/lgpm-$id"
+    rm -rf "$dir"; mkdir -p "$dir/plugins" "$dir/modules"
+    echo "-- $what: github:logos-co/logos-package-manager/$rev?narHash=$nar#cli-portable into $dir"
+    if ! nix build --no-write-lock-file -o "$lg" "github:logos-co/logos-package-manager/$rev?narHash=$nar#cli-portable" \
+         > "$logs/lgpm-$id-build.log" 2>&1; then
+      tail -20 "$logs/lgpm-$id-build.log"; fail "install: nix build of $what"
+      continue
+    fi
+    "$lg/bin/lgpm" --version || true
+    if "$lg/bin/lgpm" --ui-plugins-dir "$dir/plugins" --modules-dir "$dir/modules" --allow-unsigned \
+         install --file "$lgx" 2>&1 | tee "$logs/lgpm-$id-install.log"; then
+      if [ -x "$dir/plugins/xmr_attestation_alpha/xmr-pilot" ]; then
+        pass "install: $what installed the $variant variant into $dir/plugins/xmr_attestation_alpha"
+        if python3 -I "$here/linux/checks.py" modes "$lgx" "$variant" "$dir/plugins/xmr_attestation_alpha" \
+             > "$logs/lgpm-$id-modes.log" 2>&1; then
+          tail -1 "$logs/lgpm-$id-modes.log"; pass "install: $what: modes kept"
         else
-          grep '^FAIL' "$logs/modes.log" | head -20; fail "install: modes kept"
+          grep '^FAIL' "$logs/lgpm-$id-modes.log" | head -20; fail "install: $what: modes kept"
         fi
       else
-        fail "install: no executable xmr-pilot in $plugin"
+        fail "install: $what: no executable xmr-pilot in $dir/plugins/xmr_attestation_alpha"
       fi
     else
-      fail "install: lgpm install"
+      fail "install: $what: lgpm install"
     fi
-  else
-    tail -20 "$logs/lgpm-build.log"; fail "install: nix build of lgpm $lgpm_rev"
-  fi
+    # Signatures, the same way for every lgpm: with an empty keyring,
+    # --require-signatures refuses the unsigned CI .lgx and installs nothing.
+    rq="$work/require-signatures-$id"
+    rm -rf "$rq"; mkdir -p "$rq/plugins" "$rq/modules" "$rq/keyring"
+    rc=0
+    "$lg/bin/lgpm" --ui-plugins-dir "$rq/plugins" --modules-dir "$rq/modules" --keyring "$rq/keyring" \
+      --require-signatures install --file "$lgx" > "$logs/lgpm-$id-require-signatures.log" 2>&1 || rc=$?
+    tail -3 "$logs/lgpm-$id-require-signatures.log"
+    got=$(find "$rq/plugins" "$rq/modules" -mindepth 1 | wc -l | tr -d ' ')
+    if [ "$rc" != 0 ] && [ "$got" = 0 ]; then
+      pass "install: $what refuses the unsigned .lgx under --require-signatures (exit $rc, nothing installed)"
+    else
+      fail "install: $what under --require-signatures: exit $rc, $got entries installed"
+    fi
+    rm -rf "$rq"
+    if [ -z "$first" ]; then
+      first=$dir
+    elif python3 -I "$here/linux/checks.py" same-tree "$first" "$dir" > "$logs/lgpm-$id-same-tree.log" 2>&1; then
+      tail -1 "$logs/lgpm-$id-same-tree.log"; pass "install: $what installed the same files as the first lgpm"
+    else
+      grep '^FAIL' "$logs/lgpm-$id-same-tree.log" | head -20; fail "install: $what installed other files than the first lgpm"
+    fi
+  done
+  if [ "$n" = 1 ]; then echo "NOTE install: every release in lgpm_pins pins the same lgpm: one install, nothing to compare"; fi
 fi
 
 # The folder the later checks run: the installed one, else the extracted

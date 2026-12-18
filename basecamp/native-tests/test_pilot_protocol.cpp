@@ -466,14 +466,18 @@ private Q_SLOTS:
     // ------------------------------------------------------- line parsing
     void parseHello()
     {
-        PilotLine l = parsePilotLine(R"({"event":"hello","protocol":2,"version":"0.2.0","fake":true})");
+        PilotLine l = parsePilotLine(R"({"event":"hello","protocol":2,"version":"0.2.1","fake":true})");
         QCOMPARE(l.kind, PilotLine::Kind::Hello);
         QCOMPARE(l.protocol, 2);
-        QCOMPARE(l.version, QStringLiteral("0.2.0"));
+        QCOMPARE(l.version, QStringLiteral("0.2.1"));
         QVERIFY(l.fake);
-        l = parsePilotLine(R"({"event":"hello","protocol":2,"version":"0.2.0"})");
+        l = parsePilotLine(R"({"event":"hello","protocol":2,"version":"0.2.1"})");
         QCOMPARE(l.kind, PilotLine::Kind::Hello);
         QVERIFY(!l.fake);
+        // 0.2.1 (D24): without the package's three words, each is "?".
+        QCOMPARE(l.packageVersion, QStringLiteral("?"));
+        QCOMPARE(l.platform, QStringLiteral("?"));
+        QCOMPARE(l.resources, QStringLiteral("?"));
         for (const char* notTrue : { R"("true")", "1", "null", "false", "{}" }) {
             l = parsePilotLine(QByteArray(R"({"event":"hello","protocol":2,"fake":)") + notTrue + "}");
             QCOMPARE(l.kind, PilotLine::Kind::Hello);
@@ -492,6 +496,59 @@ private Q_SLOTS:
         l = parsePilotLine(json({ { "event", "hello" }, { "protocol", 2 }, { "version", QString(200, 'v') } }));
         QCOMPARE(l.kind, PilotLine::Kind::Hello);
         QCOMPARE(l.version.size(), 64);
+    }
+
+    // 0.2.1 (design D24): the hello's package_version, platform and
+    // resources, each kept only when it is 1 to 32 of [0-9a-z._-], else "?".
+    // A bad or missing one never makes the hello invalid.
+    void parseHelloPackageWords()
+    {
+        PilotLine l = parsePilotLine(R"({"event":"hello","protocol":2,"version":"0.2.1","fake":false,)"
+                                     R"("package_version":"0.2.1","platform":"darwin-arm64","resources":"bundled"})");
+        QCOMPARE(l.kind, PilotLine::Kind::Hello);
+        QCOMPARE(l.packageVersion, QStringLiteral("0.2.1"));
+        QCOMPARE(l.platform, QStringLiteral("darwin-arm64"));
+        QCOMPARE(l.resources, QStringLiteral("bundled"));
+        // Every platform the package names (protocol.rs PLATFORM), and the
+        // other resources value.
+        for (const char* platform : { "darwin-arm64", "darwin-x86_64", "linux-x86_64", "linux-aarch64", "unknown" }) {
+            l = parsePilotLine(json({ { "event", "hello" }, { "protocol", 2 }, { "platform", platform } }));
+            QCOMPARE(l.kind, PilotLine::Kind::Hello);
+            QCOMPARE(l.platform, QString::fromLatin1(platform));
+        }
+        l = parsePilotLine(json({ { "event", "hello" }, { "protocol", 2 }, { "resources", "override" },
+                                  { "package_version", "0.2.1-rc.1" } }));
+        QCOMPARE(l.resources, QStringLiteral("override"));
+        QCOMPARE(l.packageVersion, QStringLiteral("0.2.1-rc.1"));
+        QCOMPARE(l.platform, QStringLiteral("?"));
+        // Bad values: "?" each, the hello still a hello.
+        const QList<QJsonValue> bad { QJsonValue(QString()), QJsonValue("0.2.1 "), QJsonValue("Darwin-arm64"),
+                                      QJsonValue("/Users/someone/bin"), QJsonValue("a\nb"), QJsonValue("0.2.1\n"),
+                                      QJsonValue("bundled;rm"), QJsonValue("%1"), QJsonValue(QString(33, 'a')),
+                                      QJsonValue(QString::fromUtf8("b\u00fcndled")), QJsonValue(2), QJsonValue(true),
+                                      QJsonValue(QJsonValue::Null), QJsonValue(QJsonArray { "bundled" }),
+                                      QJsonValue(QJsonObject { { "v", "bundled" } }) };
+        for (const QJsonValue& value : bad) {
+            for (const char* key : { "package_version", "platform", "resources" }) {
+                l = parsePilotLine(json({ { "event", "hello" }, { "protocol", 2 }, { "version", "0.2.1" },
+                                          { "package_version", "0.2.1" }, { "platform", "darwin-arm64" },
+                                          { "resources", "bundled" }, { key, value } }));
+                const QString what = QString::fromLatin1(key) + " = " + QString::fromUtf8(QJsonDocument(QJsonArray { value }).toJson(QJsonDocument::Compact));
+                QVERIFY2(l.kind == PilotLine::Kind::Hello, qPrintable(what));
+                QCOMPARE(l.protocol, 2);
+                const QString seen = QLatin1String(key) == QLatin1String("package_version") ? l.packageVersion
+                    : QLatin1String(key) == QLatin1String("platform")                       ? l.platform
+                                                                                            : l.resources;
+                QVERIFY2(seen == QStringLiteral("?"), qPrintable(what + " gave " + seen));
+            }
+        }
+        // 32 characters is the longest kept.
+        l = parsePilotLine(json({ { "event", "hello" }, { "protocol", 2 }, { "package_version", QString(32, '9') } }));
+        QCOMPARE(l.packageVersion, QString(32, '9'));
+        QVERIFY(isHelloWord("linux-x86_64"));
+        QVERIFY(!isHelloWord(QString()));
+        QVERIFY(!isHelloWord("A"));
+        QVERIFY(!isHelloWord(QString(33, 'a')));
     }
 
     void parseChildren()
@@ -575,6 +632,9 @@ private Q_SLOTS:
             { "host", "xmr-lux.boldsuck.org" }, { "host", "https://x:1" }, { "host", "x:0" }, { "host", "x:70000" },
             { "host", "/Users/alice:1" }, { "expected", QString(64, 'A') }, { "expected", "ab" }, { "expected", 7 },
             { "got", QString(63, 'a') }, { "got", QString(64, 'g') }, { "got", QJsonValue::Null },
+            // 0.2.1 (U1): a trailing newline passed the "$" of each check.
+            { "node", "kernal\n" }, { "host", "xmr-lux.boldsuck.org:38081\n" }, { "expected", exp + "\n" },
+            { "got", got + "\n" },
         };
         for (const auto& [key, value] : bad) {
             QJsonObject o = good;
@@ -588,6 +648,7 @@ private Q_SLOTS:
         QCOMPARE(parsePilotLine(json(missing)).kind, PilotLine::Kind::Invalid);
         QVERIFY(isNodeName("monerodevs-3") && isNodeName("kernal") && !isNodeName("") && !isNodeName("-x") && !isNodeName("A"));
         QVERIFY(isFingerprint(got) && !isFingerprint(got.toUpper()) && !isFingerprint(got + "0"));
+        QVERIFY(!isNodeName("kernal\n") && !isFingerprint(got + "\n") && !isHelloWord("bundled\n"));
     }
 
     void stateCarriesNodePins()

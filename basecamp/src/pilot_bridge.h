@@ -85,18 +85,22 @@ public:
                  const QString& agreementId = QString());
 
     // R3-D3: the certificates the pilot showed and refused (node_pin_mismatch
-    // events), at most one per mode, the newest (VR2-1). They travel in every
-    // stateJson as "node_pins" (withNodePins) until the user answers, the
-    // pilot stops, a start of that mode is sent (it asks every node again),
-    // or a stack of that mode runs (every node then passed its check).
+    // events). 0.2.1 (design 1.7): at most one per (mode, node), the newest
+    // (VR2-1, per node), so several nodes can wait at once. They travel in
+    // every stateJson as "node_pins" (withNodePins) until the user answers
+    // that one, the pilot stops, or a start of that mode is sent (it asks
+    // every node again). A running stack keeps them: its waiting observers
+    // need the answer while it runs (D4).
     QList<NodePin> nodePins() const { return m_nodePins; }
 
     // The user's confirmed answer to one of nodePins(): sends
     // {"cmd":"accept_node_pin","node":N,"fingerprint":HEX} only when N and
     // HEX are exactly a certificate the pilot showed; anything else is
-    // refused with an error notice and nothing is sent. The reply drops the
-    // node from nodePins(); a successful one adds an info notice that the
-    // next start pins it. Nothing is ever accepted without this call.
+    // refused with an error notice and nothing is sent. The reply drops that
+    // question (only it) from nodePins(); a successful one adds an info
+    // notice: the waiting observers start now when the stack of that mode
+    // runs (or starts), else the next start uses it (0.2.1, design 1.7).
+    // Nothing is ever accepted without this call.
     void acceptNodePin(const QString& node, const QString& fingerprint);
 
     // Unload: sends shutdown and closes stdin, then, when xmr-pilot has exited
@@ -129,6 +133,8 @@ private:
     struct Pending {
         QString cmd;
         QString agreementId;
+        QString mode;          // accept_node_pin: the question's mode
+        QString fingerprint;   // accept_node_pin: the certificate answered
     };
 
     void tryLaunch();
@@ -137,6 +143,12 @@ private:
     void onStderr();
     void handleLine(const QByteArray& bytes);
     void handleReply(const PilotLine& line);
+    // command() with the pending entry already made (acceptNodePin's carries
+    // the question's mode and certificate).
+    void send(const QJsonObject& fields, const Pending& pending);
+    // Whether the pilot's last state shows the stack of `mode` running or
+    // starting: an accepted node's waiting observers then start now (D4).
+    bool stackRuns(const QString& mode) const;
     void onFinished(int exitCode, QProcess::ExitStatus status);
     void onProcessError(QProcess::ProcessError error);
     void onKillDeadline();
@@ -152,18 +164,19 @@ private:
     void startWatchdog();
     void stopWatchdog();
     QString withFake(const QJsonObject& state) const;
-    // A state from the pilot (event or status reply): kept, its mode's
-    // answered pins dropped once its stack runs, then published with the
-    // waiting pins.
+    // A state from the pilot (event or status reply): kept, then published
+    // with the waiting pins.
     void takeState(const QJsonObject& state);
     // The last pilot state with the fake flag and the waiting pins, or
     // nothing when no state is held.
     void publishState();
-    void dropNodePin(const QString& node);
+    // The questions of (mode, node), only the one showing `got` when it is
+    // given; true if any was dropped. Publishes nothing.
+    bool removeNodePins(const QString& mode, const QString& node, const QString& got = QString());
     bool dropModeNodePins(const QString& mode); // true if any was dropped
     void clearNodePins();
     void failPending(const QString& why);
-    void refuse(const QString& cmd, const QString& agreementId, const QString& text);
+    void refuse(const Pending& pending, const QString& text);
     QString nextId();
     void setRunning(bool running);
     void setError(const QString& error);
@@ -193,7 +206,7 @@ private:
     QString m_stateJson;
     QJsonObject m_pilotState;      // the pilot's last state, as it sent it
     bool m_havePilotState = false;
-    QList<NodePin> m_nodePins;     // R3-D3: shown, not yet answered; one per mode
+    QList<NodePin> m_nodePins;     // R3-D3: shown, not yet answered; one per (mode, node)
     QString m_requestedMode;       // the last set_mode sent, until a state names it
     int m_crashes = 0;
     quint64 m_nextId = 0;

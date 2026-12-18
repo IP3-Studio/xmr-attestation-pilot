@@ -212,7 +212,7 @@ mod tests {
         drop(out);
         handle.join().unwrap();
         let lines = rec.0.lock().unwrap().clone();
-        assert_eq!(lines[0].1, r#"{"event":"hello","protocol":2,"version":"0.2.0","fake":false}"#);
+        assert_eq!(lines[0].1, r#"{"event":"hello","protocol":2,"version":"0.2.1","fake":false}"#);
         let states: Vec<&(Instant, String)> = lines.iter().filter(|(_, l)| l.contains("\"event\":\"state\"")).collect();
         let intervals = (took.as_millis() / STATE_INTERVAL.as_millis()) as usize;
         assert!(

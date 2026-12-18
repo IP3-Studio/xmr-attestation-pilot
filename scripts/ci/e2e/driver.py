@@ -14,6 +14,13 @@ run, every process group the pilot reported is empty, HOME and TMPDIR are
 still empty, and no file appeared outside --data. Every wallet RPC of the
 run gets --shared-ringdb-dir <data>/dev/secrets/ringdb (RS L1).
 
+With --slow-observer N [--delay-ms D] (0.2.1 design 3, T6; a test port base
+only), observer N's daemon is a loopback delay proxy on B+50 in front of
+the regtest monerod (DelayProxy, D ms a request, default 3300), given to the
+pilot as XMR_PILOT_TEST_OBSERVER_DAEMON=N=http://127.0.0.1:<B+50>. The run
+then also requires that requests reached the proxy, and the attested step
+names the signers and what observer N's row showed (health, busy).
+
 It uses only Python's standard library and runs as `/usr/bin/python3 -I -B`
 (no site packages, no .pyc). It writes nothing: progress goes to stderr, and
 a summary line "E2E RESULT ..." to stdout. Exit 0 when every step and check
@@ -176,6 +183,130 @@ def leftovers(data, root="/proc"):
     return [(pid, c) for pid, c in processes(root) if data in c and pid not in me]
 
 
+# --slow-observer (0.2.1 design 3, T6): the delay proxy listens on B+50, a
+# port of the block that neither mode's stack binds (dev B+0..B+41,
+# stagenet B+60..B+91), in front of the regtest monerod's RPC (B+0).
+SLOW_PROXY_OFFSET = 50
+OBSERVERS = 5
+
+
+def observer_daemon_override(n, port):
+    """The pilot's test-only override (shared input E2E; honoured only with
+    a test port base 19000-19999): observer n's daemon is the proxy."""
+    return "%d=http://127.0.0.1:%d" % (n, port)
+
+
+class DelayProxy:
+    """A loopback TCP proxy that holds each request `delay` seconds before
+    forwarding it, as a slow public node does (boldsuck, 3.3 s a request on
+    16 Dec). A request is the first bytes the client sends after it
+    connected or after the daemon's last reply bytes, so a kept-alive HTTP
+    connection is delayed once per request, never per chunk. Replies pass
+    at once. Port 0 takes a free port (the self-test)."""
+
+    def __init__(self, listen_port, target_port, delay, host="127.0.0.1"):
+        self.target, self.delay = (host, target_port), delay
+        self.lock = threading.Lock()
+        self.connections = self.requests = self.refused = 0
+        self.closed = threading.Event()
+        self.socks = set()
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.srv.bind((host, listen_port))
+        self.srv.listen(64)
+        # accept() wakes up to see close(): closing a listening socket from
+        # another thread does not wake accept() on Linux.
+        self.srv.settimeout(0.2)
+        self.port = self.srv.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.closed.is_set():
+            try:
+                c, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            c.settimeout(None)
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        try:
+            u = socket.create_connection(self.target, timeout=10)
+            u.settimeout(None)
+        except OSError:
+            # The daemon is not there (e.g. the stack stopped): the client
+            # sees its connection closed, as with the daemon itself.
+            with self.lock:
+                self.refused += 1
+            c.close()
+            return
+        with self.lock:
+            if self.closed.is_set():
+                c.close()
+                u.close()
+                return
+            self.connections += 1
+            self.socks.update((c, u))
+        turn = {"request": True}
+        back = threading.Thread(target=self._pipe, args=(u, c, turn, False), daemon=True)
+        back.start()
+        self._pipe(c, u, turn, True)
+        back.join()
+        with self.lock:
+            self.socks.discard(c)
+            self.socks.discard(u)
+        c.close()
+        u.close()
+
+    def _pipe(self, src, dst, turn, upstream):
+        while True:
+            try:
+                data = src.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                break
+            if upstream:
+                if turn["request"]:
+                    turn["request"] = False
+                    with self.lock:
+                        self.requests += 1
+                    if self.closed.wait(self.delay):
+                        break
+            else:
+                turn["request"] = True
+            try:
+                dst.sendall(data)
+            except OSError:
+                break
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def counts(self):
+        with self.lock:
+            return {"connections": self.connections, "requests": self.requests, "refused": self.refused}
+
+    def close(self):
+        """Stops listening and ends every connection (a held request is
+        dropped); idempotent."""
+        self.closed.set()
+        try:
+            self.srv.close()
+        except OSError:
+            pass
+        with self.lock:
+            socks = list(self.socks)
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def group_alive(g):
     if g <= 1:
         return False
@@ -206,6 +337,10 @@ class Pilot:
         self.next_id = 1
         self.eof = False
         self.shown = {}
+        # --slow-observer: that observer's id ("observer-4"), and what its
+        # row showed: the health texts and the busy values, in order.
+        self.slow = None
+        self.slow_health, self.slow_busy = [], []
         threading.Thread(target=self._reader, daemon=True).start()
 
     def _reader(self):
@@ -282,6 +417,16 @@ class Pilot:
         setup = lez.get("setup") or {}
         self.show("stack", "stack %s | LEZ sequencer %s height %s | setup %s step %s | ready %s" % (
             st.get("phase"), lez.get("sequencer"), lez.get("height"), setup.get("phase"), setup.get("step"), lez.get("ready")))
+        if self.slow:
+            for o in st.get("observers") or []:
+                if isinstance(o, dict) and o.get("id") == self.slow:
+                    h, b = o.get("health"), o.get("busy")
+                    if h and (not self.slow_health or self.slow_health[-1] != h):
+                        self.slow_health.append(h)
+                    if b and b not in self.slow_busy:
+                        self.slow_busy.append(b)
+                    self.show("slow " + self.slow, "%s: health %s | busy %s | waiting_for %s" % (
+                        self.slow, h, json.dumps(b), json.dumps(o.get("waiting_for"))))
         self.state = s
 
     def show(self, key, line):
@@ -435,7 +580,22 @@ def run(a, steps, findings):
     if a.sandbox:
         argv = ["/usr/bin/sandbox-exec", "-f", a.sandbox, "-D", "DATA=" + data, "-D", "NIX=" + a.nix] + argv
     log("pilot: %s" % " ".join(argv[-8:]))
-    p = Pilot(argv, env, a.home, data)
+    proxy = None
+    if a.slow_observer:
+        # After the block check above, so that the proxy is the only thing
+        # of the run listening before the start.
+        proxy = DelayProxy(base + SLOW_PROXY_OFFSET, base, a.delay_ms / 1000.0)
+        env["XMR_PILOT_TEST_OBSERVER_DAEMON"] = observer_daemon_override(a.slow_observer, proxy.port)
+        log("slow observer: observer-%d's daemon is a delay proxy, 127.0.0.1:%d -> monerod 127.0.0.1:%d, %d ms a request (XMR_PILOT_TEST_OBSERVER_DAEMON=%s)" % (
+            a.slow_observer, proxy.port, base, a.delay_ms, env["XMR_PILOT_TEST_OBSERVER_DAEMON"]))
+    try:
+        p = Pilot(argv, env, a.home, data)
+    except BaseException:
+        if proxy:
+            proxy.close()
+        raise
+    if proxy:
+        p.slow = "observer-%d" % a.slow_observer
     watch = WalletWatch(data)
     clock = [time.monotonic()]
 
@@ -511,7 +671,18 @@ def run(a, steps, findings):
         height1 = int((s.get("stack") or {}).get("chain", {}).get("height") or 0)
         check(height1 > height0, "auto-mine: the chain did not grow (%d to %d)" % (height0, height1))
         check(os.path.isfile(os.path.join(data, "dev", "coordinator", "agreements", aid, "attestation.json")), "no attestation.json")
-        step("auto-mine to k confirmations, attested, package verified")
+        slow = ""
+        if proxy:
+            # The override must have reached the slow observer, or this run
+            # was a normal one (I1 compares the two runs' times).
+            n = proxy.counts()
+            check(n["requests"] > 0, "slow observer: no request reached the delay proxy on 127.0.0.1:%d, so %s did not use it "
+                  "(the pilot honours XMR_PILOT_TEST_OBSERVER_DAEMON only with a test port base, 19000-19999)" % (proxy.port, p.slow))
+            row = next((o for o in (s.get("stack") or {}).get("observers") or [] if isinstance(o, dict) and o.get("id") == p.slow), {})
+            slow = "; %s's daemon %d ms a request (%d requests, %d connections so far), at attested: health %s, busy %s; signed by %s; %s busy seen: %s" % (
+                p.slow, a.delay_ms, n["requests"], n["connections"], row.get("health"), json.dumps(row.get("busy")),
+                ",".join(pkg.get("observers") or []) or "?", p.slow, json.dumps(p.slow_busy) if p.slow_busy else "never")
+        step("auto-mine to k confirmations, attested, package verified" + slow)
 
         # Every wallet RPC of the run so far (payer, observers, coordinator)
         # uses the mode's ring database under --data (RS L1).
@@ -551,7 +722,9 @@ def run(a, steps, findings):
 
         p.ok("stop")
         s = p.wait_state("stopped", 60, lambda s: (s.get("stack") or {}).get("phase") == "stopped")
-        busy = open_ports(base)
+        # The driver's own delay proxy still listens (it closes after the
+        # shutdown, before step 7).
+        busy = [x for x in open_ports(base) if not proxy or x != proxy.port]
         check(not busy, "after stop, ports still accept connections: %s" % busy)
         check(not p.pgids, "after stop the children list is not empty: %s" % p.pgids)
         step("stop: stack stopped, the block free")
@@ -564,7 +737,12 @@ def run(a, steps, findings):
         check(rc == 0, "the pilot's exit after shutdown: %s" % rc)
         check(took < 8.0, "shutdown took %.2f s; the backend waits 8 s" % took)
         step("shutdown: reply {} and exit 0 in %.2f s" % took)
+        if proxy:
+            proxy.close()
+            log("slow observer: delay proxy closed (%s)" % json.dumps(proxy.counts(), sort_keys=True))
     except BaseException:
+        if proxy:
+            proxy.close()
         watch.done.set()
         # R5-D2: the pilot's error notices (a LEZ setup failure carries its
         # cause) are repeated with the result, and a failing cleanup never
@@ -604,7 +782,16 @@ def main():
     ap.add_argument("--tmp", required=True)
     ap.add_argument("--sandbox", default="")
     ap.add_argument("--nix", default="/nonexistent-e2e-no-deny")
+    ap.add_argument("--slow-observer", type=int, default=0, metavar="N",
+                    help="observer N (1-5) gets its daemon through a delay proxy (needs a test base 19000-19999)")
+    ap.add_argument("--delay-ms", type=int, default=3300, metavar="D", help="the proxy's delay a request (default 3300)")
     a = ap.parse_args()
+    if not 0 <= a.slow_observer <= OBSERVERS:
+        ap.error("--slow-observer must be 1 to %d" % OBSERVERS)
+    if not 0 <= a.delay_ms <= 600000:
+        ap.error("--delay-ms must be 0 to 600000")
+    if a.slow_observer and not 19000 <= a.port_base <= 19999:
+        ap.error("--slow-observer needs a test port base (19000-19999): the pilot honours its override only there")
     steps, findings = [], []
     ok, why = True, ""
     try:
@@ -620,8 +807,9 @@ def main():
         sys.stderr.write("[e2e] the pilot's error notices:\n")
         for text in findings[-5:]:
             sys.stderr.write("  %s\n" % text)
-    print("E2E RESULT %s steps_passed=%d total=%.1fs%s" % ("PASS" if ok else "FAIL", len(steps), time.monotonic() - T0,
-                                                       "" if ok else " reason=" + json.dumps(why)))
+    slow = " slow_observer=%d delay_ms=%d" % (a.slow_observer, a.delay_ms) if a.slow_observer else ""
+    print("E2E RESULT %s steps_passed=%d total=%.1fs%s%s" % ("PASS" if ok else "FAIL", len(steps), time.monotonic() - T0, slow,
+                                                         "" if ok else " reason=" + json.dumps(why)))
     return 0 if ok else 1
 
 

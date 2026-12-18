@@ -10,7 +10,10 @@ import "alpha.js" as Alpha
 
 // One observer of the stack: its health in plain words, the heights it sees,
 // how many agreements it holds and has signed, and any agreement it marked
-// SUSPECT_REORG (spec section 6).
+// SUSPECT_REORG (spec section 6). 0.2.1: an observer that waits for the
+// user's answer about a node's certificate (design 1.7, a neutral tone, never
+// an error) and one that is busy with a request (design 3.6: what and since
+// when, never "not answering"); "(as of …)" when its health is an old cache.
 ColumnLayout {
     id: row
     objectName: "xmrAlpha.observer." + number
@@ -18,10 +21,13 @@ ColumnLayout {
     property int number: 0
     property var observer: null
     property bool showCrossCheck: false
+    // Unix seconds now, from the card's clock (0: not known), for "(as of …)".
+    property real now: 0
 
     readonly property var o: observer || ({ id: "", health: "", friendly: "", daemon_height: "",
-                                            cross_check: "", open: 0, signed: 0, suspect: [] })
-    readonly property string tone: Alpha.healthTone(o.health)
+                                            cross_check: "", open: 0, signed: 0, suspect: [],
+                                            waiting_for: [], busy: null, as_of: "" })
+    readonly property string tone: Alpha.observerTone(o)
 
     spacing: Theme.spacing.tiny
 
@@ -41,11 +47,15 @@ ColumnLayout {
         }
         LogosBadge {
             objectName: "xmrAlpha.observer." + row.number + ".health"
-            text: row.tone === "ok" ? qsTr("READY") : row.tone === "bad" ? qsTr("REFUSING") : qsTr("RETRYING")
+            text: row.tone === "ok" ? qsTr("READY") : row.tone === "bad" ? qsTr("REFUSING")
+                : row.tone === "waiting" ? qsTr("WAITING") : row.tone === "busy" ? qsTr("BUSY") : qsTr("RETRYING")
             // Retrying is amber: an observer that cannot check yet is waiting,
-            // not failing.
+            // not failing. Waiting for the user's answer is neutral; busy is
+            // at work (the theme's info colour).
             color: row.tone === "ok" ? Theme.palette.success
-                 : row.tone === "bad" ? Theme.palette.error : Theme.palette.warning
+                 : row.tone === "bad" ? Theme.palette.error
+                 : row.tone === "waiting" ? Theme.palette.textSecondary
+                 : row.tone === "busy" ? Theme.palette.info : Theme.palette.warning
             borderColor: color
         }
         Item { Layout.fillWidth: true }
@@ -54,7 +64,7 @@ ColumnLayout {
     LogosText {
         objectName: "xmrAlpha.observer." + row.number + ".friendly"
         Layout.fillWidth: true
-        text: row.o.friendly.length > 0 ? row.o.friendly : Alpha.friendlyReply(row.o.health, 0, 10)
+        text: Alpha.observerWords(row.o, row.now)
         color: Theme.palette.textSecondary
         font.pixelSize: Theme.typography.secondaryText
         wrapMode: Text.Wrap

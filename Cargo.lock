@@ -1095,6 +1095,7 @@ dependencies = [
  "sha2",
  "sha3",
  "ureq",
+ "webpki-roots 1.0.12",
  "xmr-attest-protocol",
  "zeroize",
 ]

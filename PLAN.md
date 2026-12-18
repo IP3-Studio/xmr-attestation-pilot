@@ -20,7 +20,7 @@ Every step that the mock fakes becomes real:
 | Step | Alpha |
 |---|---|
 | Agreement | A fresh stagenet wallet per agreement (new spend key, view key derived from it). The address, view key and restore height go to the observers. The spend key never leaves the coordinator. |
-| Observe | Five observer services, each with its own `monero-wallet-rpc` view-only wallets and a public stagenet node reached over TLS pinned to that node's certificate, cross-checked against a second operator's node. Each checks the exact output, amount, chain, unlock time and 10-block depth itself, and flags a signed deposit that a later reorg removes. The observers trust their nodes for chain facts; with four operators online, one serves two observers. |
+| Observe | Five observer services, each with its own `monero-wallet-rpc` view-only wallets and a public stagenet node reached over TLS, checked against its pinned certificate or, for kernal and boldsuck, its certificate authority (0.2.1); cross-checked against a node of another operator. Five nodes of three operators (monerodevs ×3, boldsuck, kernal); xmr-tw is not used. Each observer checks the exact output, amount, chain, unlock time and 10-block depth itself, and flags a signed deposit that a later reorg removes. The observers trust their nodes for chain facts. |
 | Attest | Each observer signs the canonical statement with its own BIP-340 key. Signatures are real, and statement bytes match shared test vectors. |
 | Publish | A LEZ program on a standalone LEZ v0.4.1 sequencer checks registration, three distinct signatures, policy and expiry, then writes `VerifiedPayment` once. |
 | Consume | A separate LEZ consumer program reads that record, rechecks the statement and acts once. Replay fails. |
@@ -42,7 +42,7 @@ What it does not claim, and says on screen:
 | Paying an agreement | The alpha's funder wallet, or any stagenet wallet (the Basecamp Monero Wallet included) from the address and QR the app shows. The Wallet's `monero.wallet.send` intent exists only in its unreleased 0.2.1, not in the installed 0.2.0. | |
 | Chain status shown in the app | `monero_node_module` (`get_info`, node health, Tor routing) | |
 | Observer scanning | Official `monero-wallet-rpc` v0.18.5.5 (signed release, verified) | Rust observer service around it |
-| Stagenet access | Public nodes: monerodevs (×3), xmr-tw, boldsuck, kernal.eu, all checked live | |
+| Stagenet access | Public nodes: monerodevs (×3), boldsuck, kernal; xmr-tw was checked and is not used | |
 | LEZ runtime | LEZ v0.4.1 standalone sequencer, wallet CLI, SPEL; the bridge program's write-once pattern; the staking program's threshold check | Attestation and consumer programs |
 | LEZ calls from Basecamp | Readback over the sequencer's JSON-RPC. Not `lez_core` 0.8.0 for the alpha: it holds one wallet for all of Basecamp (shared with the LEZ Wallet app, opened with your password) and cannot attach the evidence a new program-owned account needs | Relayer CLI with its own payer key, bundled with the app |
 | BIP-340 and SHA-256 | `k256` (RISC Zero's accelerated fork inside the program), `sha2` | One shared Rust protocol crate |
@@ -112,7 +112,7 @@ The research, after its skeptical second pass, put a human engineer at roughly 1
 
 - BIP-340 cost inside a LEZ program is unmeasured (Phase B decides).
 - LEZ is young: v0.4.0 and v0.4.1 shipped three days apart, and its token programs are not yet ported. Everything pins v0.4.1.
-- Public stagenet nodes come and go; four operators are reachable today, so one operator serves two observers.
+- Public stagenet nodes come and go; three operators run the five nodes; each observer's two nodes belong to two operators.
 - Running Monero services, the LEZ sequencer and even LEZ's wallet simulation needs local port binding, which the agent sandbox blocks. LEZ builds also download toolchains and prebuilt circuit bundles and write to `~/.cargo`, `~/.rustup` and `~/.risc0`. Those commands run outside the sandbox, or in your terminal.
 - LEZ has no backward compatibility yet. A testnet upgrade could strand deployed programs and accounts, so testnet runs are repeatable demos, not lasting deployments.
 - An alternative observer engine exists: monero-oxide's Rust `monero-wallet` scanner, which reports the output index directly and scans many agreements in one process. The plan keeps the official wallet RPC and uses monero-oxide as a cross-check in tests.

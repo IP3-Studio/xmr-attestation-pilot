@@ -221,9 +221,23 @@ pub fn scrub(text: &str) -> String {
     scrub_with(text, PRIVATE.get().unwrap_or(&Private::default()))
 }
 
-/// [`scrub`] with an explicit [`Private`] (tests; `scrub` uses the one
+/// The most characters [`scrub`] keeps.
+pub const SCRUB_CHARS: usize = 240;
+
+/// The most characters of the one diag line that is exempt from
+/// [`SCRUB_CHARS`]: the LEZ setup's per-attempt line, `LEZ setup: the
+/// <mode> <command> attempt failed: <cause>` (0.2.1 design 6.3), so a long
+/// cause reaches the log whole. Still scrubbed.
+pub const LONG_DIAG_CHARS: usize = 2_000;
+
+/// [`scrub_with`] with an explicit [`Private`] (tests; `scrub` uses the one
 /// [`set_private_paths`] registered).
 pub fn scrub_with(text: &str, private: &Private) -> String {
+    scrub_capped(text, private, SCRUB_CHARS)
+}
+
+/// [`scrub_with`], capped at `cap` characters instead of [`SCRUB_CHARS`].
+pub fn scrub_capped(text: &str, private: &Private, cap: usize) -> String {
     let mut s = text.to_string();
     for (p, name) in &private.prefixes {
         s = replace_prefix(&s, p, name);
@@ -259,15 +273,22 @@ pub fn scrub_with(text: &str, private: &Private) -> String {
         }
     }
     out.push_str(if run.chars().count() >= 90 { "<address>" } else { &run });
-    if out.chars().count() > 240 {
-        out = out.chars().take(239).collect::<String>() + "…";
+    if out.chars().count() > cap {
+        out = out.chars().take(cap.saturating_sub(1)).collect::<String>() + "…";
     }
     out
 }
 
-/// The line [`diag!`] writes to stderr for `text`: scrubbed, one line.
+/// The line [`diag!`] writes to stderr for `text`: scrubbed, one line, at
+/// most [`SCRUB_CHARS`] characters of text.
 pub fn diag_line(text: &str) -> String {
-    format!("xmr-pilot: {}\n", scrub(text))
+    diag_line_capped(text, SCRUB_CHARS)
+}
+
+/// [`diag_line`] capped at `cap` characters of text (the LEZ setup's
+/// per-attempt line, `lez_setup::attempt_line`).
+pub fn diag_line_capped(text: &str, cap: usize) -> String {
+    format!("xmr-pilot: {}\n", scrub_capped(text, PRIVATE.get().unwrap_or(&Private::default()), cap))
 }
 
 /// One diagnostic line on stderr, scrubbed. Never pass a secret here.
@@ -368,5 +389,24 @@ mod tests {
         assert!(line.starts_with("xmr-pilot: ") && line.ends_with('\n'));
         assert_eq!(line.matches('\n').count(), 1, "{line:?}");
         assert!(!line.contains("/Users/someone") && !line.contains(&ADDR[..40]), "{line}");
+    }
+
+    /// 0.2.1 design 6.3: the long cap keeps 2,000 characters, still
+    /// scrubbed; every other line keeps 240.
+    #[test]
+    fn the_long_diag_cap() {
+        // Words, not one run of Base58 letters (that would be an address).
+        let words = |n: usize| "cause ".repeat(n / 6);
+        let text = format!("{} /Users/someone/w {ADDR}", words(1_000));
+        let long = scrub_capped(&text, &private(), LONG_DIAG_CHARS);
+        assert_eq!(long, format!("{} ~/w <address>", words(1_000)));
+        assert_eq!(s(&text).chars().count(), SCRUB_CHARS);
+        let huge = scrub_capped(&words(5_000), &private(), LONG_DIAG_CHARS);
+        assert_eq!(huge.chars().count(), LONG_DIAG_CHARS);
+        assert!(huge.ends_with('…'));
+        // diag_line_capped: one line; diag_line: 240.
+        let line = diag_line_capped(&format!("{}\n{}", words(1_500), words(100)), LONG_DIAG_CHARS);
+        assert_eq!(line, format!("xmr-pilot: {}{}\n", words(1_500), words(100)));
+        assert_eq!(diag_line(&words(1_500)).chars().count(), "xmr-pilot: \n".len() + SCRUB_CHARS);
     }
 }

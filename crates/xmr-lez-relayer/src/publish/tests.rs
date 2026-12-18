@@ -258,7 +258,10 @@ fn each_exit_status_of_the_submit_steps() {
 fn an_unknown_sequencer_exits_1() {
     let mut w = World::new("pub-unknown");
     w.allow(false);
-    w.conn.sequencer = SequencerState::Unknown { reason: "getZoneId differs from deployment.json".into() };
+    w.conn.sequencer = SequencerState::Unknown {
+        kind: xmr_lez_client::identity::UnknownKind::OtherChain,
+        reason: "getZoneId differs from deployment.json".into(),
+    };
     let r = run(&w);
     assert_eq!((r.exit, stage(&r), r.json["sequencer"].as_str()), (1, "unknown", Some("unknown")));
     assert_eq!(r.json["shown_as"], "sequencer: unknown");

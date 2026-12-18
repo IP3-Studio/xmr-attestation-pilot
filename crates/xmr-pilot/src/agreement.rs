@@ -32,7 +32,7 @@ use xmr_attest_protocol::{Policy, Registry};
 use xmr_pilot_json::Agreement;
 
 use crate::lanes::Op;
-use crate::layout::{Layout, ModeDir};
+use crate::layout::{Layout, ModeDir, OBSERVERS};
 use crate::lez_setup::{PauseRecord, SetupProgress, SetupStore};
 use crate::package;
 use crate::payment::PayRecord;
@@ -102,8 +102,20 @@ pub struct Agr {
     pub detail: String,
     pub txid: Option<String>,
     pub output_index: Option<u32>,
-    /// Every observer stored the candidate.
+    /// The candidate is posted: at least [`crate::layout::THRESHOLD`] observers of
+    /// [`Agr::observers_in`] stored it (design D3, draft 2; 0.2.0: all five).
     pub candidate_posted: bool,
+    /// The observers that accepted the bootstrap (design D3): later oks
+    /// merge in until the candidate is posted. `None` is a 0.2.0 record,
+    /// which reached `bootstrapped` only with all five, so it means all
+    /// five; an empty set means nobody has accepted it yet.
+    pub observers_in: Option<BTreeSet<String>>,
+    /// The observers that refused the bootstrap in a later pass (design
+    /// section 17, V1): left out of [`Agr::observers_in`] and never asked
+    /// again for this agreement, which carries on without them.
+    pub refused_later: BTreeSet<String>,
+    /// When a later bootstrap pass last ran (not persisted).
+    pub last_merge: Option<Instant>,
     pub paid_by: Option<PaidBy>,
     pub confirmations: u64,
     pub slots: BTreeMap<String, Slot>,
@@ -153,6 +165,9 @@ impl Agr {
             txid: None,
             output_index: None,
             candidate_posted: false,
+            observers_in: Some(BTreeSet::new()),
+            refused_later: BTreeSet::new(),
+            last_merge: None,
             paid_by: None,
             confirmations: 0,
             slots: BTreeMap::new(),
@@ -243,15 +258,71 @@ impl Agr {
         self.detail = scrub(&detail.into());
     }
 
+    /// The observers that took the agreement (design D3): all five for a
+    /// 0.2.0 record.
+    pub fn taken_by(&self) -> BTreeSet<String> {
+        match &self.observers_in {
+            Some(s) => s.clone(),
+            None => observer_ids().into_iter().collect(),
+        }
+    }
+
+    /// The observers the LEZ gate asks before a publish or consume (design
+    /// section 17, N1): those of [`Agr::observers_in`]; all five for a 0.2.0
+    /// record, and while nobody has taken the agreement.
+    pub fn gate_set(&self) -> BTreeSet<String> {
+        match &self.observers_in {
+            Some(s) if !s.is_empty() => s.clone(),
+            _ => observer_ids().into_iter().collect(),
+        }
+    }
+
+    /// Observer `id` did not take the agreement, which others did: it is
+    /// never asked about the payment, and its replies raise no alert
+    /// (design D3). Nobody is outside while nobody has taken it.
+    pub fn outside(&self, id: &str) -> bool {
+        matches!(&self.observers_in, Some(s) if !s.is_empty() && !s.contains(id))
+    }
+
+    /// A later bootstrap pass may still add observers (design D3): the
+    /// bootstrap is done, the candidate not posted yet, and some observer
+    /// neither took it nor refused a later pass (section 17).
+    pub fn takes_more(&self) -> bool {
+        !self.closing
+            && self.observers_in.as_ref().is_some_and(|s| s.len() + self.refused_later.difference(s).count() < OBSERVERS)
+            && match self.stage {
+                Stage::Bootstrapped | Stage::WaitingPayment | Stage::InPool => true,
+                Stage::Confirming => !self.candidate_posted,
+                _ => false,
+            }
+    }
+
+    /// Merge the oks of a bootstrap pass into [`Agr::observers_in`]
+    /// (design D3): once in, an observer stays in. A 0.2.0 record (all
+    /// five) is unchanged.
+    pub fn merge_bootstrap(&mut self, results: &[(String, String)]) {
+        if let Some(s) = &mut self.observers_in {
+            let refused = &self.refused_later;
+            s.extend(
+                results.iter().filter(|(id, r)| r == "ok" && observer_ids().contains(id) && !refused.contains(id)).map(|(id, _)| id.clone()),
+            );
+        }
+    }
+
     /// Record replies (`[(observer, reply)]`) that answered `context`;
     /// returns the red alerts that are new.
     pub fn apply_replies(&mut self, replies: &[(String, String)], context: Context) -> Vec<Alert> {
+        // D3: about the payment and the close, only the observers that took
+        // the agreement count; another's reply is not shown and raises no
+        // alert.
+        let replies: Vec<(String, String)> =
+            replies.iter().filter(|(id, _)| context == Context::Bootstrap || !self.outside(id)).cloned().collect();
         let mut new = Vec::new();
-        for (id, reply) in replies {
+        for (id, reply) in &replies {
             let reply = normalize(reply);
             self.slots.insert(id.clone(), Slot { reply, detail: None, context });
         }
-        for (id, _) in replies {
+        for (id, _) in &replies {
             if let Some(alert) = self.words(id).alert {
                 if self.alert(alert.clone()) {
                     new.push(alert);
@@ -265,6 +336,7 @@ impl Agr {
     /// new.
     pub fn apply_show(&mut self, views: &[(String, crate::coordinator::ShowView)]) -> Vec<Alert> {
         let mut new = Vec::new();
+        let views: Vec<&(String, crate::coordinator::ShowView)> = views.iter().filter(|(id, _)| !self.outside(id)).collect();
         for (id, v) in views {
             if v.suspect {
                 let a = wording::suspect_alert(id);
@@ -290,6 +362,9 @@ impl Agr {
     /// Words for observer `id`.
     pub fn words(&self, id: &str) -> wording::Words {
         let plain = |s: String| wording::Words { friendly: s, alert: None };
+        if self.outside(id) && !matches!(self.slots.get(id), Some(s) if s.context == Context::Close || s.reply.starts_with("rejected ")) {
+            return plain(if self.takes_more() { wording::NOT_TAKEN_YET } else { wording::NOT_IN_AGREEMENT }.into());
+        }
         let Some(slot) = self.slots.get(id) else {
             return plain(
                 match self.stage {
@@ -352,6 +427,8 @@ impl Agr {
             "txid": self.txid,
             "output_index": self.output_index,
             "candidate_posted": self.candidate_posted,
+            "observers_in": self.observers_in,
+            "refused_later": self.refused_later,
             "paid_by": self.paid_by.map(PaidBy::name),
             "confirmations": self.confirmations,
             "package": self.package.as_ref().map(Package::to_json),
@@ -387,6 +464,21 @@ impl Agr {
         a.txid = v["txid"].as_str().filter(|s| xmr_attest_protocol::hex::decode32(s).is_ok()).map(str::to_string);
         a.output_index = v["output_index"].as_u64().and_then(|i| u32::try_from(i).ok());
         a.candidate_posted = v["candidate_posted"].as_bool().unwrap_or(false);
+        // D3: absent (a 0.2.0 record) means all five once bootstrapped;
+        // a 0.2.0 record still being set up has nobody counted yet (the
+        // coordinator's merged answers fill it at reconcile).
+        a.observers_in = match v.get("observers_in") {
+            None | Some(Value::Null) if a.stage == Stage::Created => Some(BTreeSet::new()),
+            None | Some(Value::Null) => None,
+            Some(l) => Some(
+                l.as_array()?.iter().map(|o| o.as_str().filter(|o| observer_ids().iter().any(|x| x == o)).map(str::to_string)).collect::<Option<_>>()?,
+            ),
+        };
+        // Section 17 (V1): absent in 0.2.0 and early 0.2.1 records.
+        a.refused_later = v["refused_later"]
+            .as_array()
+            .map(|l| l.iter().filter_map(|o| o.as_str().filter(|o| observer_ids().iter().any(|x| x == o)).map(str::to_string)).collect())
+            .unwrap_or_default();
         a.paid_by = v["paid_by"].as_str().and_then(PaidBy::parse);
         a.confirmations = v["confirmations"].as_u64().unwrap_or(0);
         a.package = Package::from_json(&v["package"]);
@@ -501,6 +593,9 @@ pub struct CoordRecord {
     pub agreement: Agreement,
     pub created_at: u64,
     pub accepted: usize,
+    /// The observers whose bootstrap answer on record is "ok" (the
+    /// coordinator merges them across passes, design D3).
+    pub bootstrap_ok: BTreeSet<String>,
     /// (txid, output_index)
     pub candidate: Option<(String, u32)>,
     pub attestation: bool,
@@ -511,7 +606,11 @@ impl CoordRecord {
         let dir = md.coordinator_dir().join("agreements").join(id);
         let rec = read_json(&dir.join("agreement.json"))?;
         let agreement = Agreement::from_json(&rec["agreement"]).map_err(|e| e.0)?;
-        let accepted = rec["bootstrap"].as_object().map_or(0, |m| m.values().filter(|v| v.as_str() == Some("ok")).count());
+        let bootstrap_ok: BTreeSet<String> = rec["bootstrap"]
+            .as_object()
+            .map(|m| m.iter().filter(|(k, v)| v.as_str() == Some("ok") && observer_ids().contains(k)).map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default();
+        let accepted = bootstrap_ok.len();
         let candidate = match (rec["candidate"]["txid"].as_str(), rec["candidate"]["output_index"].as_str()) {
             (Some(t), Some(i)) => xmr_pilot_json::strict_json::dec_u64(i).and_then(|i| u32::try_from(i).ok()).map(|i| (t.to_string(), i)),
             _ => None,
@@ -520,6 +619,7 @@ impl CoordRecord {
             agreement,
             created_at: rec["created_at"].as_u64().unwrap_or(0),
             accepted,
+            bootstrap_ok,
             candidate,
             attestation: dir.join("attestation.json").exists(),
         })
@@ -745,6 +845,12 @@ pub fn reconcile(md: &ModeDir, registry: Option<&Registry>) -> Result<(bool, BTr
             .remove(&id)
             .unwrap_or_else(|| Agr::new(&id, rec.agreement.amount_atomic, rec.created_at, rec.agreement.confirmations_required));
         let _ = rec.accepted;
+        // D3: the coordinator's merged bootstrap answers (a crash between
+        // its pass and the pilot's save loses none). A 0.2.0 record keeps
+        // its "all five".
+        if let Some(s) = &mut a.observers_in {
+            s.extend(rec.bootstrap_ok.iter().cloned());
+        }
         // An intent without an outcome is uncertain after a restart: it is
         // never paid again until get_transfers settles it (`Payments` 3).
         if a.pay.on_restart() {
@@ -888,6 +994,61 @@ mod tests {
         // Nothing in the persisted form looks like a path or an address.
         let text = a.to_persist().to_string();
         assert!(!text.contains("/Users") && !text.contains("recipient_address"));
+    }
+
+    /// 0.2.1 (design D3): the observers that took the agreement, kept in
+    /// pilot-state.json; a record without them (0.2.0) means all five.
+    #[test]
+    fn observers_in_round_trip_and_outside_observers() {
+        let mut a = agr();
+        assert_eq!(a.observers_in, Some(BTreeSet::new()));
+        assert!(!a.outside("observer-2"), "nobody is outside before anyone took it");
+        a.merge_bootstrap(&[
+            ("observer-1".into(), "ok".into()),
+            ("observer-2".into(), "unreachable".into()),
+            ("observer-3".into(), "ok".into()),
+            ("observer-4".into(), "ok".into()),
+            ("observer-9".into(), "ok".into()),
+        ]);
+        assert_eq!(a.taken_by().into_iter().collect::<Vec<_>>(), ["observer-1", "observer-3", "observer-4"]);
+        assert!(a.outside("observer-2") && a.outside("observer-5") && !a.outside("observer-1"));
+        // Once in, always in.
+        a.merge_bootstrap(&[("observer-1".into(), "unreachable".into()), ("observer-5".into(), "ok".into())]);
+        assert_eq!(a.taken_by().len(), 4);
+        let saved = a.to_persist();
+        assert_eq!(saved["observers_in"], json!(["observer-1", "observer-3", "observer-4", "observer-5"]));
+        assert_eq!(Agr::from_persist(&saved).unwrap().observers_in, a.observers_in);
+        // 0.2.0's record: all five.
+        let mut old = saved.clone();
+        old.as_object_mut().unwrap().remove("observers_in");
+        old["stage"] = json!("bootstrapped");
+        let o = Agr::from_persist(&old).unwrap();
+        assert_eq!((o.observers_in.clone(), o.taken_by().len()), (None, 5));
+        // One that 0.2.0 was still setting up counts the answers anew.
+        old["stage"] = json!("created");
+        assert_eq!(Agr::from_persist(&old).unwrap().observers_in, Some(BTreeSet::new()));
+        // A bad entry is not read.
+        let mut bad = saved.clone();
+        bad["observers_in"] = json!(["observer-1", "/Users/x"]);
+        assert!(Agr::from_persist(&bad).is_none());
+        // No alert and no reply for an observer outside the set, about the
+        // payment; the bootstrap's own answers are always shown.
+        let new = a.apply_replies(&[("observer-2".into(), "rejected StatementMismatch".into())], Context::Attest);
+        assert!(new.is_empty() && a.alerts.is_empty() && !a.slots.contains_key("observer-2"));
+        let new = a.apply_replies(&[("observer-1".into(), "rejected StatementMismatch".into())], Context::Attest);
+        assert_eq!(new.len(), 1);
+        a.apply_replies(&[("observer-2".into(), "rejected NotAfterTooFar".into())], Context::Bootstrap);
+        a.stage = Stage::Bootstrapped;
+        assert_eq!(a.words("observer-2").friendly, "refused (NotAfterTooFar)");
+        assert_eq!(a.words("observer-5").friendly, "has not answered yet", "in the set: its own words");
+        let mut b = agr();
+        b.merge_bootstrap(&[("observer-1".into(), "ok".into()), ("observer-3".into(), "ok".into()), ("observer-4".into(), "ok".into())]);
+        b.stage = Stage::Bootstrapped;
+        assert_eq!(b.words("observer-2").friendly, wording::NOT_TAKEN_YET);
+        b.stage = Stage::Attesting;
+        assert_eq!(b.words("observer-2").friendly, wording::NOT_IN_AGREEMENT);
+        let shown = b.apply_show(&[("observer-2".into(), ShowView { reply: Some("rejected SuspectReorg".into()), detail: None, suspect: true, closed: false })]);
+        assert!(shown.is_empty() && b.alerts.is_empty());
     }
 
     #[test]

@@ -42,8 +42,9 @@ use zeroize::Zeroizing;
 
 use crate::chain::DevDaemon;
 use crate::coordinator::{run_captured, run_cli, Coordinator, Lane};
-use crate::layout::{self, Layout, ModeDir, Ports, APP_ID, ASSIGN, COORD_NODE, FUNDER_NODE, K, NODES, OBSERVERS, THRESHOLD};
+use crate::layout::{self, Layout, ModeDir, Ports, APP_ID, ASSIGN, CA_NODES, COORD_ORDER, FUNDER_ORDER, K, NODES, OBSERVERS, THRESHOLD, WALLET_CONNECTIONS_PER_NODE};
 use crate::observer_api::ObserverApi;
+use crate::pins::{NodeCheck, NodeSeen, Trust};
 use crate::procs::{self, Proc};
 use crate::protocol::{Mode, MAX_AMOUNT_ATOMIC};
 use crate::util::{now, private_dir, read_json, scrub, write_json_atomic, write_private};
@@ -102,12 +103,21 @@ pub fn retire_old_setup(md: &ModeDir) -> Result<Option<PathBuf>, String> {
 /// What a mode's first start sets up once: the observers' keys (in their
 /// folders), the deployment, the observers' API certificate pins and, on
 /// stagenet, the nodes' certificate pins. Public data only.
+///
+/// 0.2.1 (D10): `setup.json` keeps 0.2.0's shape. `node_pins` holds one
+/// entry per node that passed at some start (for kernal and boldsuck the
+/// last certificate seen) and may lack a node that waited at the first
+/// setup. A recorded pin is context for a question, never a reason to pass
+/// (D1, `pins`). The file also holds `node_trust`, the CA nodes
+/// (`{"boldsuck":"ca","kernal":"ca"}`, from [`CA_NODES`]); it is checked
+/// when loaded and not kept here, so this struct keeps 0.2.0's fields.
 #[derive(Debug, Clone)]
 pub struct Setup {
     pub registry: Registry,
     pub deployment: Value,
     /// Observer `i` at index `i - 1`.
     pub api_pins: Vec<[u8; 32]>,
+    /// Stagenet: by node; a node may be missing (D10).
     pub node_pins: BTreeMap<String, [u8; 32]>,
     /// The port base the mode was set up with (`APP` section 3). `None`
     /// for a setup written before bases existed, which always used 18700.
@@ -137,9 +147,24 @@ impl Setup {
             .ok_or("setup.json: api_pins")?;
         let mut node_pins = BTreeMap::new();
         if md.mode == Mode::Stagenet {
+            let recorded = v["node_pins"].as_object().ok_or("setup.json: node_pins")?;
             for (name, ..) in NODES {
-                let pin = v["node_pins"][name].as_str().and_then(|s| hex::decode32(s).ok()).ok_or("setup.json: node_pins")?;
-                node_pins.insert(name.to_string(), pin);
+                // D10: a node that waited at the first setup has no entry.
+                if let Some(p) = recorded.get(name) {
+                    let pin = p.as_str().and_then(|s| hex::decode32(s).ok()).ok_or("setup.json: node_pins")?;
+                    node_pins.insert(name.to_string(), pin);
+                }
+            }
+            match &v["node_trust"] {
+                Value::Null => {}
+                t => {
+                    let ok = t.as_object().is_some_and(|m| {
+                        m.iter().all(|(k, x)| layout::node(k).is_some() && matches!(x.as_str(), Some("ca") | Some("pin")))
+                    });
+                    if !ok {
+                        return Err("setup.json: node_trust".into());
+                    }
+                }
             }
         }
         let port_base = match &v["port_base"] {
@@ -160,25 +185,59 @@ impl Setup {
     }
 
     fn save(&self, md: &ModeDir) -> Result<(), String> {
-        write_json_atomic(
-            &md.setup_file(),
-            &json!({
-                "format": SETUP_FORMAT,
-                "mode": md.mode.name(),
-                "deployment": self.deployment,
-                "api_pins": self.api_pins.iter().map(|p| hex::encode(p)).collect::<Vec<_>>(),
-                "node_pins": self.node_pins.iter().map(|(k, p)| (k.clone(), json!(hex::encode(p)))).collect::<serde_json::Map<_, _>>(),
-                "port_base": self.base(),
-                "created_at": now(),
-            }),
-        )
+        let mut v = json!({
+            "format": SETUP_FORMAT,
+            "mode": md.mode.name(),
+            "deployment": self.deployment,
+            "api_pins": self.api_pins.iter().map(|p| hex::encode(p)).collect::<Vec<_>>(),
+            "node_pins": self.node_pins.iter().map(|(k, p)| (k.clone(), json!(hex::encode(p)))).collect::<serde_json::Map<_, _>>(),
+            "port_base": self.base(),
+            "created_at": now(),
+        });
+        if md.mode == Mode::Stagenet {
+            v["node_trust"] = node_trust();
+        }
+        write_json_atomic(&md.setup_file(), &v)
     }
+}
 
-    pub fn node_endpoint(&self, name: &str) -> Result<Value, String> {
-        let (_, _, host, port) = layout::node(name).ok_or("unknown node")?;
-        let pin = self.node_pins.get(name).ok_or("no pin for node")?;
-        Ok(json!({"url": format!("https://{host}:{port}"), "tls_fingerprint": hex::encode(pin)}))
-    }
+/// `setup.json`'s `node_trust` (D10): `{"boldsuck":"ca","kernal":"ca"}`.
+pub fn node_trust() -> Value {
+    Value::Object(CA_NODES.iter().map(|c| (c.0.to_string(), json!("ca"))).collect())
+}
+
+/// Whether the stagenet `setup.json` lacks this version's `node_trust`
+/// (a 0.2.0 file): the next check that passes saves it.
+fn lacks_node_trust(md: &ModeDir) -> bool {
+    md.mode == Mode::Stagenet && read_json(&md.setup_file()).map(|v| v["node_trust"] != node_trust()).unwrap_or(true)
+}
+
+/// Node `name`'s daemon endpoint as observer.json and coordinator.json take
+/// it (shared input ENDPOINT_JSON): `{"url","tls_fingerprint":HEX}` for a
+/// pin, `{"url","tls_fingerprint":"","tls_roots":"kernal"|"boldsuck"}` in
+/// CA mode.
+pub fn node_endpoint(name: &str, trust: &Trust) -> Result<Value, String> {
+    let (_, _, host, port) = layout::node(name).ok_or("unknown node")?;
+    let url = format!("https://{host}:{port}");
+    Ok(match trust {
+        Trust::Pin(p) => json!({"url": url, "tls_fingerprint": hex::encode(p)}),
+        Trust::Ca { roots, .. } => json!({"url": url, "tls_fingerprint": "", "tls_roots": roots.name()}),
+    })
+}
+
+/// The pilot's daemon client for node `name` (its own chain reads, design
+/// D2): pinned, or in CA mode, checked again at each connection.
+fn node_client(name: &str, trust: &Trust, timeout: Duration) -> Result<DaemonClient, String> {
+    let (_, _, host, port) = layout::node(name).ok_or("unknown node")?;
+    let url = format!("https://{host}:{port}");
+    let tls = match trust {
+        Trust::Pin(p) => xmr_monero::DaemonTls::Pin(*p),
+        Trust::Ca { roots, .. } => xmr_monero::DaemonTls::Ca {
+            roots: xmr_monero::tls::Roots::from_name(roots.name()).ok_or("an unknown root set")?,
+            host: host.to_string(),
+        },
+    };
+    DaemonClient::with_tls(&url, timeout, Some(&tls))
 }
 
 /// Run one of the alpha's programs and read the one line of 64 lowercase
@@ -204,9 +263,9 @@ pub fn ensure_setup(
     ensure_setup_at(layout, md, lane, progress, cancelled, layout::DEFAULT_BASE)
 }
 
-/// Set the mode up on first use with port base `base`, which `setup.json`
-/// then records, or load what was set up. A mode set up with another base
-/// is refused ("this mode was set up with port base N", `APP` section 3).
+/// The 0.2.0 entry point, kept until the engine moves to
+/// [`ensure_setup_planned`] (P1b): the same check, but any waiting node
+/// stops the start, as in 0.2.0.
 pub fn ensure_setup_at(
     layout: &Layout,
     md: &ModeDir,
@@ -215,18 +274,97 @@ pub fn ensure_setup_at(
     cancelled: &dyn Fn() -> bool,
     base: u16,
 ) -> Result<Setup, String> {
-    let obs = &layout.programs.observer;
-    let cert = |name: &str, host: &str, port: u16, lane: &Lane| {
-        hex_line(obs, &["tls-fingerprint".into(), format!("{host}:{port}")], lane, &format!("fetching the certificate of the stagenet node {name}"))
-    };
-    ensure_setup_with(layout, md, lane, progress, cancelled, base, &cert)
+    let (setup, plan) = ensure_setup_planned(layout, md, lane, progress, cancelled, base)?;
+    match plan.check.wait.values().next() {
+        Some(w) => Err(w.text.clone()),
+        None => Ok(setup),
+    }
 }
 
-/// A stagenet node's certificate fetch: the observer's `tls-fingerprint`
-/// (tests give a stand-in).
-type NodeCert<'a> = &'a (dyn Fn(&str, &str, u16, &Lane) -> Result<[u8; 32], String> + Sync);
+/// Set the mode up on first use with port base `base`, which `setup.json`
+/// then records, or load what was set up; on stagenet, check the five nodes
+/// (design D1) and plan the start: which observers run and the
+/// coordinator's and funder's nodes (D2). A mode set up with another base
+/// is refused ("this mode was set up with port base N", `APP` section 3).
+/// Fewer than [`THRESHOLD`] runnable observers stop the start with one
+/// message naming every waiting node ([`plan_start`]); the questions are
+/// asked either way.
+pub fn ensure_setup_planned(
+    layout: &Layout,
+    md: &ModeDir,
+    lane: &Lane,
+    progress: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
+    base: u16,
+) -> Result<(Setup, StartPlan), String> {
+    let look = |name: &str, host: &str, port: u16, lane: &Lane| look_node(layout, name, host, port, lane);
+    ensure_setup_with(layout, md, lane, progress, cancelled, base, &look, &crate::pins::emit)
+}
 
-/// [`ensure_setup_at`] with the node certificate fetch `cert`.
+/// What a stagenet node shows now: the observer's `tls-verify` for a CA
+/// node, `tls-fingerprint` for the others (tests give a stand-in).
+type NodeLook<'a> = &'a (dyn Fn(&str, &str, u16, &Lane) -> NodeSeen + Sync);
+
+/// Run `xmr-observer tls-verify HOST:PORT --roots NAME` (CA nodes, shared
+/// input TLS_VERIFY_CLI) or `tls-fingerprint HOST:PORT` (pinned nodes):
+/// one handshake each, which only reads the certificate.
+pub fn look_node(layout: &Layout, name: &str, host: &str, port: u16, lane: &Lane) -> NodeSeen {
+    let obs = &layout.programs.observer;
+    let at = format!("{host}:{port}");
+    match layout::ca_roots(name) {
+        Some(roots) => {
+            let args = ["tls-verify".to_string(), at, "--roots".into(), roots.name().into()];
+            match run_captured(&obs.to_path_buf(), &args, lane, Duration::from_secs(60)) {
+                Ok((true, out)) => parse_tls_verify(&out).unwrap_or_else(NodeSeen::Unreachable),
+                Ok((false, _)) => NodeSeen::Unreachable("tls-verify saw no certificate".into()),
+                Err(e) => NodeSeen::Unreachable(format!("tls-verify: {}", e.text())),
+            }
+        }
+        None => match hex_line(obs, &["tls-fingerprint".into(), at], lane, &format!("fetching the certificate of the stagenet node {name}")) {
+            Ok(fingerprint) => NodeSeen::Pinless { fingerprint },
+            Err(e) => NodeSeen::Unreachable(e),
+        },
+    }
+}
+
+/// `tls-verify`'s line: `{"valid":bool,"fingerprint":HEX,"reason":null|TEXT}`
+/// (the last non-empty line of its output), strictly.
+pub fn parse_tls_verify(out: &str) -> Result<NodeSeen, String> {
+    let line = out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let text = |e: xmr_pilot_json::BadJson| format!("tls-verify: {}", e.0);
+    let v = xmr_pilot_json::strict_json::parse(line.as_bytes()).map_err(text)?;
+    let o = xmr_pilot_json::strict_json::object(&v, &["valid", "fingerprint", "reason"], "tls-verify").map_err(text)?;
+    let valid = o.bool("valid").map_err(text)?;
+    let fingerprint = o.hex32("fingerprint").map_err(text)?;
+    let reason = match o.value("reason") {
+        Value::Null => None,
+        Value::String(r) => Some(r.chars().filter(|c| !c.is_control()).take(200).collect()),
+        _ => return Err("tls-verify.reason: expected null or a text".into()),
+    };
+    if valid && reason.is_some() {
+        return Err("tls-verify: a valid certificate with a reason".into());
+    }
+    Ok(NodeSeen::Checked { valid, fingerprint, reason })
+}
+
+/// What each of `names` shows now, looked at once (each on its own lane, so
+/// the check takes one handshake's time).
+fn look_nodes(look: NodeLook, names: &[&str]) -> BTreeMap<String, NodeSeen> {
+    thread::scope(|sc| {
+        let jobs: Vec<_> = NODES
+            .iter()
+            .filter(|n| names.contains(&n.0))
+            .map(|&(name, _, host, port)| (name, sc.spawn(move || look(name, host, port, &Lane::default()))))
+            .collect();
+        jobs.into_iter()
+            .map(|(name, job)| (name.to_string(), job.join().unwrap_or_else(|_| NodeSeen::Unreachable("the check panicked".into()))))
+            .collect()
+    })
+}
+
+/// [`ensure_setup_planned`] with the node look `look` and the questions'
+/// outbox `out`.
+#[allow(clippy::too_many_arguments)]
 fn ensure_setup_with(
     layout: &Layout,
     md: &ModeDir,
@@ -234,32 +372,38 @@ fn ensure_setup_with(
     progress: &dyn Fn(&str),
     cancelled: &dyn Fn() -> bool,
     base: u16,
-    cert: NodeCert,
-) -> Result<Setup, String> {
+    look: NodeLook,
+    out: &dyn Fn(&Value),
+) -> Result<(Setup, StartPlan), String> {
     let check = || if cancelled() { Err("stopped while setting up".to_string()) } else { Ok(()) };
     layout::check_mode_start(md.mode, base, &layout.data)?;
     if retire_old_setup(md)?.is_some() {
         progress("This version sets up its own stagenet observer set; the earlier version's set is kept aside, unused.");
     }
+    // At every stagenet start each node is looked at and judged on its own
+    // before any node is used (D1; RS L5, VB2-1 in 0.2.0). A node that
+    // passes has its certificate recorded (D10); one that waits is shown
+    // and asked, and its observers wait.
+    let check_nodes = |pins: &mut BTreeMap<String, [u8; 32]>| -> Result<NodeCheck, String> {
+        progress("Checking the certificates of the five stagenet nodes…");
+        check()?;
+        let names: Vec<&str> = NODES.iter().map(|n| n.0).collect();
+        let seen = look_nodes(look, &names);
+        check()?;
+        Ok(crate::pins::check_nodes(md, pins, &seen, out))
+    };
     if let Some(mut s) = Setup::load(md)? {
         layout::check_recorded_base(Some(s.base()), base)?;
-        // RS L5 (F01), VB2-1: at every stagenet start each node's
-        // certificate is fetched again and compared with the recorded pin
-        // before any node is used (`pins::recheck`). A change to the
-        // shipped or an accepted value is pinned and saved; any other is
-        // shown (`node_pin_mismatch`, expected = the recorded pin) and the
-        // start stops with nothing written. An unreachable node keeps its
-        // recorded pin.
-        if md.mode == Mode::Stagenet {
-            progress("Checking the certificates of the five stagenet nodes…");
-            check()?;
-            let now = fetch_node_certs(cert);
-            check()?;
-            if crate::pins::recheck(md, &mut s.node_pins, &now)? {
-                s.save(md)?;
-            }
+        if md.mode == Mode::Dev {
+            return Ok((s, StartPlan::dev()));
         }
-        return Ok(s);
+        let before = s.node_pins.clone();
+        let nodes = check_nodes(&mut s.node_pins)?;
+        if s.node_pins != before || lacks_node_trust(md) {
+            s.save(md)?;
+        }
+        let plan = plan_start(md.mode, nodes)?;
+        return Ok((s, plan));
     }
     progress(&format!("Setting up {} mode (first use): observer keys and the deployment…", md.mode.name()));
     private_dir(&md.root)?;
@@ -279,64 +423,201 @@ fn ensure_setup_with(
     let full = deployment_args(md.mode, &keys);
     let deployment = run_cli(&layout.programs.coordinator, &full, lane, Duration::from_secs(60)).map_err(|e| format!("deployment: {}", e.text()))?;
     let registry = parse_registry(&deployment, "deployment")?;
-    let node_pins = if md.mode == Mode::Stagenet {
-        progress("Checking the certificates of the five stagenet nodes…");
-        let fetch = |name: &str, host: &str, port: u16| {
-            check()?;
-            cert(name, host, port, lane)
-        };
-        pin_nodes(md, &fetch, &crate::pins::pin_node)?
-    } else {
-        BTreeMap::new()
-    };
+    let mut node_pins = BTreeMap::new();
+    let nodes = if md.mode == Mode::Stagenet { Some(check_nodes(&mut node_pins)?) } else { None };
+    // Saved with the nodes that passed (D10): a node that waits is pinned
+    // only once it passes, at a later check.
     let setup = Setup { registry, deployment, api_pins, node_pins, port_base: Some(base) };
     setup.save(md)?;
-    Ok(setup)
+    let plan = match nodes {
+        Some(nodes) => plan_start(md.mode, nodes)?,
+        None => StartPlan::dev(),
+    };
+    Ok((setup, plan))
 }
 
-/// The certificate each stagenet node shows now, fetched at once (each on
-/// its own lane, so the check takes one fetch's time); `None` for a node
-/// that could not be reached.
-fn fetch_node_certs(cert: NodeCert) -> BTreeMap<String, Option<[u8; 32]>> {
-    thread::scope(|sc| {
-        let jobs: Vec<_> = NODES.iter().map(|&(name, _, host, port)| (name, sc.spawn(move || cert(name, host, port, &Lane::default())))).collect();
-        jobs.into_iter()
-            .map(|(name, job)| {
-                let got = match job.join() {
-                    Ok(Ok(p)) => Some(p),
-                    Ok(Err(e)) => {
-                        crate::diag!("{e}; the recorded pin is kept");
-                        None
-                    }
-                    Err(_) => None,
-                };
-                (name.to_string(), got)
-            })
-            .collect()
-    })
+/// The coordinator's and the funder's nodes for one start (design D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChosenNodes {
+    pub coordinator: &'static str,
+    /// `None`: no node can take the funder; the funder is unavailable and
+    /// the stack runs.
+    pub funder: Option<&'static str>,
 }
 
-/// The five stagenet nodes' pins for a new setup (RS L5, F01): each node's
-/// certificate is fetched (`fetch`: the observer's `tls-fingerprint`, which
-/// only reads the certificate) and then checked by `pin`
-/// ([`crate::pins::pin_node`]) before anything uses the node. The shipped
-/// value, or one the user accepted earlier, is pinned silently; any other is
-/// shown (`node_pin_mismatch`) and stops the setup, so nothing is pinned and
-/// `setup.json` is not written. There is no pin on first use.
-#[allow(clippy::type_complexity)]
-fn pin_nodes(
-    md: &ModeDir,
-    fetch: &dyn Fn(&str, &str, u16) -> Result<[u8; 32], String>,
-    pin: &dyn Fn(&ModeDir, &str, &str, u16, [u8; 32]) -> Result<[u8; 32], String>,
-) -> Result<BTreeMap<String, [u8; 32]>, String> {
-    // Questions of earlier checks are no longer asked (VR2-1).
-    crate::pins::clear_pending(md.mode);
-    let mut node_pins = BTreeMap::new();
-    for (name, _, host, port) in NODES {
-        let got = fetch(name, host, port)?;
-        node_pins.insert(name.to_string(), pin(md, name, host, port, got)?);
+/// What a start runs with (design D1, D2): the node check, the observers
+/// that run, and the chosen nodes. Dev: all five observers, no nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartPlan {
+    /// Empty in dev.
+    pub check: NodeCheck,
+    /// Observers 1 to 5 that run.
+    pub runnable: BTreeSet<usize>,
+    /// Stagenet only.
+    pub nodes: Option<ChosenNodes>,
+}
+
+impl StartPlan {
+    pub fn dev() -> StartPlan {
+        StartPlan { check: NodeCheck::default(), runnable: (1..=OBSERVERS).collect(), nodes: None }
     }
-    Ok(node_pins)
+
+    /// The 0.2.0 plan of a loaded setup, for the 0.2.0 entry points: every
+    /// node with a recorded pin passes by it, a node without one waits.
+    /// Tests only (VR V5): a recorded pin alone never passes in a start
+    /// (D1, R1-H1).
+    #[cfg(test)]
+    pub fn from_setup(mode: Mode, setup: &Setup) -> StartPlan {
+        if mode == Mode::Dev {
+            return StartPlan::dev();
+        }
+        let check = NodeCheck::passing(|n| setup.node_pins.get(n).map(|p| Trust::Pin(*p)));
+        let runnable = runnable(&check);
+        let nodes = choose_nodes(&check, &runnable).ok();
+        StartPlan { check, runnable, nodes }
+    }
+
+    /// Node `name`'s trust at this start, if it passed.
+    pub fn trust(&self, name: &str) -> Option<&Trust> {
+        self.check.pass.get(name)
+    }
+
+    /// The waiting nodes that observer `i` (1 to 5) uses: empty for an
+    /// observer that runs.
+    pub fn waiting_for(&self, i: usize) -> Vec<String> {
+        let (main, cross) = ASSIGN[i - 1];
+        [main, cross].into_iter().filter(|n| self.check.wait.contains_key(*n)).map(str::to_string).collect()
+    }
+
+    /// The state's `nodes` (shared input STATE): `{"coordinator", "funder":
+    /// NODE|null, "waiting": [node]}`; `null` in dev.
+    pub fn nodes_json(&self) -> Value {
+        match self.nodes {
+            None => Value::Null,
+            Some(c) => json!({"coordinator": c.coordinator, "funder": c.funder, "waiting": self.check.wait.keys().collect::<Vec<_>>()}),
+        }
+    }
+}
+
+/// Design D1: observer `i` runs iff both nodes of `ASSIGN[i]` pass.
+pub fn runnable(check: &NodeCheck) -> BTreeSet<usize> {
+    check.runnable()
+}
+
+/// Each node's count of this computer's wallet connections (design D2):
+/// one per running observer on its main node, the coordinator's and the
+/// funder's.
+pub fn wallet_connections(runnable: &BTreeSet<usize>, nodes: Option<&ChosenNodes>) -> BTreeMap<&'static str, usize> {
+    let mut count: BTreeMap<&'static str, usize> = NODES.iter().map(|n| (n.0, 0)).collect();
+    for i in runnable {
+        *count.entry(ASSIGN[i - 1].0).or_default() += 1;
+    }
+    if let Some(c) = nodes {
+        *count.entry(c.coordinator).or_default() += 1;
+        if let Some(f) = c.funder {
+            *count.entry(f).or_default() += 1;
+        }
+    }
+    count
+}
+
+/// Design D2: the coordinator's node is the first of [`COORD_ORDER`] that
+/// passes and stays within [`WALLET_CONNECTIONS_PER_NODE`]; then the
+/// funder's, from [`FUNDER_ORDER`], among the nodes that also give its
+/// wallet RPC a certificate to pin (D8: a CA node not reached at this start
+/// does not). No coordinator node stops the start; no funder node leaves
+/// the funder unavailable.
+pub fn choose_nodes(check: &NodeCheck, runnable: &BTreeSet<usize>) -> Result<ChosenNodes, String> {
+    let mut count = wallet_connections(runnable, None);
+    let fits = |count: &BTreeMap<&'static str, usize>, n: &str| count.get(n).copied().unwrap_or(0) < WALLET_CONNECTIONS_PER_NODE;
+    // VR V2: a node reached at this start first; one that was not reached
+    // only when no reached node fits.
+    let first = |order: [&'static str; 5], ok: &dyn Fn(&str) -> bool, count: &BTreeMap<&'static str, usize>| {
+        let fit = |n: &&'static str| ok(n) && fits(count, n);
+        order.into_iter().filter(|n| check.reached.contains(*n)).find(fit).or_else(|| order.into_iter().find(fit))
+    };
+    let coordinator = first(COORD_ORDER, &|n| check.pass.contains_key(n), &count).ok_or_else(|| {
+        let waiting: Vec<String> = check.wait.keys().cloned().collect();
+        format!(
+            "No stagenet node can take the coordinator: {} wait{}, and the others carry {WALLET_CONNECTIONS_PER_NODE} of this computer's wallet connections.",
+            crate::pins::and_list(&waiting),
+            if waiting.len() == 1 { "s" } else { "" }
+        )
+    })?;
+    *count.entry(coordinator).or_default() += 1;
+    let funder = first(FUNDER_ORDER, &|n| check.pass.get(n).and_then(Trust::wallet_pin).is_some(), &count);
+    Ok(ChosenNodes { coordinator, funder })
+}
+
+/// "observers 1, 3 and 4" (or "observer 2").
+fn observer_numbers(users: &[usize]) -> String {
+    let n: Vec<String> = users.iter().map(usize::to_string).collect();
+    format!("observer{} {}", if n.len() == 1 { "" } else { "s" }, crate::pins::and_list(&n))
+}
+
+/// Design D1 and D2 from a mode's node check: the observers that run, and
+/// the chosen nodes. Fewer than [`THRESHOLD`] runnable observers stop the
+/// start, with one message naming every waiting node and the observers it
+/// holds: "Only 2 of 5 observers can run: the certificate of boldsuck
+/// changed (observers 1, 3 and 4 use it). Answer the question below, then
+/// start again."
+pub fn plan_start(mode: Mode, check: NodeCheck) -> Result<StartPlan, String> {
+    if mode == Mode::Dev {
+        return Ok(StartPlan::dev());
+    }
+    let runnable = runnable(&check);
+    if runnable.len() < usize::from(THRESHOLD) {
+        let parts: Vec<String> = check
+            .wait
+            .iter()
+            .map(|(n, w)| {
+                let users = observer_numbers(&layout::users_of(n));
+                match w.asked {
+                    true => format!("the certificate of {n} changed ({users} use it)"),
+                    false => format!("{n} could not be reached ({users} use it)"),
+                }
+            })
+            .collect();
+        let asked = check.wait.values().filter(|w| w.asked).count();
+        let tail = match asked {
+            0 => "Start again when the nodes can be reached.",
+            1 => "Answer the question below, then start again.",
+            _ => "Answer the questions below, then start again.",
+        };
+        return Err(format!("Only {} of {OBSERVERS} observers can run: {}. {tail}", runnable.len(), parts.join("; ")));
+    }
+    let nodes = choose_nodes(&check, &runnable)?;
+    debug_assert!(wallet_connections(&runnable, Some(&nodes)).values().all(|c| *c <= WALLET_CONNECTIONS_PER_NODE));
+    Ok(StartPlan { check, runnable, nodes: Some(nodes) })
+}
+
+/// D4's join, while the stack of the mode runs: look at `names` again
+/// (the node the user just trusted), judge them on top of `current`
+/// without forgetting any question (R1-M2), record what passed in
+/// `setup.json`, and return the new plan with the observers that can now
+/// run and did not. The coordinator's and funder's nodes stay as chosen
+/// (D2). The caller writes their configs ([`write_observer_config`]) and
+/// starts them ([`start_observer_in`]).
+pub fn join_check(layout: &Layout, md: &ModeDir, setup: &mut Setup, current: &StartPlan, names: &[&str]) -> Result<(StartPlan, Vec<usize>), String> {
+    let look = |name: &str, host: &str, port: u16, lane: &Lane| look_node(layout, name, host, port, lane);
+    join_check_with(md, setup, current, names, &look, &crate::pins::emit)
+}
+
+fn join_check_with(md: &ModeDir, setup: &mut Setup, current: &StartPlan, names: &[&str], look: NodeLook, out: &dyn Fn(&Value)) -> Result<(StartPlan, Vec<usize>), String> {
+    if md.mode != Mode::Stagenet {
+        return Ok((current.clone(), Vec::new()));
+    }
+    let seen = look_nodes(look, names);
+    let before = setup.node_pins.clone();
+    let check = crate::pins::check_some(md, &mut setup.node_pins, &seen, &current.check, out);
+    if setup.node_pins != before || lacks_node_trust(md) {
+        setup.save(md)?;
+    }
+    let runnable = runnable(&check);
+    let joining: Vec<usize> = runnable.difference(&current.runnable).copied().collect();
+    let plan = StartPlan { check, runnable, nodes: current.nodes };
+    debug_assert!(wallet_connections(&plan.runnable, plan.nodes.as_ref()).values().all(|c| *c <= WALLET_CONNECTIONS_PER_NODE));
+    Ok((plan, joining))
 }
 
 /// `xmr-coordinator deployment …` for a new set of `mode` with the
@@ -358,53 +639,47 @@ fn deployment_args(mode: Mode, keys: &[[u8; 32]]) -> Vec<String> {
 pub const NOT_AFTER_LEZ_HEIGHT: &str = "100000000";
 
 /// Write each observer's `observer.json` and the coordinator's
-/// `coordinator.json` from the setup and the alpha folder's programs. Done
-/// at every start, so the programs' paths follow the alpha folder. The
-/// ports come from the setup's recorded base. The coordinator always runs
-/// with `lez_agreement_required` (`APP` section 3): it refuses to attest an
-/// agreement whose LEZ agreement record is missing.
+/// `coordinator.json` from the setup alone (the 0.2.0 entry point, kept
+/// until the engine moves to [`write_configs_for`]): every node by its
+/// recorded pin ([`StartPlan::from_setup`]). Tests only (VR V5).
+#[cfg(test)]
 pub fn write_configs(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<(), String> {
+    write_configs_for(layout, md, setup, &StartPlan::from_setup(md.mode, setup))
+}
+
+/// The per-request timeout of the coordinator's asks to the observers, in
+/// seconds (design D12, shared input COORD_CONFIG): `coordinator.json`'s
+/// `observer_timeout_seconds`, a decimal string like the other seconds.
+pub fn observer_timeout_seconds(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Dev => "60",
+        Mode::Stagenet => "120",
+    }
+}
+
+/// Write `observer.json` for each observer of `plan.runnable` (a waiting
+/// one keeps its old file, design 1.6) and the coordinator's
+/// `coordinator.json` from the setup, the plan and the alpha folder's
+/// programs. Done at every start, so the programs' paths follow the alpha
+/// folder. The ports come from the setup's recorded base. On stagenet each
+/// node's endpoint follows its trust at this start (pin or `tls_roots`), and
+/// the coordinator gets the chosen node (D2). The coordinator lists all
+/// five observers (a waiting one refuses connections at once, and one that
+/// joins later is already listed), always runs with `lez_agreement_required`
+/// (`APP` section 3), and gets `observer_timeout_seconds` (D12).
+pub fn write_configs_for(layout: &Layout, md: &ModeDir, setup: &Setup, plan: &StartPlan) -> Result<(), String> {
     let ports = Ports::at(md.mode, setup.base());
-    let dev_daemon = json!({"url": format!("http://127.0.0.1:{}", ports.monerod_rpc), "tls_fingerprint": ""});
-    let wallet_rpc = layout.programs.wallet_rpc.display().to_string();
-    let not_after = NOT_AFTER_LEZ_HEIGHT;
-    let (tip_age, recheck) = match md.mode {
-        Mode::Dev => ("0", "30"),
-        Mode::Stagenet => ("1800", "600"),
-    };
-    for i in 1..=OBSERVERS {
-        let (daemon, cross, notes) = match md.mode {
-            Mode::Dev => (dev_daemon.clone(), Value::Null, "xmr-pilot dev mode: the local regtest daemon".to_string()),
-            Mode::Stagenet => {
-                let (main, cross) = ASSIGN[i - 1];
-                (setup.node_endpoint(main)?, setup.node_endpoint(cross)?, format!("xmr-pilot stagenet: main {main}, cross-check {cross}"))
-            }
-        };
-        let cfg = json!({
-            "observer_id": format!("observer-{i}"),
-            "network": md.mode.network(),
-            "daemon": daemon,
-            "cross_check_daemon": cross,
-            "wallet_rpc_binary": wallet_rpc,
-            "wallet_rpc_port": ports.observer_wallet[i - 1],
-            "api_port": ports.observer_api[i - 1],
-            "app_id": APP_ID,
-            "min_confirmations": K.to_string(),
-            "max_amount_atomic": MAX_AMOUNT_ATOMIC.to_string(),
-            "max_not_after_lez_height": not_after,
-            "max_tip_age_seconds": tip_age,
-            "restore_span_blocks": "21600",
-            "recheck_seconds": recheck,
-            "deployment": setup.deployment,
-            "notes": notes,
-        });
-        write_json_atomic(&md.observer_dir(i).join("observer.json"), &cfg)?;
+    for i in plan.runnable.iter().copied() {
+        write_observer_config(layout, md, setup, plan, i)?;
     }
     let cdir = md.coordinator_dir();
     private_dir(&cdir)?;
     let daemon = match md.mode {
-        Mode::Dev => dev_daemon,
-        Mode::Stagenet => setup.node_endpoint(COORD_NODE)?,
+        Mode::Dev => dev_daemon(&ports),
+        Mode::Stagenet => {
+            let c = plan.nodes.as_ref().ok_or("no stagenet node can take the coordinator")?.coordinator;
+            node_endpoint(c, plan.trust(c).ok_or("the coordinator's node did not pass")?)?
+        }
     };
     let observers: Vec<Value> = (1..=OBSERVERS)
         .map(|i| {
@@ -426,16 +701,74 @@ pub fn write_configs(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<(),
         &json!({
             "network": md.mode.network(),
             "daemon": daemon,
-            "wallet_rpc_binary": wallet_rpc,
+            "wallet_rpc_binary": layout.programs.wallet_rpc.display().to_string(),
             "wallet_rpc_port": ports.coordinator_wallet,
             "app_id": APP_ID,
             "confirmations_required": K.to_string(),
-            "not_after_lez_height": not_after,
+            "not_after_lez_height": NOT_AFTER_LEZ_HEIGHT,
             "lez_agreement_required": true,
+            "observer_timeout_seconds": observer_timeout_seconds(md.mode),
             "deployment": setup.deployment,
             "observers": observers,
         }),
     )
+}
+
+/// The dev daemon's endpoint: the mode's own regtest monerod.
+fn dev_daemon(ports: &Ports) -> Value {
+    json!({"url": format!("http://127.0.0.1:{}", ports.monerod_rpc), "tls_fingerprint": ""})
+}
+
+/// Write observer `i`'s `observer.json` (1 to 5) for `plan`: also used by
+/// D4's join for an observer that can run now. Its main and cross-check
+/// nodes must both pass (stagenet). With a test port base,
+/// `XMR_PILOT_TEST_OBSERVER_DAEMON=i=URL` replaces observer `i`'s main
+/// daemon (the e2e run with a slow observer; ignored otherwise).
+pub fn write_observer_config(layout: &Layout, md: &ModeDir, setup: &Setup, plan: &StartPlan, i: usize) -> Result<(), String> {
+    let overrides = layout::test_observer_daemons(std::env::var(layout::TEST_OBSERVER_DAEMON_ENV).ok().as_deref(), setup.base(), &layout.data)?;
+    write_observer_config_with(layout, md, setup, plan, i, &overrides)
+}
+
+fn write_observer_config_with(layout: &Layout, md: &ModeDir, setup: &Setup, plan: &StartPlan, i: usize, overrides: &BTreeMap<usize, String>) -> Result<(), String> {
+    if !(1..=OBSERVERS).contains(&i) {
+        return Err(format!("observer-{i}: no such observer"));
+    }
+    let ports = Ports::at(md.mode, setup.base());
+    let (tip_age, recheck) = match md.mode {
+        Mode::Dev => ("0", "30"),
+        Mode::Stagenet => ("1800", "600"),
+    };
+    let (mut daemon, cross, mut notes) = match md.mode {
+        Mode::Dev => (dev_daemon(&ports), Value::Null, "xmr-pilot dev mode: the local regtest daemon".to_string()),
+        Mode::Stagenet => {
+            let (main, cross) = ASSIGN[i - 1];
+            let trust = |n: &str| plan.trust(n).ok_or_else(|| format!("observer-{i} waits for the stagenet node {n}"));
+            (node_endpoint(main, trust(main)?)?, node_endpoint(cross, trust(cross)?)?, format!("xmr-pilot stagenet: main {main}, cross-check {cross}"))
+        }
+    };
+    if let Some(url) = overrides.get(&i) {
+        daemon = json!({"url": url, "tls_fingerprint": ""});
+        notes = format!("{notes}; test override: main daemon {url}");
+    }
+    let cfg = json!({
+        "observer_id": format!("observer-{i}"),
+        "network": md.mode.network(),
+        "daemon": daemon,
+        "cross_check_daemon": cross,
+        "wallet_rpc_binary": layout.programs.wallet_rpc.display().to_string(),
+        "wallet_rpc_port": ports.observer_wallet[i - 1],
+        "api_port": ports.observer_api[i - 1],
+        "app_id": APP_ID,
+        "min_confirmations": K.to_string(),
+        "max_amount_atomic": MAX_AMOUNT_ATOMIC.to_string(),
+        "max_not_after_lez_height": NOT_AFTER_LEZ_HEIGHT,
+        "max_tip_age_seconds": tip_age,
+        "restore_span_blocks": "21600",
+        "recheck_seconds": recheck,
+        "deployment": setup.deployment,
+        "notes": notes,
+    });
+    write_json_atomic(&md.observer_dir(i).join("observer.json"), &cfg)
 }
 
 /// The coordinator's wallet RPC settings beside its `coordinator.json`:
@@ -467,8 +800,27 @@ pub fn wallet_runtime_dir(md: &ModeDir) -> Option<PathBuf> {
     }
 }
 
-/// The payer's (dev) or funder's (stagenet) wallet RPC configuration.
+/// The payer's (dev) or funder's (stagenet) wallet RPC configuration, with
+/// the funder on the first node of [`FUNDER_ORDER`] that has a recorded pin
+/// (the 0.2.0 node; the stale sweep needs only its folder and port). A
+/// start uses [`wallet_config_on`] with the plan's funder node.
 fn wallet_config(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<WalletRpcConfig, String> {
+    let funder = FUNDER_ORDER.into_iter().find_map(|n| setup.node_pins.get(n).map(|p| (n, *p)));
+    wallet_config_on(layout, md, setup, funder)
+}
+
+/// The funder's node at this start (design D2, D8): its name and the
+/// certificate its wallet RPC is pinned to (the pin, or the CA-valid
+/// certificate just seen).
+pub fn funder_node(plan: &StartPlan) -> Result<(&'static str, [u8; 32]), String> {
+    let name = plan.nodes.as_ref().and_then(|c| c.funder).ok_or("no stagenet node can take the funder at this start")?;
+    let pin = plan.trust(name).and_then(Trust::wallet_pin).ok_or("the funder's node has no certificate to pin")?;
+    Ok((name, pin))
+}
+
+/// [`wallet_config`] with the funder on `funder` (name, pinned
+/// certificate); ignored in dev.
+fn wallet_config_on(layout: &Layout, md: &ModeDir, setup: &Setup, funder: Option<(&str, [u8; 32])>) -> Result<WalletRpcConfig, String> {
     let ports = Ports::at(md.mode, setup.base());
     Ok(match md.mode {
         Mode::Dev => WalletRpcConfig {
@@ -483,12 +835,13 @@ fn wallet_config(layout: &Layout, md: &ModeDir, setup: &Setup) -> Result<WalletR
             log_file: md.secrets_dir().join("payer-wallet-rpc.log"),
         },
         Mode::Stagenet => {
-            let (_, _, host, port) = layout::node(FUNDER_NODE).ok_or("unknown node")?;
+            let (name, pin) = funder.ok_or("no pin for the funder's node")?;
+            let (_, _, host, port) = layout::node(name).ok_or("unknown node")?;
             WalletRpcConfig {
                 binary: layout.programs.wallet_rpc.clone(),
                 network: WalletNetwork::Stagenet,
                 daemon_address: format!("{host}:{port}"),
-                daemon_tls_pin: Some(*setup.node_pins.get(FUNDER_NODE).ok_or("no pin for the funder's node")?),
+                daemon_tls_pin: Some(pin),
                 trusted_daemon: false,
                 wallet_dir: layout.funder_wallet_dir(),
                 port: ports.wallet,
@@ -567,8 +920,10 @@ pub struct Run {
     pub registry: Registry,
     pub apis: Vec<ObserverApi>,
     /// The pilot's own chain reads: the dev monerod, or the stagenet
-    /// coordinator's pinned node.
+    /// coordinator's node (D2), pinned or in CA mode.
     pub reads: Mutex<DaemonClient>,
+    /// What the start runs with (D1, D2); D4's join updates it.
+    pub plan: Mutex<StartPlan>,
     pub dev: Option<DevDaemon>,
     pub monerod: Mutex<Option<Proc>>,
     pub observers: Mutex<Vec<Option<Proc>>>,
@@ -599,7 +954,18 @@ pub struct Run {
 }
 
 impl Run {
+    /// The 0.2.0 entry point, kept until the engine moves to
+    /// [`Run::with_plan`]: every node by its recorded pin. Tests only (VR
+    /// V5).
+    #[cfg(test)]
     pub fn new(layout: &Layout, md: ModeDir, setup: &Setup) -> Result<Run, String> {
+        let plan = StartPlan::from_setup(md.mode, setup);
+        Run::with_plan(layout, md, setup, plan)
+    }
+
+    /// A run of `plan` (D1, D2): on stagenet the pilot reads its chain from
+    /// the coordinator's chosen node.
+    pub fn with_plan(layout: &Layout, md: ModeDir, setup: &Setup, plan: StartPlan) -> Result<Run, String> {
         let base = setup.base();
         let ports = Ports::at(md.mode, base);
         let (reads, dev) = match md.mode {
@@ -608,12 +974,13 @@ impl Run {
                 (dev.client()?, Some(dev))
             }
             Mode::Stagenet => {
-                let (_, _, host, port) = layout::node(COORD_NODE).ok_or("unknown node")?;
-                let pin = *setup.node_pins.get(COORD_NODE).ok_or("no pin for the coordinator's node")?;
-                (DaemonClient::new(&format!("https://{host}:{port}"), Duration::from_secs(30), Some(pin))?, None)
+                let c = plan.nodes.as_ref().ok_or("no stagenet node can take the coordinator")?.coordinator;
+                let trust = plan.trust(c).ok_or("the coordinator's node did not pass")?;
+                (node_client(c, trust, Duration::from_secs(30))?, None)
             }
         };
         Ok(Run {
+            plan: Mutex::new(plan),
             mode: md.mode,
             base,
             apis: observer_apis(&md, setup),
@@ -848,7 +1215,14 @@ pub fn start_monerod(run: &Run, progress: &dyn Fn(&str)) -> Result<(), String> {
 /// wallet. The pid file is written as soon as the child exists, so a crash
 /// during the start still leaves its pid for the next start.
 pub fn start_wallet(run: &Run, setup: &Setup, progress: &dyn Fn(&str)) -> Result<(), String> {
-    let cfg = wallet_config(&run.layout, &run.md, setup)?;
+    // Stagenet: the funder on the node chosen at this start (D2), pinned to
+    // the certificate checked at this start (D8). No such node: the funder
+    // is unavailable and the stack runs (the engine's existing path).
+    let funder = match run.mode {
+        Mode::Dev => None,
+        Mode::Stagenet => Some(funder_node(&run.plan.lock().unwrap_or_else(|e| e.into_inner()))?),
+    };
+    let cfg = wallet_config_on(&run.layout, &run.md, setup, funder)?;
     private_dir(&run.md.secrets_dir())?;
     let (file, password) = match run.mode {
         Mode::Dev => {
@@ -1058,9 +1432,19 @@ pub fn start_observer_in(run: &Run, i: usize) -> Result<(), String> {
 
 /// Start the five observers at once.
 pub fn start_observers(run: &Run, progress: &dyn Fn(&str)) -> Result<(), String> {
-    progress("Starting the five observers…");
+    let all: BTreeSet<usize> = (1..=OBSERVERS).collect();
+    start_observers_of(run, &all, progress)
+}
+
+/// Start the observers of `which` (1 to 5; the plan's runnable set, D1) at
+/// once. Any failure fails the start.
+pub fn start_observers_of(run: &Run, which: &BTreeSet<usize>, progress: &dyn Fn(&str)) -> Result<(), String> {
+    progress(&match which.len() {
+        OBSERVERS => "Starting the five observers…".to_string(),
+        n => format!("Starting {n} of the {OBSERVERS} observers…"),
+    });
     let results: Vec<Result<(), String>> = thread::scope(|sc| {
-        let handles: Vec<_> = (1..=OBSERVERS).map(|i| sc.spawn(move || start_observer_in(run, i))).collect();
+        let handles: Vec<_> = which.iter().copied().filter(|i| (1..=OBSERVERS).contains(i)).map(|i| sc.spawn(move || start_observer_in(run, i))).collect();
         handles
             .into_iter()
             .enumerate()
@@ -1841,13 +2225,15 @@ impl SequencerDeployment {
     }
 
     /// Both binaries match the sha256s the deployment recorded at `init`
-    /// (`APP` section 3), checked before each sequencer start.
+    /// (`APP` section 3), checked before each sequencer start. Its refusals
+    /// are the texts of [`binaries_refusal`] (0.2.1 design D18:
+    /// `binaries_changed`).
     pub fn check_binaries(&self) -> Result<(), String> {
         for name in LEZ_BINARIES {
-            let want = self.binaries_sha256.get(name).ok_or(format!("the LEZ deployment recorded no sha256 for {name}"))?;
-            let have = xmr_lez_client::files::sha256_file(&self.bin_dir.join(name)).map_err(|_| format!("the LEZ binary {name} cannot be read"))?;
+            let want = self.binaries_sha256.get(name).ok_or_else(|| binaries_refusal(name, BinariesWhy::NotRecorded))?;
+            let have = xmr_lez_client::files::sha256_file(&self.bin_dir.join(name)).map_err(|_| binaries_refusal(name, BinariesWhy::Unreadable))?;
             if &have != want {
-                return Err(format!("the LEZ binary {name} is not the one the deployment recorded (sha256 differs)"));
+                return Err(binaries_refusal(name, BinariesWhy::Differs));
             }
         }
         Ok(())
@@ -1858,6 +2244,30 @@ impl SequencerDeployment {
     pub fn canonical_home(&self) -> PathBuf {
         fs::canonicalize(&self.home).unwrap_or_else(|_| self.home.clone())
     }
+}
+
+/// Why [`SequencerDeployment::check_binaries`] refused a binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinariesWhy {
+    NotRecorded,
+    Unreadable,
+    Differs,
+}
+
+/// The text of a `check_binaries` refusal for `name`.
+pub fn binaries_refusal(name: &str, why: BinariesWhy) -> String {
+    match why {
+        BinariesWhy::NotRecorded => format!("the LEZ deployment recorded no sha256 for {name}"),
+        BinariesWhy::Unreadable => format!("the LEZ binary {name} cannot be read"),
+        BinariesWhy::Differs => format!("the LEZ binary {name} is not the one the deployment recorded (sha256 differs)"),
+    }
+}
+
+/// Whether a sequencer start's error is a `check_binaries` refusal (0.2.1
+/// design D18, reason `binaries_changed`): the start functions pass its
+/// text on unchanged.
+pub fn is_binaries_refusal(e: &str) -> bool {
+    LEZ_BINARIES.iter().any(|n| [BinariesWhy::NotRecorded, BinariesWhy::Unreadable, BinariesWhy::Differs].iter().any(|w| e == binaries_refusal(n, *w)))
 }
 
 /// The dev LEZ deployment's folder, `<data>/dev/lez/dev` (`APP` section 3).
@@ -2848,11 +3258,26 @@ else:
         let d = SequencerDeployment::load(&fake.dir).unwrap();
         assert_eq!((d.port, d.home.clone(), d.bin_dir.clone()), (19340, fake.home.clone(), fake.bin.clone()));
         d.check_binaries().unwrap();
+        // 0.2.1 (D18): each refusal of check_binaries is `binaries_changed`;
+        // the start's other errors are not.
+        let wallet = fake.bin.join("wallet");
+        let kept = fs::read(&wallet).unwrap();
+        fs::write(&wallet, b"another build").unwrap();
+        let e = d.check_binaries().unwrap_err();
+        assert!(e.contains("wallet is not the one the deployment recorded") && is_binaries_refusal(&e), "{e}");
+        fs::remove_file(&wallet).unwrap();
+        let e = d.check_binaries().unwrap_err();
+        assert!(e.contains("wallet cannot be read") && is_binaries_refusal(&e), "{e}");
+        fs::write(&wallet, kept).unwrap();
+        d.check_binaries().unwrap();
+        for other in ["the LEZ deployment file cannot be read", "the dev LEZ deployment was set up with port 1, not 2", "lez_standalone.py start exited 1", ""] {
+            assert!(!is_binaries_refusal(other), "{other}");
+        }
         let mut v = read_json(&fake.dir.join("deployment.json")).unwrap();
         v["binaries_sha256"].as_object_mut().unwrap().remove("sequencer_service");
         write_json_atomic(&fake.dir.join("deployment.json"), &v).unwrap();
         let e = SequencerDeployment::load(&fake.dir).unwrap().check_binaries().unwrap_err();
-        assert!(e.contains("no sha256 for sequencer_service"), "{e}");
+        assert!(e.contains("no sha256 for sequencer_service") && is_binaries_refusal(&e), "{e}");
         v["sequencer_home"] = json!("relative/home");
         write_json_atomic(&fake.dir.join("deployment.json"), &v).unwrap();
         assert!(SequencerDeployment::load(&fake.dir).unwrap_err().contains("relative"));
@@ -3120,63 +3545,399 @@ else:
         NODES.iter().map(|n| (n.0.to_string(), crate::pins::expected(n.0).unwrap())).collect()
     }
 
-    /// RS L5 (F01): a new stagenet setup checks each fetched certificate
-    /// before the node is used. Matches pin silently; the first mismatch is
-    /// shown (`node_pin_mismatch`) and stops the setup with nothing pinned,
-    /// and no later node is even fetched. Only monerodevs-1 is ever made to
-    /// mismatch in these tests: a shown mismatch stays waiting in pins.rs's
-    /// process-wide list, and the pins.rs and main.rs tests answer for the
-    /// other nodes.
-    #[test]
-    fn f01_a_new_setup_pins_matching_nodes_silently_and_never_pins_a_mismatch() {
-        let _l = crate::pins::test_lock();
-        let s = Scratch::new("pins-new");
-        let l = layout(&s);
-        let md = l.mode(Mode::Stagenet);
-        let seen: Mutex<Vec<Value>> = Mutex::new(Vec::new());
-        let fetched: Mutex<Vec<String>> = Mutex::new(Vec::new());
-        let pin = |md: &ModeDir, name: &str, host: &str, port: u16, got: [u8; 32]| {
-            crate::pins::pin_node_with(md, name, host, port, got, &|v: &Value| seen.lock().unwrap().push(v.clone()))
-        };
-        // All five match: pinned as shipped, nothing shown.
-        let good = |name: &str, _: &str, _: u16| {
-            fetched.lock().unwrap().push(name.to_string());
-            Ok(crate::pins::expected(name).unwrap())
-        };
-        assert_eq!(pin_nodes(&md, &good, &pin).unwrap(), shipped_pins());
-        assert_eq!(fetched.lock().unwrap().len(), 5);
-        assert!(seen.lock().unwrap().is_empty());
-        // monerodevs-1 shows another certificate: refused and shown.
-        fetched.lock().unwrap().clear();
-        let bad = [0x5a; 32];
-        let first = |name: &str, _: &str, _: u16| {
-            fetched.lock().unwrap().push(name.to_string());
-            Ok(if name == "monerodevs-1" { bad } else { crate::pins::expected(name).unwrap() })
-        };
-        let e = pin_nodes(&md, &first, &pin).unwrap_err();
-        assert!(e.contains("monerodevs-1") && e.contains("Nothing was pinned"), "{e}");
-        assert_eq!(*fetched.lock().unwrap(), ["monerodevs-1"], "no node after the mismatch is used");
-        let shown = seen.lock().unwrap().clone();
-        assert_eq!(shown.len(), 2);
-        assert_eq!(shown[0]["event"], "node_pin_mismatch");
-        assert_eq!(shown[0]["node"], "monerodevs-1");
-        assert_eq!(shown[0]["host"], "node.monerodevs.org:38089");
-        assert_eq!(shown[0]["got"], hex::encode(&bad));
-        assert_eq!(shown[0]["expected"], crate::pins::EXPECTED[0].1);
-        assert_eq!(shown[1]["level"], "warning");
-        assert!(!md.setup_file().exists() && !md.node_pins_accepted_file().exists());
-        // The production path goes through `pins::pin_node`: same verdicts.
-        assert_eq!(pin_nodes(&md, &good, &crate::pins::pin_node).unwrap(), shipped_pins());
+    /// What a node shows by its shipped certificate (CA nodes: valid).
+    fn shipped_seen(name: &str) -> NodeSeen {
+        let fingerprint = crate::pins::expected(name).unwrap();
+        match layout::ca_roots(name) {
+            Some(_) => NodeSeen::Checked { valid: true, fingerprint, reason: None },
+            None => NodeSeen::Pinless { fingerprint },
+        }
     }
 
-    /// RS L5 (F01), VB2-1: a recorded stagenet `setup.json` is checked at
-    /// every start against the certificates the nodes show now, before any
-    /// node is used. The recorded pin shown again goes on; a renewed
-    /// certificate is shown with the recorded pin as expected and stops the
-    /// start with nothing written; once accepted, the next start pins it
-    /// and `setup.json` holds it. An unreachable node keeps its pin.
+    /// A check where the nodes of `pass` pass (CA nodes in CA mode with
+    /// their shipped certificate seen) and the others wait.
+    fn check_of(pass: &BTreeSet<&str>) -> NodeCheck {
+        NodeCheck::passing(|n| {
+            pass.contains(n).then(|| match layout::ca_roots(n) {
+                Some(roots) => Trust::Ca { roots, seen: crate::pins::expected(n) },
+                None => Trust::Pin(crate::pins::expected(n).unwrap()),
+            })
+        })
+    }
+
+    /// Design 1.10, T14: over all 32 pass/wait subsets of the five nodes,
+    /// the runnable set is D1's, the start runs iff at least 3 can, the
+    /// coordinator is always found then, no node carries more than 3 wallet
+    /// connections, and both chosen nodes pass.
     #[test]
-    fn f01_a_loaded_stagenet_setup_is_checked_before_any_node_is_used() {
+    fn the_32_pass_wait_subsets_give_d1s_observers_and_d2s_nodes() {
+        let mut starts = 0;
+        for mask in 0u32..32 {
+            let pass: BTreeSet<&str> = NODES.iter().enumerate().filter(|(k, _)| mask & (1 << k) != 0).map(|(_, n)| n.0).collect();
+            let check = check_of(&pass);
+            let want: BTreeSet<usize> = (1..=OBSERVERS).filter(|i| pass.contains(ASSIGN[i - 1].0) && pass.contains(ASSIGN[i - 1].1)).collect();
+            assert_eq!(runnable(&check), want, "{pass:?}");
+            match plan_start(Mode::Stagenet, check.clone()) {
+                Ok(plan) => {
+                    starts += 1;
+                    assert!(want.len() >= 3, "{pass:?}");
+                    assert_eq!(plan.runnable, want);
+                    let nodes = plan.nodes.unwrap();
+                    assert!(pass.contains(nodes.coordinator));
+                    // The first passing node of the order: the budget never
+                    // binds, since each node is one observer's main node.
+                    assert_eq!(Some(nodes.coordinator), COORD_ORDER.into_iter().find(|n| pass.contains(n)), "{pass:?}");
+                    assert_eq!(nodes.funder, FUNDER_ORDER.into_iter().find(|n| pass.contains(n)), "{pass:?}");
+                    let count = wallet_connections(&plan.runnable, Some(&nodes));
+                    assert!(count.values().all(|c| *c <= WALLET_CONNECTIONS_PER_NODE), "{pass:?}: {count:?}");
+                    for i in 1..=OBSERVERS {
+                        assert_eq!(plan.waiting_for(i).is_empty(), want.contains(&i));
+                    }
+                }
+                Err(e) => {
+                    assert!(want.len() < 3, "{pass:?}: {e}");
+                    assert!(e.starts_with(&format!("Only {} of 5 observers can run: ", want.len())), "{e}");
+                    // choose_nodes alone still finds a coordinator whenever any node passes.
+                    assert_eq!(choose_nodes(&check, &want).is_ok(), !pass.is_empty());
+                }
+            }
+        }
+        // All five pass (1); one waits, except boldsuck (4); monerodevs-2
+        // and kernal, which serve the same two observers (1).
+        assert_eq!(starts, 6);
+        // PLAN's examples: monerodevs-2 waits → 1, 3 and 4 run on kernal;
+        // kernal waits → boldsuck takes the coordinator; boldsuck waits →
+        // 2 of 5, the start stops with one message.
+        let all: BTreeSet<&str> = NODES.iter().map(|n| n.0).collect();
+        let but = |n: &str| all.iter().copied().filter(|x| *x != n).collect::<BTreeSet<_>>();
+        let p = plan_start(Mode::Stagenet, check_of(&but("monerodevs-2"))).unwrap();
+        assert_eq!(p.runnable, BTreeSet::from([1, 3, 4]));
+        assert_eq!(p.nodes, Some(ChosenNodes { coordinator: "kernal", funder: Some("monerodevs-3") }));
+        assert_eq!(p.waiting_for(2), ["monerodevs-2"]);
+        assert_eq!(p.nodes_json(), json!({"coordinator": "kernal", "funder": "monerodevs-3", "waiting": ["monerodevs-2"]}));
+        let p = plan_start(Mode::Stagenet, check_of(&but("kernal"))).unwrap();
+        assert_eq!(p.nodes.unwrap().coordinator, "boldsuck");
+        let p = plan_start(Mode::Stagenet, check_of(&but("monerodevs-3"))).unwrap();
+        assert_eq!(p.nodes, Some(ChosenNodes { coordinator: "kernal", funder: Some("boldsuck") }));
+        let mut c = check_of(&but("boldsuck"));
+        c.wait.get_mut("boldsuck").unwrap().asked = true;
+        assert_eq!(
+            plan_start(Mode::Stagenet, c).unwrap_err(),
+            "Only 2 of 5 observers can run: the certificate of boldsuck changed (observers 1, 3 and 4 use it). Answer the question below, then start again."
+        );
+        let mut c = check_of(&all.iter().copied().filter(|x| !x.starts_with("monerodevs-1") && *x != "monerodevs-2").collect());
+        c.wait.get_mut("monerodevs-1").unwrap().asked = true;
+        assert_eq!(
+            plan_start(Mode::Stagenet, c).unwrap_err(),
+            "Only 1 of 5 observers can run: the certificate of monerodevs-1 changed (observers 1 and 4 use it); monerodevs-2 could not be reached (observers 2 and 5 use it). Answer the question below, then start again."
+        );
+        // Dev: all five, no nodes.
+        assert_eq!(plan_start(Mode::Dev, NodeCheck::default()).unwrap(), StartPlan::dev());
+        assert_eq!(StartPlan::dev().nodes_json(), Value::Null);
+    }
+
+    /// D2, D8: the funder needs a certificate to pin; a CA node not reached
+    /// at this start is passed over, and with no funder node the funder is
+    /// unavailable while the stack runs.
+    #[test]
+    fn the_funder_takes_a_node_it_can_pin() {
+        let mut c = check_of(&NODES.iter().map(|n| n.0).filter(|n| *n != "monerodevs-3").collect());
+        c.pass.insert("boldsuck".into(), Trust::Ca { roots: xmr_pilot_json::TlsRoots::Boldsuck, seen: None });
+        let p = plan_start(Mode::Stagenet, c.clone()).unwrap();
+        assert_eq!(p.nodes, Some(ChosenNodes { coordinator: "kernal", funder: Some("monerodevs-1") }));
+        assert_eq!(funder_node(&p).unwrap(), ("monerodevs-1", crate::pins::expected("monerodevs-1").unwrap()));
+        let s = Scratch::new("funder-node");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        let cfg = wallet_config_on(&l, &md, &setup(Some(18700)), Some(funder_node(&p).unwrap())).unwrap();
+        assert_eq!(cfg.daemon_address, "node.monerodevs.org:38089");
+        assert_eq!(cfg.daemon_tls_pin, crate::pins::expected("monerodevs-1"));
+        assert!(!cfg.trusted_daemon);
+        // A CA node verified at this start pins its wallet RPC to the
+        // certificate seen (D8).
+        let mut c2 = c.clone();
+        c2.pass.insert("boldsuck".into(), Trust::Ca { roots: xmr_pilot_json::TlsRoots::Boldsuck, seen: Some([0xb0; 32]) });
+        let p2 = plan_start(Mode::Stagenet, c2).unwrap();
+        assert_eq!(funder_node(&p2).unwrap(), ("boldsuck", [0xb0; 32]));
+        // No node to pin: the funder is unavailable, the coordinator still runs.
+        let mut none = c.clone();
+        for n in ["monerodevs-1", "monerodevs-2"] {
+            none.pass.remove(n);
+        }
+        none.pass.insert("kernal".into(), Trust::Ca { roots: xmr_pilot_json::TlsRoots::Kernal, seen: None });
+        let runnable: BTreeSet<usize> = [1, 2, 3].into();
+        let nodes = choose_nodes(&none, &runnable).unwrap();
+        assert_eq!(nodes, ChosenNodes { coordinator: "kernal", funder: None });
+        let p3 = StartPlan { check: none, runnable, nodes: Some(nodes) };
+        assert!(funder_node(&p3).unwrap_err().contains("no stagenet node can take the funder"));
+        assert!(choose_nodes(&NodeCheck::passing(|_| None), &BTreeSet::new()).unwrap_err().starts_with("No stagenet node can take the coordinator"));
+    }
+
+    /// VR2 W1 (design D1, D2, D8): the wallet RPC that creates the funder
+    /// runs on this start's funder node, pinned to the certificate checked
+    /// at this start, as `start_wallet` opens it next; never on the pin
+    /// recorded in `setup.json` alone. With monerodevs-3 waiting it takes
+    /// the plan's fallback node, recorded pin or not.
+    #[test]
+    fn the_funder_is_created_on_this_starts_node_with_the_checked_certificate() {
+        let s = Scratch::new("funder-create");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        let creating = |st: &Setup, plan: &StartPlan| {
+            let run = Run::with_plan(&l, md.clone(), st, plan.clone()).unwrap();
+            crate::payment::funder::creating_config(&run, st)
+        };
+        // setup.json records [9;32] for every node: neither shipped nor
+        // accepted. monerodevs-3 waits; the other four pass.
+        let mut st = setup(Some(19600));
+        let plan = plan_start(Mode::Stagenet, check_of(&NODES.iter().map(|n| n.0).filter(|n| *n != "monerodevs-3").collect())).unwrap();
+        let (name, pin) = funder_node(&plan).unwrap();
+        assert_eq!((name, Some(pin)), ("boldsuck", crate::pins::expected("boldsuck")));
+        let cfg = creating(&st, &plan).unwrap();
+        let opens = wallet_config_on(&l, &md, &st, Some((name, pin))).unwrap();
+        assert_eq!((cfg.daemon_address.as_str(), cfg.daemon_tls_pin), (opens.daemon_address.as_str(), Some(pin)));
+        let (_, _, host, port) = layout::node("boldsuck").unwrap();
+        assert_eq!(cfg.daemon_address, format!("{host}:{port}"));
+        assert_eq!((cfg.wallet_dir.clone(), cfg.port, cfg.log_file.clone()), (opens.wallet_dir, opens.port, opens.log_file));
+        assert!(!cfg.trusted_daemon);
+        // A setup made at this start has no entry for the waiting node: the
+        // funder is still created, on the plan's node.
+        st.node_pins.remove("monerodevs-3");
+        assert_eq!(creating(&st, &plan).unwrap().daemon_tls_pin, Some(pin));
+        // All five pass: monerodevs-3, pinned to its shipped certificate,
+        // not to the recorded [9;32].
+        let all = plan_start(Mode::Stagenet, check_of(&NODES.iter().map(|n| n.0).collect())).unwrap();
+        let cfg = creating(&setup(Some(19600)), &all).unwrap();
+        assert_eq!(cfg.daemon_address, "node3.monerodevs.org:38089");
+        assert_eq!(cfg.daemon_tls_pin, crate::pins::expected("monerodevs-3"));
+        assert_ne!(cfg.daemon_tls_pin, Some([9; 32]));
+        // No node can take the funder: it is not created (the engine's
+        // "funder not available" notice), whatever is recorded.
+        let none = StartPlan { nodes: Some(ChosenNodes { coordinator: "kernal", funder: None }), ..plan };
+        assert!(creating(&setup(Some(19600)), &none).err().expect("no funder node").contains("no stagenet node can take the funder"));
+    }
+
+    /// VR V2: the coordinator and the funder take a node reached at this
+    /// start first, and one that was not reached only when no reached node
+    /// fits; with nothing recorded as reached, D2's order as before.
+    #[test]
+    fn the_coordinator_and_funder_prefer_nodes_reached_at_this_start() {
+        use xmr_pilot_json::TlsRoots;
+        let all = NodeCheck::passing(|n| {
+            Some(match n {
+                "kernal" => Trust::Ca { roots: TlsRoots::Kernal, seen: None },
+                _ => Trust::Pin(crate::pins::expected(n).unwrap()),
+            })
+        });
+        let with_reached = |reached: &[&str]| NodeCheck { reached: reached.iter().map(|n| n.to_string()).collect(), ..all.clone() };
+        let five: BTreeSet<usize> = (1..=OBSERVERS).collect();
+        // kernal not reached (VR's case): boldsuck takes the coordinator.
+        let c = with_reached(&["boldsuck", "monerodevs-1", "monerodevs-2", "monerodevs-3"]);
+        assert_eq!(choose_nodes(&c, &five).unwrap(), ChosenNodes { coordinator: "boldsuck", funder: Some("monerodevs-3") });
+        // kernal and boldsuck not reached: monerodevs-1.
+        let c = with_reached(&["monerodevs-1", "monerodevs-2", "monerodevs-3"]);
+        assert_eq!(choose_nodes(&c, &five).unwrap().coordinator, "monerodevs-1");
+        // monerodevs-3 not reached: the funder takes boldsuck.
+        let c = with_reached(&["kernal", "boldsuck", "monerodevs-1", "monerodevs-2"]);
+        assert_eq!(choose_nodes(&c, &five).unwrap(), ChosenNodes { coordinator: "kernal", funder: Some("boldsuck") });
+        // Nothing reached: D2's order, unreached nodes as a fallback.
+        assert_eq!(choose_nodes(&all, &five).unwrap(), ChosenNodes { coordinator: "kernal", funder: Some("monerodevs-3") });
+        // Only an unreached node fits the budget: it is taken.
+        let one: BTreeSet<usize> = [1, 3, 4].into();
+        let c = NodeCheck { reached: ["monerodevs-1".to_string()].into(), ..check_of(&["kernal", "monerodevs-1", "boldsuck", "monerodevs-3"].into()) };
+        let chosen = choose_nodes(&c, &one).unwrap();
+        assert!(c.pass.contains_key(chosen.coordinator));
+    }
+
+    /// Design 2.4 D7: kernal and boldsuck are looked at with `tls-verify
+    /// HOST:PORT --roots NAME`, the monerodevs nodes with `tls-fingerprint
+    /// HOST:PORT` (a stand-in observer that records its arguments and
+    /// answers; it contacts nothing). A failed or silent program is "not
+    /// reached".
+    #[test]
+    fn nodes_are_looked_at_with_the_observers_two_commands() {
+        let s = Scratch::new("look");
+        let mut l = layout(&s);
+        let log = s.0.join("calls");
+        let fp = "cd".repeat(32);
+        let script = format!(
+            "#!/bin/sh\nprintf '%s ' \"$@\" >> '{log}'; printf '\\n' >> '{log}'\ncase \"$1 $2\" in\n  'tls-verify stagenet.xmr.kernal.eu:38089') echo '{{\"valid\":true,\"fingerprint\":\"{fp}\",\"reason\":null}}' ;;\n  'tls-verify xmr-lux.boldsuck.org:38081') echo '{{\"valid\":false,\"fingerprint\":\"{fp}\",\"reason\":\"expired\"}}' ;;\n  'tls-fingerprint node.monerodevs.org:38089') echo {fp} ;;\n  *) echo 'no certificate' >&2; exit 1 ;;\nesac\n",
+            log = log.display()
+        );
+        let bin = s.0.join("observer-standin");
+        fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&bin).and_then(|mut f| std::io::Write::write_all(&mut f, script.as_bytes())).unwrap();
+        l.programs.observer = bin;
+        let lane = Lane::default();
+        let look = |n: &str| {
+            let (_, _, host, port) = layout::node(n).unwrap();
+            look_node(&l, n, host, port, &lane)
+        };
+        assert_eq!(look("kernal"), NodeSeen::Checked { valid: true, fingerprint: [0xcd; 32], reason: None });
+        assert_eq!(look("boldsuck"), NodeSeen::Checked { valid: false, fingerprint: [0xcd; 32], reason: Some("expired".into()) });
+        assert_eq!(look("monerodevs-1"), NodeSeen::Pinless { fingerprint: [0xcd; 32] });
+        assert!(matches!(look("monerodevs-2"), NodeSeen::Unreachable(_)));
+        let calls: Vec<String> = fs::read_to_string(&log).unwrap().lines().map(|l| l.trim_end().to_string()).collect();
+        assert_eq!(
+            calls,
+            [
+                "tls-verify stagenet.xmr.kernal.eu:38089 --roots kernal",
+                "tls-verify xmr-lux.boldsuck.org:38081 --roots boldsuck",
+                "tls-fingerprint node.monerodevs.org:38089",
+                "tls-fingerprint node2.monerodevs.org:38089",
+            ]
+        );
+    }
+
+    /// `tls-verify`'s line (shared input TLS_VERIFY_CLI), strictly.
+    #[test]
+    fn tls_verify_lines_are_read_strictly() {
+        let fp = "ab".repeat(32);
+        assert_eq!(
+            parse_tls_verify(&format!("{{\"valid\":true,\"fingerprint\":\"{fp}\",\"reason\":null}}\n")),
+            Ok(NodeSeen::Checked { valid: true, fingerprint: [0xab; 32], reason: None })
+        );
+        assert_eq!(
+            parse_tls_verify(&format!("noise\n{{\"valid\":false,\"fingerprint\":\"{fp}\",\"reason\":\"not_valid_for_name\"}}\n\n")),
+            Ok(NodeSeen::Checked { valid: false, fingerprint: [0xab; 32], reason: Some("not_valid_for_name".into()) })
+        );
+        for bad in [
+            String::new(),
+            "not json".to_string(),
+            format!("{{\"valid\":true,\"fingerprint\":\"{fp}\"}}"),
+            format!("{{\"valid\":true,\"fingerprint\":\"{fp}\",\"reason\":null,\"x\":1}}"),
+            format!("{{\"valid\":\"yes\",\"fingerprint\":\"{fp}\",\"reason\":null}}"),
+            "{\"valid\":true,\"fingerprint\":\"AB\",\"reason\":null}".to_string(),
+            format!("{{\"valid\":true,\"fingerprint\":\"{fp}\",\"reason\":\"expired\"}}"),
+            format!("{{\"valid\":false,\"fingerprint\":\"{fp}\",\"reason\":3}}"),
+        ] {
+            assert!(parse_tls_verify(&bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Design 1.6, 3.5, D10, shared inputs ENDPOINT_JSON and COORD_CONFIG:
+    /// observer.json only for the observers that run, each node by its
+    /// trust at this start; the coordinator on the chosen node with
+    /// `observer_timeout_seconds`; every endpoint passes the strict parser.
+    #[test]
+    fn configs_follow_the_plan() {
+        let s = Scratch::new("plan-configs");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        (1..=OBSERVERS).for_each(|i| fs::create_dir_all(md.observer_dir(i)).unwrap());
+        let st = setup(Some(18700));
+        let all: BTreeSet<&str> = NODES.iter().map(|n| n.0).collect();
+        // All pass; kernal and boldsuck in CA mode.
+        let plan = plan_start(Mode::Stagenet, check_of(&all)).unwrap();
+        write_configs_for(&l, &md, &st, &plan).unwrap();
+        let obs = |i: usize| read_json(&md.observer_dir(i).join("observer.json")).unwrap();
+        let parse = |v: &Value| xmr_pilot_json::parse_daemon_tls(v, "d").unwrap();
+        let o5 = obs(5);
+        assert_eq!(o5["daemon"], json!({"url": "https://stagenet.xmr.kernal.eu:38089", "tls_fingerprint": "", "tls_roots": "kernal"}));
+        assert_eq!(o5["cross_check_daemon"], json!({"url": "https://node2.monerodevs.org:38089", "tls_fingerprint": EXPECTED_HEX("monerodevs-2")}));
+        assert_eq!(obs(4)["daemon"]["tls_roots"], "boldsuck");
+        for i in 1..=OBSERVERS {
+            let o = obs(i);
+            for k in ["daemon", "cross_check_daemon"] {
+                let d = parse(&o[k]);
+                assert!(!d.is_loopback(), "observer-{i} {k}");
+            }
+        }
+        let c = read_json(&md.coordinator_dir().join("coordinator.json")).unwrap();
+        assert_eq!(c["daemon"]["tls_roots"], "kernal");
+        assert_eq!(c["observer_timeout_seconds"], "120");
+        assert_eq!(c["observers"].as_array().unwrap().len(), OBSERVERS, "the coordinator lists all five");
+        // kernal and monerodevs-2 wait: observers 2 and 5 keep their old
+        // files; the coordinator moves to boldsuck, by its pin when its CA
+        // check refused but its shipped pin passed.
+        let mut check = check_of(&all.iter().copied().filter(|n| *n != "kernal" && *n != "monerodevs-2").collect());
+        check.pass.insert("boldsuck".into(), Trust::Pin(crate::pins::expected("boldsuck").unwrap()));
+        let plan = plan_start(Mode::Stagenet, check).unwrap();
+        let before: Vec<Value> = (1..=OBSERVERS).map(obs).collect();
+        fs::write(md.observer_dir(2).join("observer.json"), b"{\"old\":true}").unwrap();
+        write_configs_for(&l, &md, &st, &plan).unwrap();
+        assert_eq!(fs::read(md.observer_dir(2).join("observer.json")).unwrap(), b"{\"old\":true}");
+        assert_eq!(obs(5), before[4], "a waiting observer's file is not rewritten");
+        assert_eq!(obs(4)["daemon"], json!({"url": "https://xmr-lux.boldsuck.org:38081", "tls_fingerprint": EXPECTED_HEX("boldsuck")}));
+        let c = read_json(&md.coordinator_dir().join("coordinator.json")).unwrap();
+        assert_eq!(c["daemon"], obs(4)["daemon"]);
+        // A waiting observer's config is refused by name.
+        assert!(write_observer_config_with(&l, &md, &st, &plan, 2, &BTreeMap::new()).unwrap_err().contains("observer-2 waits for the stagenet node"));
+        // Dev: all five, 60 s, and the test override replaces one main
+        // daemon only.
+        let dev = l.mode(Mode::Dev);
+        (1..=OBSERVERS).for_each(|i| fs::create_dir_all(dev.observer_dir(i)).unwrap());
+        let st = setup(Some(19800));
+        write_configs_for(&l, &dev, &st, &StartPlan::dev()).unwrap();
+        let c = read_json(&dev.coordinator_dir().join("coordinator.json")).unwrap();
+        assert_eq!(c["observer_timeout_seconds"], "60");
+        let overrides = BTreeMap::from([(4, "http://127.0.0.1:19850".to_string())]);
+        write_observer_config_with(&l, &dev, &st, &StartPlan::dev(), 4, &overrides).unwrap();
+        let o4 = read_json(&dev.observer_dir(4).join("observer.json")).unwrap();
+        assert_eq!(o4["daemon"], json!({"url": "http://127.0.0.1:19850", "tls_fingerprint": ""}));
+        assert!(parse(&o4["daemon"]).is_loopback());
+        assert_eq!(read_json(&dev.observer_dir(3).join("observer.json")).unwrap()["daemon"]["url"], "http://127.0.0.1:19800");
+    }
+
+    #[allow(non_snake_case)]
+    fn EXPECTED_HEX(name: &str) -> String {
+        hex::encode(&crate::pins::expected(name).unwrap())
+    }
+
+    /// D10, design 9: `setup.json` keeps 0.2.0's shape. A 0.2.0 file loads
+    /// unchanged, one without a node's pin loads, `node_trust` is written by
+    /// this version and checked when present.
+    #[test]
+    fn setup_json_loads_0_2_0s_shape_and_a_missing_node_pin() {
+        let s = Scratch::new("setup-shape");
+        let l = layout(&s);
+        let md = l.mode(Mode::Stagenet);
+        private_dir(&md.root).unwrap();
+        let mut st = setup(Some(18700));
+        st.registry = Registry::new(3, crate::package::tests::registry().observers().to_vec(), STAGENET_SET_EPOCH).unwrap();
+        st.deployment = xmr_pilot_json::registry_json(&st.registry);
+        // 0.2.0's file: every pin, no node_trust.
+        let v020 = json!({"format": SETUP_FORMAT, "mode": "stagenet", "deployment": st.deployment,
+            "api_pins": st.api_pins.iter().map(|p| hex::encode(p)).collect::<Vec<_>>(),
+            "node_pins": shipped_pins().iter().map(|(k, p)| (k.clone(), json!(hex::encode(p)))).collect::<serde_json::Map<_, _>>(),
+            "port_base": 18700, "created_at": 1});
+        write_json_atomic(&md.setup_file(), &v020).unwrap();
+        assert_eq!(Setup::load(&md).unwrap().unwrap().node_pins, shipped_pins());
+        assert!(lacks_node_trust(&md));
+        // This version writes node_trust.
+        Setup::load(&md).unwrap().unwrap().save(&md).unwrap();
+        assert_eq!(read_json(&md.setup_file()).unwrap()["node_trust"], json!({"boldsuck": "ca", "kernal": "ca"}));
+        assert!(!lacks_node_trust(&md));
+        // A node that waited at the first setup has no entry.
+        let mut v = read_json(&md.setup_file()).unwrap();
+        v["node_pins"].as_object_mut().unwrap().remove("monerodevs-2");
+        write_json_atomic(&md.setup_file(), &v).unwrap();
+        let loaded = Setup::load(&md).unwrap().unwrap();
+        assert_eq!(loaded.node_pins.len(), 4);
+        assert!(!loaded.node_pins.contains_key("monerodevs-2"));
+        // Malformed pins and node_trust are refused.
+        for (key, bad) in [("node_pins", json!({"kernal": "zz"})), ("node_pins", json!(["x"])), ("node_trust", json!({"kernal": "maybe"})), ("node_trust", json!({"mainnet": "ca"})), ("node_trust", json!("ca"))] {
+            let mut w = v.clone();
+            w[key] = bad;
+            write_json_atomic(&md.setup_file(), &w).unwrap();
+            assert_eq!(Setup::load(&md).unwrap_err(), format!("setup.json: {key}"));
+        }
+        // Dev writes no node_trust.
+        let dev = l.mode(Mode::Dev);
+        private_dir(&dev.root).unwrap();
+        let mut d = setup(Some(19800));
+        d.node_pins = BTreeMap::new();
+        d.save(&dev).unwrap();
+        assert_eq!(read_json(&dev.setup_file()).unwrap()["node_trust"], Value::Null);
+    }
+
+    /// RS L5 (F01), VB2-1, design D1, D4, D10: a recorded stagenet
+    /// `setup.json` is checked at every start against what the nodes show,
+    /// before any node is used; each node on its own. One changed node
+    /// leaves the stack running with the others; boldsuck's change stops it
+    /// with one message; an answer while running joins the waiting
+    /// observers (D4).
+    #[test]
+    fn f01_a_loaded_stagenet_setup_is_checked_node_by_node_before_any_node_is_used() {
         let _l = crate::pins::test_lock();
         // Stagenet refuses a data folder in a temporary folder: this one is
         // in the workspace's target folder, removed at the end. A checkout
@@ -3187,7 +3948,7 @@ else:
             eprintln!("skipped: the workspace {} lies in a temporary folder, where stagenet does not run", workspace.display());
             return;
         }
-        let root = target.join(format!("f01-pins-loaded-{}", std::process::id()));
+        let root = target.join(format!("p1a-pins-loaded-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let s = Scratch(fs::canonicalize(&root).unwrap());
@@ -3196,68 +3957,100 @@ else:
         private_dir(&md.root).unwrap();
         let lane = Lane::default();
         let (progress, cancelled) = (|_: &str| {}, || false);
+        let shown: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+        let out = |v: &Value| shown.lock().unwrap().push(v.clone());
         // Stagenet runs only at base 18700; nothing is bound here.
         let mut st = setup(Some(18700));
         st.registry = Registry::new(3, crate::package::tests::registry().observers().to_vec(), STAGENET_SET_EPOCH).unwrap();
         st.deployment = xmr_pilot_json::registry_json(&st.registry);
         st.node_pins = shipped_pins();
         st.save(&md).unwrap();
-        // The stand-in for `tls-fingerprint`: kernal shows `kernal`, the
-        // others their shipped certificate; `None` is unreachable.
-        let kernal: Mutex<Option<[u8; 32]>> = Mutex::new(crate::pins::expected("kernal"));
-        let fetched = AtomicUsize::new(0);
-        let cert = |name: &str, _: &str, _: u16, _: &Lane| {
-            fetched.fetch_add(1, Ordering::SeqCst);
-            if name == "kernal" {
-                kernal.lock().unwrap().ok_or_else(|| "kernal: unreachable".to_string())
-            } else {
-                Ok(crate::pins::expected(name).unwrap())
-            }
+        // The stand-in for `tls-verify`/`tls-fingerprint`, per node.
+        let showing: Mutex<BTreeMap<String, NodeSeen>> = Mutex::new(NODES.iter().map(|n| (n.0.to_string(), shipped_seen(n.0))).collect());
+        let looked = AtomicUsize::new(0);
+        let look = |name: &str, _: &str, _: u16, _: &Lane| {
+            looked.fetch_add(1, Ordering::SeqCst);
+            showing.lock().unwrap()[name].clone()
         };
-        let start = || ensure_setup_with(&l, &md, &lane, &progress, &cancelled, 18700, &cert);
-        let loaded = start().expect("shipped pins load silently");
+        let start = || ensure_setup_with(&l, &md, &lane, &progress, &cancelled, 18700, &look, &out);
+        let (loaded, plan) = start().expect("shipped pins load silently");
         assert_eq!(loaded.node_pins, shipped_pins());
-        assert_eq!(fetched.load(Ordering::SeqCst), 5, "every start fetches the five certificates");
-        // kernal renews its certificate after the setup.
-        let new = [0x6b; 32];
-        *kernal.lock().unwrap() = Some(new);
+        assert_eq!(looked.load(Ordering::SeqCst), 5, "every start looks at the five nodes");
+        assert_eq!(plan.runnable.len(), 5);
+        assert_eq!(plan.trust("kernal"), Some(&Trust::Ca { roots: xmr_pilot_json::TlsRoots::Kernal, seen: crate::pins::expected("kernal") }));
+        assert_eq!(plan.nodes, Some(ChosenNodes { coordinator: "kernal", funder: Some("monerodevs-3") }));
+        assert!(shown.lock().unwrap().is_empty());
+        assert_eq!(read_json(&md.setup_file()).unwrap()["node_trust"], node_trust(), "added at the first 0.2.1 start");
+        // kernal renews (CA-valid): it passes, and its new certificate is
+        // recorded; the pilot's reads and the coordinator use CA mode.
+        let renewed = [0x6b; 32];
+        showing.lock().unwrap().insert("kernal".into(), NodeSeen::Checked { valid: true, fingerprint: renewed, reason: None });
+        let (loaded, plan) = start().unwrap();
+        assert_eq!(loaded.node_pins.get("kernal"), Some(&renewed));
+        assert_eq!(Setup::load(&md).unwrap().unwrap().node_pins.get("kernal"), Some(&renewed));
+        assert!(shown.lock().unwrap().is_empty());
+        let run = Run::with_plan(&l, md.clone(), &loaded, plan.clone()).unwrap();
+        assert_eq!(*run.plan.lock().unwrap(), plan);
+        drop(run);
+        // monerodevs-2 shows a new certificate: observers 2 and 5 wait, the
+        // start goes on with 1, 3 and 4; the question is shown, nothing of
+        // monerodevs-2 is recorded.
+        let new2 = [0x22; 32];
+        showing.lock().unwrap().insert("monerodevs-2".into(), NodeSeen::Pinless { fingerprint: new2 });
+        let (mut loaded, plan) = start().unwrap();
+        assert_eq!(plan.runnable, BTreeSet::from([1, 3, 4]));
+        assert_eq!(plan.check.wait.keys().collect::<Vec<_>>(), ["monerodevs-2"]);
+        assert_eq!(loaded.node_pins.get("monerodevs-2"), crate::pins::expected("monerodevs-2").as_ref());
+        {
+            let s = shown.lock().unwrap();
+            assert_eq!(s.len(), 2);
+            assert_eq!(s[0]["event"], "node_pin_mismatch");
+            assert_eq!(s[0]["node"], "monerodevs-2");
+            assert_eq!(s[0]["got"], hex::encode(&new2));
+            assert_eq!(s[0]["expected"], EXPECTED_HEX("monerodevs-2"), "the recorded pin");
+            let t = s[1]["text"].as_str().unwrap();
+            assert!(t.starts_with("The stagenet node monerodevs-2 shows a new certificate, so observer-2 and observer-5 wait: it is not the pinned one (sha256 222222222222…, pinned f7dfea72ead7…). Nothing was pinned."), "{t}");
+        }
+        // The 0.2.0 entry point still stops on any waiting node.
+        let wrapped = start().and_then(|(s, p)| match p.check.wait.values().next() {
+            Some(w) => Err(w.text.clone()),
+            None => Ok(s),
+        });
+        assert!(wrapped.unwrap_err().contains("monerodevs-2"));
+        // D4: she trusts it while the stack runs; only that node is looked
+        // at again; observers 2 and 5 join; the nodes stay as chosen.
+        shown.lock().unwrap().clear();
+        crate::pins::accept("monerodevs-2", &new2).unwrap();
+        looked.store(0, Ordering::SeqCst);
+        let (joined, joining) = join_check_with(&md, &mut loaded, &plan, &["monerodevs-2"], &look, &out).unwrap();
+        assert_eq!(looked.load(Ordering::SeqCst), 1);
+        assert_eq!(joining, vec![2, 5]);
+        assert_eq!(joined.runnable.len(), 5);
+        assert_eq!(joined.nodes, plan.nodes);
+        assert_eq!(Setup::load(&md).unwrap().unwrap().node_pins.get("monerodevs-2"), Some(&new2));
+        assert!(shown.lock().unwrap().is_empty());
+        // boldsuck changes: 2 of 5, the start stops with one message, and
+        // its question is shown with the stopped wording.
+        showing.lock().unwrap().insert("boldsuck".into(), NodeSeen::Checked { valid: false, fingerprint: [0xbb; 32], reason: Some("expired".into()) });
         let before = fs::read(md.setup_file()).unwrap();
         let e = start().unwrap_err();
-        let recorded = crate::pins::expected("kernal").unwrap();
-        assert!(e.contains("kernal") && e.contains("changed since it was pinned"), "{e}");
-        assert!(e.contains(&format!("sha256 {}…, pinned {}…", hex::encode(&new[..8]), hex::encode(&recorded[..8]))), "expected = the recorded pin: {e}");
+        assert_eq!(e, "Only 2 of 5 observers can run: the certificate of boldsuck changed (observers 1, 3 and 4 use it). Answer the question below, then start again.");
         assert_eq!(fs::read(md.setup_file()).unwrap(), before, "nothing written");
-        assert!(!md.node_pins_accepted_file().exists());
-        // Only the certificate shown is taken; the next start pins it.
-        assert!(crate::pins::accept("kernal", &recorded).is_err());
-        crate::pins::accept("kernal", &new).unwrap();
-        assert_eq!(start().unwrap().node_pins.get("kernal"), Some(&new));
-        let saved = Setup::load(&md).unwrap().unwrap();
-        assert_eq!(saved.node_pins.get("kernal"), Some(&new), "setup.json holds it");
-        assert_eq!(saved.node_endpoint("kernal").unwrap()["tls_fingerprint"], hex::encode(&new));
-        // Unreachable: the recorded pin is kept, and the start goes on.
-        *kernal.lock().unwrap() = None;
-        assert_eq!(start().unwrap().node_pins.get("kernal"), Some(&new));
-        // A pin made outside this version's setup (here monerodevs-1),
-        // shown again by the node, is still refused: no silent reuse.
-        let mut odd = Setup::load(&md).unwrap().unwrap();
-        odd.node_pins.insert("monerodevs-1".into(), [0x5c; 32]);
-        odd.save(&md).unwrap();
-        let before = fs::read(md.setup_file()).unwrap();
-        let odd_cert = |name: &str, _: &str, _: u16, _: &Lane| Ok(if name == "monerodevs-1" { [0x5c; 32] } else if name == "kernal" { new } else { crate::pins::expected(name).unwrap() });
-        let e = ensure_setup_with(&l, &md, &lane, &progress, &cancelled, 18700, &odd_cert).unwrap_err();
-        assert!(e.contains("monerodevs-1") && e.contains("not the one shipped"), "{e}");
-        assert_eq!(fs::read(md.setup_file()).unwrap(), before, "nothing rewritten");
+        assert_eq!(
+            shown.lock().unwrap()[1]["text"],
+            "The stagenet node boldsuck shows a new certificate: its certificate authority refuses it (expired). Nothing was pinned. Accept it only if you trust this network, then start again."
+        );
         crate::pins::clear_pending(Mode::Stagenet);
-        // Dev has no node pins: nothing is fetched.
-        fetched.store(0, Ordering::SeqCst);
+        // Dev has no node pins: nothing is looked at.
+        looked.store(0, Ordering::SeqCst);
         let dev = l.mode(Mode::Dev);
         private_dir(&dev.root).unwrap();
         let mut d = setup(Some(18700));
         d.node_pins = BTreeMap::new();
         d.save(&dev).unwrap();
-        assert_eq!(ensure_setup_with(&l, &dev, &lane, &progress, &cancelled, 18700, &cert).map(|s| s.node_pins.len()), Ok(0));
-        assert_eq!(fetched.load(Ordering::SeqCst), 0);
+        let (_, p) = ensure_setup_with(&l, &dev, &lane, &progress, &cancelled, 18700, &look, &out).unwrap();
+        assert_eq!(p, StartPlan::dev());
+        assert_eq!(looked.load(Ordering::SeqCst), 0);
     }
 
     /// VB1-1: a failed start's cause, which the engine wraps once in "did

@@ -14,9 +14,13 @@ sha3 = "0.10"
 md-5 = "0.10"
 getrandom = "0.2"
 serde_json = "1"
-# TLS to public daemons is pinned to one certificate (tls.rs); no CA store is used.
+# TLS to public daemons is pinned to one certificate, or checked by a
+# compiled-in root set and the host name (tls.rs); never the system's store.
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The Mozilla root set for kernal's CA check (tls.rs, `Roots::Kernal`);
+# already in Cargo.lock through ureq.
+webpki-roots = "1"
 # A fresh self-signed certificate for each wallet-rpc start (wallet.rs); ring
 # is already the TLS provider, so no new native code is built.
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

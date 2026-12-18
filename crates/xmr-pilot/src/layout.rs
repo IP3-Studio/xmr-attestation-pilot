@@ -48,9 +48,20 @@
 //! programs, and `cargo` resolved without `PATH`. Added beside the salvaged
 //! API, which keeps its signatures (`Ports::of` is `Ports::at` the default
 //! base).
+//!
+//! 0.2.1 (P1a, design D1, D2, D5-B, D9): the CA-checked nodes and their
+//! compiled-in root sets ([`CA_NODES`]), the coordinator's and funder's node
+//! orders with the wallet-connection budget ([`COORD_ORDER`],
+//! [`FUNDER_ORDER`], [`WALLET_CONNECTIONS_PER_NODE`]), which observers run
+//! when some nodes wait ([`runnable_with`]), and the test-only daemon
+//! override ([`test_observer_daemons`]). The roots are compiled into
+//! xmr-monero, so there is no CA folder (D5-B).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+use xmr_pilot_json::TlsRoots;
 
 use crate::protocol::Mode;
 
@@ -905,18 +916,79 @@ pub const ASSIGN: [(&str, &str); OBSERVERS] = [
     ("kernal", "monerodevs-2"),
 ];
 
-/// The coordinator's node, as in the stagenet script; the pilot reads its
-/// confirmations from the same node.
-pub const COORD_NODE: &str = "kernal";
+/// The nodes checked by their certificate authority and host name (change
+/// 2, design D5-B, 2.7), each with its root set compiled into xmr-monero:
+/// kernal under Mozilla's set, boldsuck under CAcert's roots (C2a read
+/// both live chains on 17 Dec 2026: kernal CA-checked, boldsuck-OK). The
+/// monerodevs nodes make their own certificates and stay pinned.
+pub const CA_NODES: [(&str, TlsRoots); 2] = [("boldsuck", TlsRoots::Boldsuck), ("kernal", TlsRoots::Kernal)];
 
-/// The funder wallet's node. The script used node2 unpinned; here the
-/// funder is pinned too, on the monerodevs node that serves one observer
-/// wallet only, so that no node carries more than three of this Mac's
-/// wallet connections (monerod's default per-address limit).
-pub const FUNDER_NODE: &str = "monerodevs-3";
+/// The root set node `name` is checked under, if it is a CA node.
+pub fn ca_roots(name: &str) -> Option<TlsRoots> {
+    CA_NODES.iter().find(|c| c.0 == name).map(|c| c.1)
+}
+
+/// The coordinator's node, by preference (design D2): the first node that
+/// passes the start's check and stays within
+/// [`WALLET_CONNECTIONS_PER_NODE`]. The pilot reads its confirmations from
+/// the same node. The other operator comes second: the coordinator's
+/// statement is liveness only, since observers verify with their own nodes.
+pub const COORD_ORDER: [&str; 5] = ["kernal", "boldsuck", "monerodevs-1", "monerodevs-3", "monerodevs-2"];
+
+/// The funder wallet's node, by preference (design D2), chosen after the
+/// coordinator's. monerodevs-3 first: it serves one observer wallet only.
+pub const FUNDER_ORDER: [&str; 5] = ["monerodevs-3", "boldsuck", "monerodevs-1", "kernal", "monerodevs-2"];
+
+/// The funder's first choice. A start's funder node, for creating the
+/// install's funder and for opening it, is `stack::StartPlan::nodes`
+/// (`stack::funder_node`).
+pub const FUNDER_NODE: &str = FUNDER_ORDER[0];
+
+/// At most this many of this computer's wallet connections per public node
+/// (monerod's default per-address limit): one per running observer on its
+/// main node, the coordinator's and the funder's.
+pub const WALLET_CONNECTIONS_PER_NODE: usize = 3;
 
 pub fn node(name: &str) -> Option<Node> {
     NODES.iter().copied().find(|n| n.0 == name)
+}
+
+/// The observers (1 to 5) that use node `name`, as main or cross-check node.
+pub fn users_of(name: &str) -> Vec<usize> {
+    (1..=OBSERVERS).filter(|i| ASSIGN[i - 1].0 == name || ASSIGN[i - 1].1 == name).collect()
+}
+
+/// Design D1: observer `i` runs iff both nodes of `ASSIGN[i]` pass.
+pub fn runnable_with(passes: &dyn Fn(&str) -> bool) -> BTreeSet<usize> {
+    (1..=OBSERVERS).filter(|i| passes(ASSIGN[i - 1].0) && passes(ASSIGN[i - 1].1)).collect()
+}
+
+/// The test-only daemon override (design 3.7, shared input E2E): observer
+/// `i`'s main daemon replaced by a loopback URL, for the e2e run with one
+/// slow observer.
+pub const TEST_OBSERVER_DAEMON_ENV: &str = "XMR_PILOT_TEST_OBSERVER_DAEMON";
+
+/// [`TEST_OBSERVER_DAEMON_ENV`]'s value `i=URL[,i=URL…]`, by observer.
+/// Honoured only with a test base ([`TEST_BASES`]) and a data folder in a
+/// temporary folder: otherwise it is ignored (`Ok` and empty), so a stray
+/// variable never changes a real profile's configuration. With a test base
+/// a malformed value is an error. Each URL is `http://127.0.0.1:PORT`.
+pub fn test_observer_daemons(value: Option<&str>, base: u16, data: &Path) -> Result<BTreeMap<usize, String>, String> {
+    let Some(value) = value.filter(|v| !v.is_empty()) else { return Ok(BTreeMap::new()) };
+    if !TEST_BASES.contains(&base) || !is_temporary(data) {
+        crate::diag!("{TEST_OBSERVER_DAEMON_ENV} is ignored: it is honoured only with a test port base and a temporary data folder");
+        return Ok(BTreeMap::new());
+    }
+    let bad = || format!("{TEST_OBSERVER_DAEMON_ENV}: expected i=http://127.0.0.1:PORT[,…] with i from 1 to {OBSERVERS}");
+    let mut out = BTreeMap::new();
+    for item in value.split(',') {
+        let (i, url) = item.split_once('=').ok_or_else(bad)?;
+        let i: usize = i.parse().ok().filter(|i| (1..=OBSERVERS).contains(i)).ok_or_else(bad)?;
+        if xmr_pilot_json::loopback_http_port(url).is_none() || out.insert(i, url.to_string()).is_some() {
+            return Err(bad());
+        }
+    }
+    Ok(out)
 }
 
 /// The data folder and the programs' folder.
@@ -1063,7 +1135,73 @@ mod tests {
             let (m, c) = (node(main).unwrap(), node(cross).unwrap());
             assert_ne!(m.1, c.1, "{main} and {cross} have one operator");
         }
-        assert!(node(COORD_NODE).is_some() && node(FUNDER_NODE).is_some());
+    }
+
+    /// Design D2: both orders name every node once; each node is the main
+    /// node of exactly one observer, so the coordinator, the funder and one
+    /// observer wallet fit the budget on any node.
+    #[test]
+    fn the_coordinator_and_funder_orders_name_every_node_once() {
+        let names: BTreeSet<&str> = NODES.iter().map(|n| n.0).collect();
+        for order in [COORD_ORDER, FUNDER_ORDER] {
+            assert_eq!(order.iter().copied().collect::<BTreeSet<_>>(), names, "{order:?}");
+        }
+        assert_eq!(COORD_ORDER[0], "kernal");
+        assert_eq!(FUNDER_NODE, "monerodevs-3");
+        for n in &names {
+            assert_eq!(ASSIGN.iter().filter(|a| a.0 == *n).count(), 1, "{n} is the main node of one observer");
+        }
+        assert!(1 + 1 + 1 <= WALLET_CONNECTIONS_PER_NODE);
+        assert_eq!(users_of("boldsuck"), vec![1, 3, 4]);
+        assert_eq!(users_of("monerodevs-2"), vec![2, 5]);
+        assert_eq!(runnable_with(&|n| n != "monerodevs-2"), BTreeSet::from([1, 3, 4]));
+        assert_eq!(runnable_with(&|n| n != "boldsuck"), BTreeSet::from([2, 5]));
+        assert_eq!(runnable_with(&|_| true).len(), OBSERVERS);
+    }
+
+    /// Design 2.7, D9, R1-L1: kernal and boldsuck are the CA nodes, each
+    /// with its own compiled-in root set; every observer's (main,
+    /// cross-check) pair holds a pinned node, so an attacker with a
+    /// mis-issued CA certificate for kernal or boldsuck can make at most
+    /// observers 4 and 5 read a lying main node: below the threshold.
+    #[test]
+    fn every_observer_pair_holds_a_pinned_node() {
+        assert_eq!(ca_roots("kernal"), Some(TlsRoots::Kernal));
+        assert_eq!(ca_roots("boldsuck"), Some(TlsRoots::Boldsuck));
+        for n in NODES {
+            assert_eq!(ca_roots(n.0).is_some(), n.1 != "monerodevs", "{}", n.0);
+        }
+        for (main, cross) in ASSIGN {
+            assert!(ca_roots(main).is_none() || ca_roots(cross).is_none(), "observer ({main}, {cross}) has no pinned node");
+        }
+        let ca_main = ASSIGN.iter().filter(|a| ca_roots(a.0).is_some()).count();
+        assert!(ca_main < THRESHOLD as usize, "{ca_main} observers read a CA node as their main node");
+        // The root set names agree with xmr-monero's.
+        for r in TlsRoots::ALL {
+            assert_eq!(xmr_monero::tls::Roots::from_name(r.name()).map(|x| x.name()), Some(r.name()));
+        }
+        assert_eq!(xmr_monero::tls::Roots::ALL.len(), TlsRoots::ALL.len());
+    }
+
+    /// Shared input E2E: the override is honoured only with a test base and
+    /// temporary data; then it is parsed strictly.
+    #[test]
+    fn the_test_observer_daemon_override_needs_a_test_base() {
+        let s = Scratch::new("override");
+        let tmp = s.0.clone();
+        let real = PathBuf::from("/Users/nobody/Library/Application Support/x");
+        let one = Some("4=http://127.0.0.1:19850");
+        assert_eq!(test_observer_daemons(one, 19800, &tmp).unwrap(), BTreeMap::from([(4, "http://127.0.0.1:19850".to_string())]));
+        assert_eq!(test_observer_daemons(Some("4=http://127.0.0.1:19850,2=http://127.0.0.1:19851"), 19800, &tmp).unwrap().len(), 2);
+        // Ignored without a test base or with real data, and when unset.
+        assert!(test_observer_daemons(one, 18700, &tmp).unwrap().is_empty());
+        assert!(test_observer_daemons(one, 20000, &tmp).unwrap().is_empty());
+        assert!(test_observer_daemons(one, 19800, &real).unwrap().is_empty());
+        assert!(test_observer_daemons(None, 19800, &tmp).unwrap().is_empty());
+        assert!(test_observer_daemons(Some(""), 19800, &tmp).unwrap().is_empty());
+        for bad in ["4", "0=http://127.0.0.1:1", "6=http://127.0.0.1:1", "4=https://127.0.0.1:1", "4=http://10.0.0.1:1", "4=http://127.0.0.1:1,4=http://127.0.0.1:2", "x=http://127.0.0.1:1"] {
+            assert!(test_observer_daemons(Some(bad), 19800, &tmp).unwrap_err().contains(TEST_OBSERVER_DAEMON_ENV), "{bad}");
+        }
     }
 
     /// A scratch folder under the temporary folder, removed on drop.

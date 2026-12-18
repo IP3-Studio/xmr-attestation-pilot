@@ -6,13 +6,17 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use curve25519_dalek::scalar::Scalar;
 use serde_json::{json, Value};
 use xmr_attest_protocol::{
     bip340, hex, recipient_commitment, Address, Network, Observer as RegObserver, Registry, MAINNET_GENESIS,
 };
+use xmr_monero::amount::testing::encode_output;
+use xmr_monero::amount::TxAmounts;
 use xmr_monero::daemon::{BlockHeader, DaemonError, DaemonInfo, TxInfo};
 use xmr_monero::keys::keys_from_spend;
 use xmr_monero::wallet::{OwnedOutput, WalletError, WalletTransfer};
@@ -25,6 +29,38 @@ use crate::service::{Observer, Reply, MAX_OPEN_AGREEMENTS};
 use crate::store::Store;
 
 // ----- scripted chain and wallet --------------------------------------------
+
+/// What the HTTP tests (`http.rs`) see of a scripted observer that runs on
+/// another thread: its daemon and wallet calls, counted and slowed.
+#[derive(Default)]
+pub(crate) struct Probe {
+    /// Wallet syncs started, by wallet file.
+    pub synced: Mutex<Vec<String>>,
+    /// Each wallet sync takes this long, in milliseconds.
+    pub sync_ms: AtomicU64,
+    /// Each daemon `info` takes this long, in milliseconds.
+    pub info_ms: AtomicU64,
+    /// Slowed calls running now, and a count of calls that began while
+    /// another one ran: two jobs at once.
+    pub running: AtomicUsize,
+    pub overlaps: AtomicUsize,
+}
+
+impl Probe {
+    /// Runs as one slowed call: counted, overlapping ones noted.
+    fn slow(&self, ms: &AtomicU64) {
+        if self.running.fetch_add(1, Ordering::SeqCst) > 0 {
+            self.overlaps.fetch_add(1, Ordering::SeqCst);
+        }
+        std::thread::sleep(Duration::from_millis(ms.load(Ordering::SeqCst)));
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// The agreements (by 8 hex digits of the id) whose wallet was synced.
+    pub fn synced_agreements(&self) -> Vec<String> {
+        self.synced.lock().unwrap().iter().map(|f| f[..8].to_string()).collect()
+    }
+}
 
 #[derive(Clone)]
 struct ChainState {
@@ -51,6 +87,12 @@ struct ChainState {
     /// From this `transaction()` call on (1-based), the transaction is back in the pool.
     tx_pool_from_read: Option<u32>,
     tx_reads: u32,
+    probe: Option<Arc<Probe>>,
+    /// Step 12's amount data, by txid (design 7.1 D25).
+    amounts: HashMap<[u8; 32], TxAmounts>,
+    /// The amount data read fails, the other calls do not.
+    amounts_down: bool,
+    amount_reads: u32,
 }
 
 #[derive(Clone)]
@@ -70,10 +112,25 @@ impl MockChain {
         }
         Ok(())
     }
+
+    /// What the observer's amount reader gets from this daemon.
+    fn tx_amounts(&self, txid: &[u8; 32]) -> Result<Option<TxAmounts>, DaemonError> {
+        self.up()?;
+        let mut s = self.0.borrow_mut();
+        s.amount_reads += 1;
+        if s.amounts_down {
+            return Err(DaemonError::Unreachable("get_transactions: connection refused".into()));
+        }
+        Ok(s.amounts.get(txid).cloned())
+    }
 }
 
 impl Chain for MockChain {
     fn info(&mut self) -> Result<DaemonInfo, DaemonError> {
+        let probe = self.0.borrow().probe.clone();
+        if let Some(p) = probe {
+            p.slow(&p.info_ms);
+        }
         self.up()?;
         let s = self.0.borrow();
         Ok(DaemonInfo {
@@ -158,6 +215,12 @@ struct WalletState {
     created: Vec<(String, String, String, u64)>,
     removed: Vec<String>,
     fail_create: bool,
+    /// Per wallet file, the blocks it has scanned; and per sync, how many
+    /// blocks that sync scanned (the long first scan, then increments).
+    scanned: HashMap<String, u64>,
+    scans: Vec<(String, u64)>,
+    repins: Vec<[u8; 32]>,
+    probe: Option<Arc<Probe>>,
 }
 
 #[derive(Clone)]
@@ -175,10 +238,19 @@ impl Wallets for MockWallets {
         Ok(())
     }
     fn sync(&mut self, file: &str, _password: &str) -> Result<u64, WalletError> {
-        let s = self.0.borrow();
-        let addr = s.created.iter().find(|c| c.0 == file).map(|c| c.1.clone());
-        *self.1.borrow_mut() = addr;
-        Ok(s.height)
+        let probe = self.0.borrow().probe.clone();
+        if let Some(p) = probe {
+            p.synced.lock().unwrap().push(file.to_string());
+            p.slow(&p.sync_ms);
+        }
+        let mut s = self.0.borrow_mut();
+        let created = s.created.iter().find(|c| c.0 == file).cloned();
+        *self.1.borrow_mut() = created.as_ref().map(|c| c.1.clone());
+        let height = s.height;
+        let from = s.scanned.get(file).copied().or(created.map(|c| c.3)).unwrap_or(0);
+        s.scans.push((file.to_string(), height.saturating_sub(from)));
+        s.scanned.insert(file.to_string(), height.max(from));
+        Ok(height)
     }
     fn address(&mut self) -> Result<String, WalletError> {
         let mut s = self.0.borrow_mut();
@@ -200,6 +272,10 @@ impl Wallets for MockWallets {
     }
     fn remove(&mut self, file: &str) -> Result<(), WalletError> {
         self.0.borrow_mut().removed.push(file.into());
+        Ok(())
+    }
+    fn repin_daemon(&mut self, fingerprint: [u8; 32]) -> Result<(), WalletError> {
+        self.0.borrow_mut().repins.push(fingerprint);
         Ok(())
     }
 }
@@ -281,6 +357,29 @@ fn agreement_for(id: [u8; 32], spend: u64) -> (Agreement, String, [u8; 32]) {
     (agreement, keys.address.to_base58(), *keys.view_secret)
 }
 
+/// The amount data of a type-6 transaction with these output keys whose
+/// outputs `paid` pay, by index, `amount` to the agreement wallet of
+/// `agreement_for(_, spend)` (transaction secret key 5); the other outputs
+/// pay 42 to an unrelated address.
+fn amount_data(output_keys: Vec<[u8; 32]>, paid: &[(usize, u64, u64)]) -> TxAmounts {
+    let r = Scalar::from(5u64);
+    let view_public = |spend: u64| keys_from_spend(Network::Regtest, Scalar::from(spend).to_bytes()).unwrap().address.view_public_key;
+    let outs: Vec<_> = (0..output_keys.len())
+        .map(|i| match paid.iter().find(|p| p.0 == i) {
+            Some(&(_, spend, amount)) => encode_output(&view_public(spend), &r, i as u64, amount),
+            None => encode_output(&view_public(4242), &r, i as u64, 42),
+        })
+        .collect();
+    TxAmounts {
+        rct_type: 6,
+        output_keys,
+        tx_public_keys: vec![outs[0].0],
+        additional_keys: Vec::new(),
+        encrypted_amounts: outs.iter().map(|o| o.1).collect(),
+        commitments: outs.iter().map(|o| o.2).collect(),
+    }
+}
+
 fn chain_state() -> ChainState {
     let mut blocks = HashMap::new();
     for h in 1..=300 {
@@ -319,6 +418,11 @@ fn chain_state() -> ChainState {
         depth_on_read: None,
         tx_pool_from_read: None,
         tx_reads: 0,
+        probe: None,
+        // Output 1 pays AMOUNT to the fixture's agreement (spend 7).
+        amounts: HashMap::from([(TXID, amount_data(vec![KEY0, KEY1], &[(1, 7, AMOUNT)]))]),
+        amounts_down: false,
+        amount_reads: 0,
     }
 }
 
@@ -360,6 +464,9 @@ fn observer_in(dir: &PathBuf, chain: &MockChain, cross: &Option<MockChain>, wall
     let mut obs =
         Observer::new(config(cross.is_some()), chain.clone(), cross_box, wallet.clone(), store, Zeroizing::new([1u8; 32])).unwrap();
     obs.clock = || 1_000_100;
+    // Step 12's amount data: from the cross-check daemon, else the daemon.
+    let source = cross.clone().unwrap_or_else(|| chain.clone());
+    obs.read_amounts = Box::new(move |txid| source.tx_amounts(txid));
     obs
 }
 
@@ -381,6 +488,40 @@ fn fixture() -> Fixture {
 /// `http.rs`. It is not `Send`: build it on the thread that serves it.
 pub(crate) fn scripted_observer() -> Observer<impl Chain, impl Wallets> {
     fixture().obs
+}
+
+/// The second agreement of [`probed_observer`].
+fn second_agreement() -> (Agreement, String, [u8; 32]) {
+    agreement_for([0x22; 32], 9)
+}
+
+/// A scripted observer whose daemon and wallet calls `probe` counts and
+/// slows, holding two agreements with a candidate each, ids `11…` and
+/// `22…`; [`probed_attests`] are their attest requests. No pre-scan runs
+/// unless a test sets `prescan_every`. For the HTTP tests in `http.rs`;
+/// build it on the thread that serves it.
+pub(crate) fn probed_observer(probe: Arc<Probe>, recheck_seconds: u64) -> Observer<impl Chain, impl Wallets> {
+    let mut f = fixture();
+    f.ready(1);
+    let (b, address, view_key) = second_agreement();
+    assert!(matches!(f.obs.bootstrap(&bootstrap_body(&b, &address, &view_key, 100)), Reply::Ok(_)));
+    assert!(matches!(f.obs.candidate(&id_hex(&b), &candidate_body(&TXID, 0)), Reply::Ok(_)));
+    // Set up: from here on the calls are the test's.
+    assert_eq!(f.obs.next_prescan().as_deref(), Some(id_hex(&b).as_str()));
+    f.obs.prescan_every = Duration::from_secs(3600);
+    f.obs.cfg.recheck_seconds = recheck_seconds;
+    f.chain.0.borrow_mut().probe = Some(Arc::clone(&probe));
+    f.wallet.0.borrow_mut().probe = Some(probe);
+    f.obs
+}
+
+/// The two agreements' ids and attest bodies, each for output 1. The
+/// second agreement's candidate is output 0, which its wallet does not
+/// own: its attest scans the wallet, then is refused.
+pub(crate) fn probed_attests() -> [(String, Vec<u8>); 2] {
+    let (a, _, _) = agreement_for([0x11; 32], 7);
+    let (b, _, _) = second_agreement();
+    [a, b].map(|x| (id_hex(&x), attest_body(&statement_bytes(&x, 1, DEPOSIT))))
 }
 
 fn bootstrap_body(a: &Agreement, address: &str, view_key: &[u8; 32], restore: u64) -> Vec<u8> {
@@ -768,6 +909,7 @@ fn one_time_key_one_statement() {
                 output_keys: vec![KEY1, [0x12; 32]],
             },
         );
+        c.amounts.insert(tx2, amount_data(vec![KEY1, [0x12; 32]], &[(0, 9, AMOUNT)]));
     }
     let (b, b_address, b_view) = agreement_for([0x22; 32], 9);
     assert!(matches!(f.obs.bootstrap(&bootstrap_body(&b, &b_address, &b_view, 155)), Reply::Ok(_)));
@@ -973,6 +1115,112 @@ fn cross_check_daemon() {
     let Reply::Ok(h) = f.obs.health() else { panic!() };
     assert_eq!(h["cross_check_daemon"]["height"], "200");
     assert_eq!(reason(&f.attest()), "signed");
+}
+
+/// QA1's finding (design 7.1 D25): the main node decides what the wallet
+/// sees, so a lying main node can show the wallet AMOUNT where the payer
+/// paid 1. The observer decodes the amount from the cross-check daemon's
+/// copy of the transaction and refuses, retryably, until they agree.
+#[test]
+fn the_amount_is_decoded_from_the_cross_check_daemons_copy() {
+    let mut f = fixture_with(true);
+    f.ready(1);
+    let cross = f.cross.clone().unwrap();
+    let base = cross.0.borrow().clone();
+    let id = id_hex(&f.agreement);
+    let detail = |r: &Reply| match r {
+        Reply::Retryable { detail, .. } => detail.clone(),
+        other => panic!("{other:?}"),
+    };
+
+    // The payer paid 1 atomic unit; the wallet (main node) says AMOUNT.
+    cross.0.borrow_mut().amounts.insert(TXID, amount_data(vec![KEY0, KEY1], &[(1, 7, 1)]));
+    let r = f.attest();
+    assert_eq!(reason(&r), "AmountDisagreement");
+    let d = detail(&r);
+    assert!(d.contains("cross-check daemon") && d.contains("pays 1 atomic units") && d.contains(&AMOUNT.to_string()), "{d}");
+    assert!(!d.contains(&hex::encode(&f.view_key)));
+    assert!(f.obs.store.state.agreements[&id].signed.is_none());
+    assert!(f.obs.store.state.guard_agreements.is_empty(), "nothing reserved");
+
+    // A copy whose commitment does not open with the agreement's key.
+    *cross.0.borrow_mut() = base.clone();
+    cross.0.borrow_mut().amounts.get_mut(&TXID).unwrap().commitments[1][0] ^= 1;
+    let r = f.attest();
+    assert_eq!(reason(&r), "AmountDisagreement");
+    assert!(detail(&r).contains("opens the output's commitment"), "{}", detail(&r));
+    // Paid to someone else's key; other output keys; a RingCT type it
+    // does not decode; no amount data.
+    for change in [
+        (|a: &mut TxAmounts| *a = amount_data(vec![KEY0, KEY1], &[(1, 9, AMOUNT)])) as fn(&mut TxAmounts),
+        |a| a.output_keys[0] = [0x66; 32],
+        |a| a.rct_type = 3,
+    ] {
+        *cross.0.borrow_mut() = base.clone();
+        change(cross.0.borrow_mut().amounts.get_mut(&TXID).unwrap());
+        let r = f.attest();
+        assert_eq!(reason(&r), "AmountDisagreement", "{r:?}");
+        assert!(is_retryable(&r));
+    }
+    *cross.0.borrow_mut() = base.clone();
+    cross.0.borrow_mut().amounts.clear();
+    assert_eq!(reason(&f.attest()), "AmountDisagreement");
+    // The read fails: the cross-check daemon cannot answer.
+    *cross.0.borrow_mut() = base.clone();
+    cross.0.borrow_mut().amounts_down = true;
+    assert_eq!(reason(&f.attest()), "CrossCheckUnavailable");
+
+    // Only the cross-check daemon's copy is read: the main node's own
+    // amount data is never asked for.
+    *cross.0.borrow_mut() = base;
+    f.chain.0.borrow_mut().amounts.clear();
+    f.chain.0.borrow_mut().amounts_down = true;
+    assert_eq!(reason(&f.attest()), "signed");
+    assert_eq!(f.chain.0.borrow().amount_reads, 0);
+    assert!(cross.0.borrow().amount_reads >= 1);
+}
+
+/// Without a cross-check daemon (dev) the observer's own daemon's copy is
+/// decoded: no security there, but the dev e2e runs the decoding on real
+/// regtest transactions.
+#[test]
+fn without_a_cross_check_daemon_the_daemons_copy_is_decoded() {
+    let mut f = fixture();
+    f.ready(1);
+    let base = f.chain.0.borrow().clone();
+    f.chain.0.borrow_mut().amounts.insert(TXID, amount_data(vec![KEY0, KEY1], &[(1, 7, AMOUNT + 1)]));
+    let r = f.attest();
+    assert_eq!(reason(&r), "AmountDisagreement");
+    let Reply::Retryable { detail, .. } = r else { panic!() };
+    assert!(detail.starts_with("the daemon's copy"), "{detail}");
+    *f.chain.0.borrow_mut() = base.clone();
+    f.chain.0.borrow_mut().amounts_down = true;
+    assert_eq!(reason(&f.attest()), "DaemonUnreachable");
+    *f.chain.0.borrow_mut() = base;
+    assert_eq!(reason(&f.attest()), "signed");
+    assert_eq!(f.chain.0.borrow().amount_reads, 1);
+}
+
+#[test]
+fn the_amount_reader_takes_the_daemon_rules() {
+    // An https daemon without a pin or root set is refused when the
+    // observer starts, as `main.rs` refuses it for the daemon client.
+    for cross in [false, true] {
+        let dir = temp_dir();
+        let mut cfg = config(cross);
+        let bad = DaemonEndpoint { url: "https://node.example:38089".into(), tls_pin: None };
+        if cross {
+            cfg.cross_check_daemon = Some(bad);
+        } else {
+            cfg.daemon = bad;
+        }
+        let chain = MockChain(Rc::new(RefCell::new(chain_state())));
+        let cross_box: Option<Box<dyn Chain>> = cross.then(|| Box::new(chain.clone()) as Box<dyn Chain>);
+        let wallet = MockWallets(Rc::new(RefCell::new(wallet_state())), Rc::new(RefCell::new(None)));
+        let store = Store::open(&dir, "observer-1").unwrap();
+        let r = Observer::new(cfg, chain, cross_box, wallet, store, Zeroizing::new([1u8; 32]));
+        assert!(matches!(&r, Err(e) if e.starts_with("amount reader")), "{}", r.err().unwrap_or_default());
+    }
 }
 
 #[test]
@@ -1226,6 +1474,7 @@ fn a_log_line_without_its_newline_is_repaired() {
         c.txs.insert(tx2, TxInfo { in_pool: false, double_spend_seen: false, block_height: Some(160),
                                    output_indices: vec![700, 701], unlock_time: 0, is_coinbase: false,
                                    output_keys: vec![[0x31; 32], [0x32; 32]] });
+        c.amounts.insert(tx2, amount_data(vec![[0x31; 32], [0x32; 32]], &[(1, 9, AMOUNT)]));
         let mut w = f.wallet.0.borrow_mut();
         let mut o = owned([0x32; 32], AMOUNT, 701);
         o.tx_hash = tx2;
@@ -1353,4 +1602,84 @@ fn a_failed_append_is_cut_back_off() {
     let obs = observer_in(&f.dir, &f.chain, &f.cross, &f.wallet);
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
     assert_eq!(obs.store.state.guard_agreements.len(), 1);
+}
+
+// ----- pre-scan (design 3.4 D14) and the re-pin hook ------------------------------
+
+fn scans(f: &Fixture) -> Vec<u64> {
+    f.wallet.0.borrow().scans.iter().map(|(_, n)| *n).collect()
+}
+
+#[test]
+fn a_prescan_does_the_long_scan_and_the_attest_after_it_scans_only_what_came_since() {
+    let mut f = fixture();
+    assert_eq!(f.obs.next_prescan(), None, "nothing to pre-scan");
+    assert!(matches!(f.bootstrap(), Reply::Ok(_)));
+    assert_eq!(f.obs.next_prescan(), None, "a bootstrap-only agreement may never be paid");
+    let id = id_hex(&f.agreement);
+    assert!(matches!(f.obs.candidate(&id, &candidate_body(&TXID, 1)), Reply::Ok(_)));
+    assert!(f.obs.prescan_soon(), "a new candidate is pre-scanned at the next idle moment");
+    assert_eq!(f.obs.next_prescan().as_deref(), Some(id.as_str()));
+    assert!(!f.obs.prescan_soon());
+    // One refresh per tick: from the restore height (100) to the tip (201).
+    assert_eq!(f.obs.prescan(&id), Ok(201));
+    assert_eq!(scans(&f), [101]);
+    // Nothing signed, recorded or guarded.
+    let rec = &f.obs.store.state.agreements[&id];
+    assert!(rec.signed.is_none() && rec.last_result.is_none());
+    assert!(f.obs.store.state.guard_agreements.is_empty());
+    // Two blocks later the attest scans those two only.
+    f.wallet.0.borrow_mut().height = 203;
+    f.chain.0.borrow_mut().height = 202;
+    assert_eq!(reason(&f.attest()), "signed");
+    assert_eq!(scans(&f), [101, 2]);
+    // Signed: no more pre-scans for it.
+    assert_eq!(f.obs.next_prescan(), None);
+}
+
+#[test]
+fn prescans_take_turns_and_skip_signed_closed_and_suspect_agreements() {
+    let mut f = fixture();
+    let mut ids = Vec::new();
+    for (n, spend) in [(0x33u8, 11u64), (0x11, 7), (0x22, 9)] {
+        let (a, address, view_key) = agreement_for([n; 32], spend);
+        assert!(matches!(f.obs.bootstrap(&bootstrap_body(&a, &address, &view_key, 100)), Reply::Ok(_)));
+        assert!(matches!(f.obs.candidate(&id_hex(&a), &candidate_body(&TXID, 0)), Reply::Ok(_)));
+        ids.push(id_hex(&a));
+    }
+    ids.sort();
+    // The last candidate first, then round robin in id order.
+    let turns: Vec<String> = (0..5).filter_map(|_| f.obs.next_prescan()).collect();
+    assert_eq!(turns, [1, 2, 0, 1, 2].map(|i| ids[i].clone()));
+    f.obs.store.state.agreements.get_mut(&ids[0]).unwrap().closed_at = Some(1);
+    f.obs.store.state.agreements.get_mut(&ids[1]).unwrap().suspect_reorg =
+        Some(crate::store::SuspectRecord { detected_at: 1, detail: "test".into() });
+    let turns: Vec<String> = (0..3).filter_map(|_| f.obs.next_prescan()).collect();
+    assert_eq!(turns, [2, 2, 2].map(|i| ids[i].clone()));
+    assert!(matches!(f.obs.prescan(&ids[0]), Err(Reply::Rejected { reason: "AgreementClosed", .. })));
+    assert!(matches!(f.obs.prescan(&"ab".repeat(32)), Err(Reply::NotFound { .. })));
+}
+
+#[test]
+fn a_prescan_that_finds_another_wallet_open_is_retryable() {
+    let mut f = fixture();
+    f.ready(1);
+    f.wallet.0.borrow_mut().address = Some("someone else".into());
+    let r = f.obs.prescan(&id_hex(&f.agreement)).unwrap_err();
+    assert_eq!(reason(&r), "WalletUnavailable");
+    assert!(is_retryable(&r));
+}
+
+#[test]
+fn the_reverify_hook_reaches_the_wallets() {
+    let mut f = fixture();
+    let mut reverify = crate::service::Reverify::<MockWallets> {
+        due: std::time::Instant::now(),
+        run: Box::new(|w: &mut MockWallets| {
+            w.repin_daemon([9; 32]).unwrap();
+            Duration::from_secs(600)
+        }),
+    };
+    assert_eq!((reverify.run)(&mut f.obs.wallets), Duration::from_secs(600));
+    assert_eq!(f.wallet.0.borrow().repins, [[9; 32]]);
 }

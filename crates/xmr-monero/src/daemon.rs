@@ -8,8 +8,9 @@
 //! and reports that node's `synchronized` (`core_rpc_server.cpp`,
 //! `use_bootstrap_daemon_if_necessary`); such replies are refused.
 //!
-//! A non-loopback daemon is reached over TLS pinned to one certificate
-//! ([`crate::tls`]).
+//! A non-loopback daemon is reached over TLS, pinned to one certificate or
+//! checked by a compiled-in root set and its host name
+//! ([`crate::tls::DaemonTls`]).
 //!
 //! No connection is kept open between calls. monerod accepts at most three
 //! RPC connections per public IPv4 address by default
@@ -25,6 +26,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::hex32;
+use crate::tls::DaemonTls;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DaemonError {
@@ -76,6 +78,18 @@ pub struct DaemonClient {
     agent: ureq::Agent,
 }
 
+/// The host of `scheme://host[:port][/...]`, without brackets.
+fn url_host(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    match authority.rsplit_once(':') {
+        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => authority,
+    }
+    .trim_start_matches('[')
+    .trim_end_matches(']')
+}
+
 fn malformed(what: &str) -> DaemonError {
     DaemonError::Malformed(what.to_string())
 }
@@ -102,21 +116,48 @@ fn check_reply(what: &str, v: &Value) -> Result<(), DaemonError> {
 
 impl DaemonClient {
     /// `base` is `http://host:port` (loopback daemons) or `https://host:port`
-    /// with `tls_pin`, the SHA-256 of the daemon's certificate.
+    /// with `tls_pin`, the SHA-256 of the daemon's certificate (pin mode).
+    /// [`DaemonClient::with_tls`] also takes CA mode.
     pub fn new(base: &str, timeout: Duration, tls_pin: Option<[u8; 32]>) -> Result<Self, String> {
+        Self::with_tls(base, timeout, tls_pin.map(DaemonTls::Pin).as_ref())
+    }
+
+    /// `base` is `http://host:port` (loopback daemons; `tls` is `None`) or
+    /// `https://host:port` with `tls`: the SHA-256 of the daemon's
+    /// certificate, or a root set and the URL's host (CA mode).
+    pub fn with_tls(base: &str, timeout: Duration, tls: Option<&DaemonTls>) -> Result<Self, String> {
         let base = base.trim_end_matches('/').to_string();
+        let config = if base.starts_with("https://") {
+            let tls = tls.ok_or("an https daemon needs a pinned certificate fingerprint or a CA root set")?;
+            if let DaemonTls::Ca { host, .. } = tls {
+                let url_host = url_host(&base);
+                if !url_host.eq_ignore_ascii_case(host) {
+                    return Err(format!("the CA check is for {host}, but the daemon URL's host is {url_host}"));
+                }
+            }
+            Some(tls.client_config()?)
+        } else if base.starts_with("http://") {
+            if tls.is_some() {
+                return Err(format!("a plain http daemon takes no TLS setting: {base}"));
+            }
+            None
+        } else {
+            return Err(format!("daemon URL must start with http:// or https://: {base}"));
+        };
+        Ok(Self::with_tls_config(base, timeout, config))
+    }
+
+    /// The client for `base` (no trailing slash), with `config` for https.
+    fn with_tls_config(base: String, timeout: Duration, config: Option<std::sync::Arc<rustls::ClientConfig>>) -> Self {
         let mut builder = ureq::AgentBuilder::new()
             .timeout(timeout)
             .redirects(0)
             .max_idle_connections(0)
             .max_idle_connections_per_host(0);
-        if base.starts_with("https://") {
-            let pin = tls_pin.ok_or("an https daemon needs a pinned certificate fingerprint")?;
-            builder = builder.tls_config(crate::tls::pinned_config(pin)?);
-        } else if !base.starts_with("http://") {
-            return Err(format!("daemon URL must start with http:// or https://: {base}"));
+        if let Some(config) = config {
+            builder = builder.tls_config(config);
         }
-        Ok(DaemonClient { base, agent: builder.build() })
+        DaemonClient { base, agent: builder.build() }
     }
 
     fn post(&self, path: &str, body: Value) -> Result<Value, DaemonError> {
@@ -233,6 +274,7 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tls::Roots;
 
     #[test]
     fn reply_checks() {
@@ -242,5 +284,62 @@ mod tests {
         assert!(matches!(check_reply("x", &json!({"untrusted": false})), Err(DaemonError::Malformed(_))));
         assert!(DaemonClient::new("https://example.invalid:1", Duration::from_secs(1), None).is_err());
         assert!(DaemonClient::new("ftp://example.invalid:1", Duration::from_secs(1), None).is_err());
+    }
+
+    #[test]
+    fn tls_settings_by_url() {
+        let t = Duration::from_secs(1);
+        let pin = DaemonTls::Pin([7; 32]);
+        let ca = |host: &str| DaemonTls::Ca { roots: Roots::Kernal, host: host.into() };
+        assert!(DaemonClient::with_tls("http://127.0.0.1:18081", t, None).is_ok());
+        assert!(DaemonClient::with_tls("https://node.example:38089", t, Some(&pin)).is_ok());
+        assert!(DaemonClient::with_tls("https://node.example:38089", t, None).is_err());
+        assert!(DaemonClient::with_tls("https://stagenet.xmr.kernal.eu:38089", t, Some(&ca("stagenet.xmr.kernal.eu"))).is_ok());
+        assert!(DaemonClient::with_tls("https://stagenet.xmr.kernal.eu:38089/", t, Some(&ca("stagenet.xmr.kernal.eu"))).is_ok());
+        assert!(DaemonClient::with_tls("https://xmr-lux.boldsuck.org:38081", t, Some(&DaemonTls::Ca { roots: Roots::Boldsuck, host: "xmr-lux.boldsuck.org".into() })).is_ok());
+        // The CA check is for the URL's own host only.
+        let e = DaemonClient::with_tls("https://evil.example:38089", t, Some(&ca("stagenet.xmr.kernal.eu"))).err().unwrap();
+        assert!(e.contains("evil.example"), "{e}");
+        assert!(DaemonClient::with_tls("https://stagenet.xmr.kernal.eu.evil.example:38089", t, Some(&ca("stagenet.xmr.kernal.eu"))).is_err());
+        // Plain http takes no TLS setting.
+        assert!(DaemonClient::with_tls("http://127.0.0.1:18081", t, Some(&pin)).is_err());
+        assert!(DaemonClient::with_tls("http://127.0.0.1:18081", t, Some(&ca("127.0.0.1"))).is_err());
+        // `new` is pin mode, as in 0.2.0.
+        assert!(DaemonClient::new("https://node.example:38089", t, Some([7; 32])).is_ok());
+        assert!(DaemonClient::new("http://127.0.0.1:18081", t, None).is_ok());
+        assert_eq!(url_host("https://a.example:1/x"), "a.example");
+        assert_eq!(url_host("https://a.example"), "a.example");
+        assert_eq!(url_host("https://[::1]:1"), "::1");
+    }
+
+    /// A daemon client in CA mode against a local TLS daemon stand-in
+    /// (127.0.0.1:19301-19302, this task's port block): ureq makes the
+    /// connection for the URL's host, which the check accepts; a wrong-host
+    /// certificate is refused before any request is sent. Ignored by
+    /// default (it binds ports); run it outside the sandbox with
+    /// `cargo test -p xmr-monero daemon::tests -- --ignored`.
+    #[test]
+    #[ignore = "binds 127.0.0.1:19301-19302"]
+    fn e2e_ca_mode_daemon_client() {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        use crate::tls::testing::{serve, TestPki};
+
+        let info = r#"{"jsonrpc":"2.0","id":"0","result":{"status":"OK","untrusted":false,"nettype":"stagenet","height":5,"target_height":0,"synchronized":true}}"#;
+        let pki = TestPki::new("C2a Daemon");
+        let t = Duration::from_secs(5);
+
+        let server = serve(TcpListener::bind((Ipv4Addr::LOCALHOST, 19301)).expect("bind 19301"), pki.leaf(&["localhost"], false), 1, info);
+        let config = crate::tls::webpki_config_with(pki.anchors(), "localhost").unwrap();
+        let c = DaemonClient::with_tls_config("https://localhost:19301".into(), t, Some(config));
+        assert_eq!(c.info().expect("info").height, 5);
+        assert_eq!(server.join().unwrap(), 1);
+
+        let server = serve(TcpListener::bind((Ipv4Addr::LOCALHOST, 19302)).expect("bind 19302"), pki.leaf(&["wrong.example.test"], false), 1, info);
+        let config = crate::tls::webpki_config_with(pki.anchors(), "localhost").unwrap();
+        let c = DaemonClient::with_tls_config("https://localhost:19302".into(), t, Some(config));
+        let e = c.info().err().expect("refused");
+        assert!(matches!(&e, DaemonError::Unreachable(m) if m.contains("not valid for name") || m.contains("NotValidForName")), "{e:?}");
+        assert_eq!(server.join().unwrap(), 0, "no request reached the server");
     }
 }

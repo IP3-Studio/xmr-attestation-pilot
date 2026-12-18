@@ -48,27 +48,47 @@ Rectangle {
     property var funderQr: null
     property string funderError: ""
 
-    // R3-D3: the certificate question (state's node_pins, from the backend).
+    // R3-D3, 0.2.1 (design 1.7): the certificate questions (state's
+    // node_pins, from the backend), every one of the mode, one card per node.
     // Trusting a new certificate takes a second, explicit confirmation; then
     // the view sends acceptNodePin for exactly the certificate shown. Nothing
     // is ever accepted automatically.
-    readonly property var nodePin: Alpha.nodePinQuestion(root.st)
-    readonly property string nodePinKey: root.nodePin !== null ? root.nodePin.node + ":" + root.nodePin.got : ""
-    property bool nodePinConfirming: false
-    // node:fingerprint of the answer sent, until the question goes.
-    property string nodePinSent: ""
-    onNodePinKeyChanged: {
-        root.nodePinConfirming = false
-        if (root.nodePinKey !== root.nodePinSent)
-            root.nodePinSent = ""
+    readonly property var nodePins: Alpha.nodePinQuestions(root.st)
+    // The confirmation key is per node: { node: "node:fingerprint" } of the
+    // confirmations open and of the answers sent. A mark goes when its node's
+    // question goes or shows another certificate.
+    property var nodePinConfirming: ({})
+    property var nodePinSent: ({})
+    onNodePinsChanged: {
+        root.nodePinConfirming = Alpha.keepNodePinMarks(root.nodePinConfirming, root.nodePins)
+        root.nodePinSent = Alpha.keepNodePinMarks(root.nodePinSent, root.nodePins)
     }
 
-    function trustNodePin() {
-        var pin = root.nodePin
-        if (pin === null || !root.live)
+    function nodePinMark(marks, node, key) {
+        var m = Object.assign({}, marks)
+        if (key.length > 0)
+            m[node] = key
+        else
+            delete m[node]
+        return m
+    }
+
+    function confirmNodePin(pin, open) {
+        root.nodePinConfirming = root.nodePinMark(root.nodePinConfirming, pin.node, open ? Alpha.nodePinKey(pin) : "")
+    }
+
+    // Answers only the question whose confirmation is open, and only while it
+    // still shows the certificate confirmed.
+    function trustNodePin(node) {
+        var pins = root.nodePins.filter(function (q) { return q.node === node })
+        if (pins.length !== 1 || !root.live)
             return
-        root.nodePinConfirming = false
-        root.nodePinSent = root.nodePinKey
+        var pin = pins[0]
+        var key = Alpha.nodePinKey(pin)
+        if (root.nodePinConfirming[node] !== key)
+            return
+        root.nodePinConfirming = root.nodePinMark(root.nodePinConfirming, node, "")
+        root.nodePinSent = root.nodePinMark(root.nodePinSent, node, key)
         command(function (b) { b.acceptNodePin(pin.node, pin.got) })
     }
 
@@ -221,8 +241,8 @@ Rectangle {
     }
     onLiveChanged: if (!root.live) {
         hideFunder()
-        root.nodePinConfirming = false
-        root.nodePinSent = ""
+        root.nodePinConfirming = ({})
+        root.nodePinSent = ({})
     }
 
     Connections {
@@ -421,112 +441,136 @@ Rectangle {
                 closable: false
             }
 
-            // R3-D3: a stagenet node showed a certificate other than the one
-            // pinned for it. The pilot pinned nothing and stopped the start
-            // (pins.rs); the user may trust the new one, after a confirmation.
-            LogosNotice {
-                objectName: "xmrAlpha.nodePin"
-                Layout.fillWidth: true
-                visible: root.live && root.nodePin !== null
-                severity: LogosNotice.Warning
-                title: qsTr("A stagenet node's certificate changed")
-                message: root.nodePin !== null ? Alpha.nodePinText(root.nodePin) : ""
-                shown: true
-                closable: false
-            }
+            // R3-D3, 0.2.1 (design 1.7, 1.9): each stagenet node that showed a
+            // certificate other than the one pinned for it (or, kernal and
+            // boldsuck, one its certificate authority does not vouch for). The
+            // pilot pinned nothing; the observers that use the node wait, and
+            // the stack runs while at least three can. The user may trust the
+            // new one, after a confirmation; the observers that waited for it
+            // then start. One card per node, in the pilot's node order.
             ColumnLayout {
-                objectName: "xmrAlpha.nodePin.details"
+                objectName: "xmrAlpha.nodePins"
                 Layout.fillWidth: true
-                visible: root.live && root.nodePin !== null
-                spacing: Theme.spacing.small
+                visible: root.live && root.nodePins.length > 0
+                spacing: Theme.spacing.large
 
-                LogosText {
-                    objectName: "xmrAlpha.nodePin.node"
-                    Layout.fillWidth: true
-                    text: root.nodePin !== null ? qsTr("Node: %1 · %2").arg(root.nodePin.node).arg(root.nodePin.host) : ""
-                    font.weight: Theme.typography.weightBold
-                    wrapMode: Text.Wrap
-                }
-                // The pinned value is the shipped one or, after the first
-                // stagenet setup, the recorded pin, which may be one the user
-                // accepted earlier (pins.rs recheck; I03 B1).
-                LogosText {
-                    objectName: "xmrAlpha.nodePin.pinnedLabel"
-                    Layout.fillWidth: true
-                    text: qsTr("Pinned, SHA-256:")
-                    font.pixelSize: Theme.typography.secondaryText
-                    wrapMode: Text.Wrap
-                }
-                LogosSelectableText {
-                    objectName: "xmrAlpha.nodePin.pinned"
-                    Layout.fillWidth: true
-                    textFormat: TextEdit.PlainText
-                    text: root.nodePin === null ? ""
-                        : root.nodePin.expected.length > 0 ? Alpha.fingerprintGroups(root.nodePin.expected) : qsTr("none")
-                    font.family: Theme.typography.mono
-                    font.pixelSize: Theme.typography.secondaryText
-                    wrapMode: TextEdit.Wrap
-                }
-                LogosText {
-                    Layout.fillWidth: true
-                    text: qsTr("New, shown by the node now, SHA-256:")
-                    font.pixelSize: Theme.typography.secondaryText
-                    wrapMode: Text.Wrap
-                }
-                LogosSelectableText {
-                    objectName: "xmrAlpha.nodePin.got"
-                    Layout.fillWidth: true
-                    textFormat: TextEdit.PlainText
-                    text: root.nodePin !== null ? Alpha.fingerprintGroups(root.nodePin.got) : ""
-                    font.family: Theme.typography.mono
-                    font.pixelSize: Theme.typography.secondaryText
-                    color: Theme.palette.warning
-                    wrapMode: TextEdit.Wrap
-                }
-                Flow {
-                    Layout.fillWidth: true
-                    spacing: Theme.spacing.small
+                // A count, not the list: the cards stay put while the state
+                // updates; each reads its question by index, and its marks by
+                // node.
+                Repeater {
+                    model: root.nodePins.length
 
-                    LogosButton {
-                        objectName: "xmrAlpha.nodePin.trust"
-                        text: qsTr("Trust the new certificate…")
-                        visible: !root.nodePinConfirming && root.nodePinSent.length === 0
-                        enabled: root.live
-                        onClicked: root.nodePinConfirming = true
-                    }
-                }
-                LogosNotice {
-                    objectName: "xmrAlpha.nodePin.confirmation"
-                    Layout.fillWidth: true
-                    visible: root.nodePinConfirming && root.nodePin !== null
-                    severity: LogosNotice.Warning
-                    title: qsTr("Trust this certificate?")
-                    message: root.nodePin !== null ? Alpha.nodePinConfirmText(root.nodePin) : ""
-                    shown: true
-                    closable: false
-                    actions: [
-                        LogosButton {
-                            objectName: "xmrAlpha.nodePin.confirm"
-                            text: qsTr("Trust it")
-                            variant: LogosButton.Variant.Primary
-                            enabled: root.live
-                            onClicked: root.trustNodePin()
-                        },
-                        LogosButton {
-                            objectName: "xmrAlpha.nodePin.cancel"
-                            text: qsTr("Keep it refused")
-                            onClicked: root.nodePinConfirming = false
+                    delegate: ColumnLayout {
+                        id: pinCard
+                        required property int index
+                        readonly property var pin: index < root.nodePins.length ? root.nodePins[index] : null
+                        readonly property string node: pin !== null ? pin.node : ""
+                        readonly property string key: Alpha.nodePinKey(pin)
+                        readonly property bool confirming: pin !== null && root.nodePinConfirming[node] === key
+                        readonly property bool sent: pin !== null && root.nodePinSent[node] === key
+                        objectName: "xmrAlpha.nodePin." + node
+                        Layout.fillWidth: true
+                        visible: pin !== null
+                        spacing: Theme.spacing.small
+
+                        LogosNotice {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".question"
+                            Layout.fillWidth: true
+                            severity: LogosNotice.Warning
+                            title: qsTr("A stagenet node's certificate changed")
+                            message: pinCard.pin !== null ? Alpha.nodePinText(pinCard.pin, root.st) : ""
+                            shown: true
+                            closable: false
                         }
-                    ]
-                }
-                LogosText {
-                    objectName: "xmrAlpha.nodePin.waiting"
-                    Layout.fillWidth: true
-                    visible: root.nodePinSent.length > 0
-                    text: qsTr("Sent. Waiting for the pilot to record it; then start the stack again.")
-                    color: Theme.palette.textSecondary
-                    font.pixelSize: Theme.typography.secondaryText
-                    wrapMode: Text.Wrap
+                        LogosText {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".node"
+                            Layout.fillWidth: true
+                            text: pinCard.pin !== null ? qsTr("Node: %1 · %2").arg(pinCard.pin.node).arg(pinCard.pin.host) : ""
+                            font.weight: Theme.typography.weightBold
+                            wrapMode: Text.Wrap
+                        }
+                        // The pinned value is the shipped one or, after the
+                        // first stagenet setup, the recorded pin, which may be
+                        // one the user accepted earlier (pins.rs recheck; I03 B1).
+                        LogosText {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".pinnedLabel"
+                            Layout.fillWidth: true
+                            text: qsTr("Pinned, SHA-256:")
+                            font.pixelSize: Theme.typography.secondaryText
+                            wrapMode: Text.Wrap
+                        }
+                        LogosSelectableText {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".pinned"
+                            Layout.fillWidth: true
+                            textFormat: TextEdit.PlainText
+                            text: pinCard.pin === null ? ""
+                                : pinCard.pin.expected.length > 0 ? Alpha.fingerprintGroups(pinCard.pin.expected) : qsTr("none")
+                            font.family: Theme.typography.mono
+                            font.pixelSize: Theme.typography.secondaryText
+                            wrapMode: TextEdit.Wrap
+                        }
+                        LogosText {
+                            Layout.fillWidth: true
+                            text: qsTr("New, shown by the node now, SHA-256:")
+                            font.pixelSize: Theme.typography.secondaryText
+                            wrapMode: Text.Wrap
+                        }
+                        LogosSelectableText {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".got"
+                            Layout.fillWidth: true
+                            textFormat: TextEdit.PlainText
+                            text: pinCard.pin !== null ? Alpha.fingerprintGroups(pinCard.pin.got) : ""
+                            font.family: Theme.typography.mono
+                            font.pixelSize: Theme.typography.secondaryText
+                            color: Theme.palette.warning
+                            wrapMode: TextEdit.Wrap
+                        }
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: Theme.spacing.small
+
+                            LogosButton {
+                                objectName: "xmrAlpha.nodePin." + pinCard.node + ".trust"
+                                text: qsTr("Trust the new certificate…")
+                                visible: !pinCard.confirming && !pinCard.sent
+                                enabled: root.live
+                                onClicked: root.confirmNodePin(pinCard.pin, true)
+                            }
+                        }
+                        LogosNotice {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".confirmation"
+                            Layout.fillWidth: true
+                            visible: pinCard.confirming
+                            severity: LogosNotice.Warning
+                            title: qsTr("Trust this certificate?")
+                            message: pinCard.pin !== null ? Alpha.nodePinConfirmText(pinCard.pin) : ""
+                            shown: true
+                            closable: false
+                            actions: [
+                                LogosButton {
+                                    objectName: "xmrAlpha.nodePin." + pinCard.node + ".confirm"
+                                    text: qsTr("Trust it")
+                                    variant: LogosButton.Variant.Primary
+                                    enabled: root.live
+                                    onClicked: root.trustNodePin(pinCard.node)
+                                },
+                                LogosButton {
+                                    objectName: "xmrAlpha.nodePin." + pinCard.node + ".cancel"
+                                    text: qsTr("Keep it refused")
+                                    onClicked: root.confirmNodePin(pinCard.pin, false)
+                                }
+                            ]
+                        }
+                        LogosText {
+                            objectName: "xmrAlpha.nodePin." + pinCard.node + ".waiting"
+                            Layout.fillWidth: true
+                            visible: pinCard.sent
+                            text: Alpha.nodePinSentText(root.st)
+                            color: Theme.palette.textSecondary
+                            font.pixelSize: Theme.typography.secondaryText
+                            wrapMode: Text.Wrap
+                        }
+                    }
                 }
             }
 

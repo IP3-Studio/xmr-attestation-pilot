@@ -39,7 +39,41 @@ use crate::wire::ids;
 pub enum SequencerState {
     Ok { pid: u32, zone_id: [u8; 32] },
     Down { reason: String },
-    Unknown { reason: String },
+    /// `kind` says which part of the check failed (0.2.1 design D18); the
+    /// label stays `unknown` whatever the kind.
+    Unknown { kind: UnknownKind, reason: String },
+}
+
+/// Why a sequencer is `unknown` (0.2.1 design D18): the pilot's
+/// `lez.sequencer_reason` and the view's line use [`UnknownKind::name`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnknownKind {
+    /// Something accepts connections on P or P+1, but no process of this
+    /// home vouches for it (another program holds the port).
+    PortHeld,
+    /// The vouched-for process belongs to another user, or does not hold
+    /// the listener on 127.0.0.1:P or P+1 (not this app's sequencer).
+    NotOurs,
+    /// The sequencer answers with another zone than `deployment.json`'s (it
+    /// serves a different chain).
+    OtherChain,
+    /// A part of the check could not be read: the process's owner, its
+    /// listener, `getZoneId`, or the deployment's own zone.
+    Unreadable,
+}
+
+impl UnknownKind {
+    pub const ALL: [UnknownKind; 4] = [UnknownKind::PortHeld, UnknownKind::NotOurs, UnknownKind::OtherChain, UnknownKind::Unreadable];
+
+    /// The name in the pilot's state (`lez.sequencer_reason`).
+    pub fn name(self) -> &'static str {
+        match self {
+            UnknownKind::PortHeld => "port_held",
+            UnknownKind::NotOurs => "not_ours",
+            UnknownKind::OtherChain => "other_chain",
+            UnknownKind::Unreadable => "unreadable",
+        }
+    }
 }
 
 impl SequencerState {
@@ -58,7 +92,15 @@ impl SequencerState {
     pub fn reason(&self) -> Option<&str> {
         match self {
             SequencerState::Ok { .. } => None,
-            SequencerState::Down { reason } | SequencerState::Unknown { reason } => Some(reason),
+            SequencerState::Down { reason } | SequencerState::Unknown { reason, .. } => Some(reason),
+        }
+    }
+
+    /// The kind of an `unknown` state; `None` for `ok` and `down`.
+    pub fn unknown_kind(&self) -> Option<UnknownKind> {
+        match self {
+            SequencerState::Unknown { kind, .. } => Some(*kind),
+            _ => None,
         }
     }
 }
@@ -388,7 +430,10 @@ pub fn check_sequencer<P: ProcessProbe, T: Transport>(
     let ops = port.saturating_add(1);
     let stranger_or_down = |why: String| {
         if probe.port_accepts(port) || probe.port_accepts(ops) {
-            SequencerState::Unknown { reason: format!("{why}, but something accepts connections on {port} or {ops}") }
+            SequencerState::Unknown {
+                kind: UnknownKind::PortHeld,
+                reason: format!("{why}, but something accepts connections on {port} or {ops}"),
+            }
         } else {
             SequencerState::Down { reason: why }
         }
@@ -404,24 +449,34 @@ pub fn check_sequencer<P: ProcessProbe, T: Transport>(
     }
     match probe.uid_of(pid) {
         Some(uid) if uid == probe.my_uid() => {}
-        Some(uid) => return SequencerState::Unknown { reason: format!("pid {pid} belongs to uid {uid}, not this user") },
-        None => return SequencerState::Unknown { reason: format!("the owner of pid {pid} cannot be read") },
+        Some(uid) => {
+            return SequencerState::Unknown { kind: UnknownKind::NotOurs, reason: format!("pid {pid} belongs to uid {uid}, not this user") }
+        }
+        None => {
+            return SequencerState::Unknown { kind: UnknownKind::Unreadable, reason: format!("the owner of pid {pid} cannot be read") }
+        }
     }
     for p in [port, ops] {
         match probe.listens(pid, p) {
             Ok(true) => {}
             Ok(false) => {
-                return SequencerState::Unknown { reason: format!("pid {pid} does not hold the listener on 127.0.0.1:{p}") }
+                return SequencerState::Unknown {
+                    kind: UnknownKind::NotOurs,
+                    reason: format!("pid {pid} does not hold the listener on 127.0.0.1:{p}"),
+                }
             }
-            Err(e) => return SequencerState::Unknown { reason: format!("listener on {p} not checked: {e}") },
+            Err(e) => {
+                return SequencerState::Unknown { kind: UnknownKind::Unreadable, reason: format!("listener on {p} not checked: {e}") }
+            }
         }
     }
     match rpc.get_zone_id() {
         Ok(zone) if &zone == expected_zone => SequencerState::Ok { pid, zone_id: zone },
         Ok(zone) => SequencerState::Unknown {
+            kind: UnknownKind::OtherChain,
             reason: format!("getZoneId is {}, not the deployment's {}", ids::to_hex(&zone), ids::to_hex(expected_zone)),
         },
-        Err(e) => SequencerState::Unknown { reason: format!("getZoneId failed: {e}") },
+        Err(e) => SequencerState::Unknown { kind: UnknownKind::Unreadable, reason: format!("getZoneId failed: {e}") },
     }
 }
 
@@ -511,6 +566,102 @@ mod tests {
         t.push_reply("getZoneId", crate::rpc::Scripted::Error(-31902, "not online".into()));
         assert_eq!(check_sequencer(&ours(&home), &Rpc::new(t), &home, 18852, &ZONE).label(), "unknown");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// 0.2.1 design D18: each way to `unknown` carries its kind, and the
+    /// label stays `unknown`.
+    #[test]
+    fn each_unknown_has_its_kind() {
+        struct ListenFails(Fake);
+        impl ProcessProbe for ListenFails {
+            fn command_of(&self, pid: u32) -> Option<String> {
+                self.0.command_of(pid)
+            }
+            fn uid_of(&self, pid: u32) -> Option<u32> {
+                self.0.uid_of(pid)
+            }
+            fn my_uid(&self) -> u32 {
+                self.0.my_uid()
+            }
+            fn listens(&self, _: u32, _: u16) -> Result<bool, String> {
+                Err("lsof: not found".into())
+            }
+            fn port_accepts(&self, port: u16) -> bool {
+                self.0.port_accepts(port)
+            }
+        }
+        let home = setup(Some(4242));
+        let kind = |s: SequencerState| {
+            assert_eq!(s.label(), "unknown", "{s:?}");
+            assert!(s.reason().is_some_and(|r| !r.is_empty()), "{s:?}");
+            s.unknown_kind()
+        };
+        let zone = rpc_with_zone(&ZONE);
+
+        // port_held: a stranger answers on P with no pid file, or on P+1
+        // with a pid that is not a sequencer of this home.
+        let empty = setup(None);
+        let squatter = Fake { command: None, uid: None, listens: vec![], accepts: vec![18852] };
+        assert_eq!(kind(check_sequencer(&squatter, &zone, &empty, 18852, &ZONE)), Some(UnknownKind::PortHeld));
+        let mut f = ours(&home);
+        f.command = Some("/b/python3 -m http.server 18853".into());
+        f.accepts = vec![18853];
+        assert_eq!(kind(check_sequencer(&f, &zone, &home, 18852, &ZONE)), Some(UnknownKind::PortHeld));
+
+        // not_ours: another user's process, or ours without the listener.
+        let mut f = ours(&home);
+        f.uid = Some(502);
+        assert_eq!(kind(check_sequencer(&f, &zone, &home, 18852, &ZONE)), Some(UnknownKind::NotOurs));
+        let mut f = ours(&home);
+        f.listens = vec![18852];
+        assert_eq!(kind(check_sequencer(&f, &zone, &home, 18852, &ZONE)), Some(UnknownKind::NotOurs));
+
+        // other_chain: getZoneId names another zone.
+        let s = check_sequencer(&ours(&home), &rpc_with_zone(&[1; 32]), &home, 18852, &ZONE);
+        assert_eq!(kind(s), Some(UnknownKind::OtherChain));
+
+        // unreadable: the owner, the listener or getZoneId cannot be read.
+        let mut f = ours(&home);
+        f.uid = None;
+        assert_eq!(kind(check_sequencer(&f, &zone, &home, 18852, &ZONE)), Some(UnknownKind::Unreadable));
+        assert_eq!(kind(check_sequencer(&ListenFails(ours(&home)), &zone, &home, 18852, &ZONE)), Some(UnknownKind::Unreadable));
+        let t = ScriptedTransport::new();
+        t.push_reply("getZoneId", crate::rpc::Scripted::Error(-31902, "not online".into()));
+        assert_eq!(kind(check_sequencer(&ours(&home), &Rpc::new(t), &home, 18852, &ZONE)), Some(UnknownKind::Unreadable));
+
+        // ok and down have no kind.
+        assert_eq!(check_sequencer(&ours(&home), &rpc_with_zone(&ZONE), &home, 18852, &ZONE).unknown_kind(), None);
+        let quiet = Fake { command: None, uid: None, listens: vec![], accepts: vec![] };
+        let down = check_sequencer(&quiet, &zone, &empty, 18852, &ZONE);
+        assert_eq!((down.label(), down.unknown_kind()), ("down", None));
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&empty).unwrap();
+    }
+
+    /// `connect_with` on a deployment with no zone yet: unknown, unreadable,
+    /// and the sequencer is never asked.
+    #[test]
+    fn a_deployment_without_a_zone_is_unreadable() {
+        let home = setup(Some(4242));
+        let d: crate::files::Deployment = serde_json::from_value(serde_json::json!({
+            "format": crate::files::DEPLOYMENT_FORMAT, "name": "dev", "kind": "dev", "port": 18852,
+            "policy": "development", "app_id": "x", "lez_commit": "c", "block_interval": "2s",
+            "sequencer_home": home.display().to_string(), "bin_dir": "/b",
+            "admin": {"account_id": "a", "initial_key": "k"}, "relayer": {"account_id": "r", "initial_key": "k"},
+        }))
+        .unwrap();
+        let rpc = rpc_with_zone(&ZONE);
+        let c = crate::connect::connect_with(&home, d, rpc, &ours(&home));
+        assert_eq!((c.sequencer.label(), c.sequencer.unknown_kind()), ("unknown", Some(UnknownKind::Unreadable)));
+        assert_eq!(c.rpc.transport().count("getZoneId"), 0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The state names of the kinds (the pilot's `lez.sequencer_reason`).
+    #[test]
+    fn unknown_kind_names() {
+        let names: Vec<&str> = UnknownKind::ALL.iter().map(|k| k.name()).collect();
+        assert_eq!(names, ["port_held", "not_ours", "other_chain", "unreadable"]);
     }
 
     #[test]

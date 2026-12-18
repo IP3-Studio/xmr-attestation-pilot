@@ -88,9 +88,14 @@ pub struct WalletRpcConfig {
     pub daemon_address: String,
     /// SHA-256 of the daemon's TLS certificate; set for every non-loopback
     /// daemon, which wallet-rpc then reaches only over TLS with that
-    /// certificate (`--daemon-ssl-allowed-fingerprints`).
+    /// certificate (`--daemon-ssl-allowed-fingerprints`). A node checked by
+    /// its CA (`crate::tls::DaemonTls::Ca`) gets the fingerprint that just
+    /// passed [`crate::tls::verified_fingerprint`]: wallet-rpc never gets a
+    /// CA file, since it would check no host name with one (0.2.1, design
+    /// D8). A start without a pin for a daemon off loopback is refused.
     pub daemon_tls_pin: Option<[u8; 32]>,
-    /// Only for a daemon on loopback that the observer runs itself.
+    /// Only for a daemon on loopback that the observer runs itself; refused
+    /// for any other daemon.
     pub trusted_daemon: bool,
     pub wallet_dir: PathBuf,
     pub port: u16,
@@ -293,9 +298,31 @@ fn write_run_files(cfg: &WalletRpcConfig, runtime_dir: Option<&Path>) -> Result<
     Ok((files, http, cfg.command(&config_file, &key_file, &cert_file)))
 }
 
-/// Everything a start does before it spawns the child: its folders, the
-/// ring database folder (0700), `port_free` (the port check), then its
-/// runtime files, and the command line that names them and
+/// `127.0.0.1:PORT`: a daemon on loopback.
+fn loopback_daemon(address: &str) -> bool {
+    address.strip_prefix("127.0.0.1:").is_some_and(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A daemon off loopback is reached only over TLS with a pin, and is never
+/// trusted. This guards the callers' `is_loopback` decisions: an endpoint in
+/// CA mode has no pin of its own (0.2.1), and a caller that forgot to pass
+/// the verified one would otherwise turn wallet TLS off.
+fn check_daemon(cfg: &WalletRpcConfig) -> Result<(), WalletError> {
+    if loopback_daemon(&cfg.daemon_address) {
+        return Ok(());
+    }
+    if cfg.daemon_tls_pin.is_none() {
+        return Err(WalletError::Spawn(format!("the daemon {} is not on loopback and has no TLS pin", cfg.daemon_address)));
+    }
+    if cfg.trusted_daemon {
+        return Err(WalletError::Spawn(format!("the daemon {} is not on loopback and cannot be trusted", cfg.daemon_address)));
+    }
+    Ok(())
+}
+
+/// Everything a start does before it spawns the child: the daemon check,
+/// its folders, the ring database folder (0700), `port_free` (the port
+/// check), then its runtime files, and the command line that names them and
 /// `--shared-ringdb-dir <ringdb_dir>`. The only way a child is started.
 fn prepare_start(
     cfg: &WalletRpcConfig,
@@ -303,6 +330,7 @@ fn prepare_start(
     ringdb_dir: &Path,
     port_free: impl FnOnce(u16) -> Result<(), WalletError>,
 ) -> Result<(RunFiles, DigestClient, Command), WalletError> {
+    check_daemon(cfg)?;
     make_dirs(cfg, runtime_dir)?;
     private_dir(ringdb_dir)?;
     port_free(cfg.port)?;

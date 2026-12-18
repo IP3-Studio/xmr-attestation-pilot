@@ -455,7 +455,17 @@ done
 if [ -z "$store_refs" ]; then pass "no /nix/store in any load command, rpath, NEEDED, RUNPATH or interpreter ($(echo $objs | wc -w | tr -d ' ') object files)"
 else fail "/nix/store in load commands of:$store_refs"; fi
 
-# ---- 9. Size gates (D18) ------------------------------------------------------
+# ---- 9. Size gates (D18; 0.2.1 design D20) -----------------------------------
+# The rule (D20): warn above the largest measured size x 1.04, fail above
+# x 1.15, each rounded up to 5 MB (10^6 B). The same numbers are in ci.yml's
+# merge-check (GATES); change both together.
+# PLACEHOLDER until CI1 (outcome A, LEZ without RISC Zero's proving data):
+# S-LEZ's darwin-arm64 build, .lgx 50,789,604 B (warn 55, fail 60 MB) and
+# variant files 137,657,894 B (warn 145, fail 160 MB). CI1's three
+# platforms replace them (CI2). v0.2.0's gates were 135/150 and 250/300.
+GATE_LGX_WARN=55000000 GATE_LGX_FAIL=60000000
+GATE_VAR_WARN=145000000 GATE_VAR_FAIL=160000000
+GATE_BASIS="placeholder: S-LEZ darwin-arm64 (until CI1)"
 lgx_bytes=$(wc -c < "$lgx_file" | tr -d ' ')
 var_bytes=$(awk -F'\t' '$1 == "f" { s += $3 } END { printf "%d", s }' "$work/variant.tsv")
 gate() { # name bytes warn fail
@@ -463,8 +473,8 @@ gate() { # name bytes warn fail
   elif [ "$2" -gt "$3" ]; then warn "size $1: $2 B > warning $3 B"; pass "size $1: $2 B <= $4 B"
   else pass "size $1: $2 B (warn above $3, fail above $4)"; fi
 }
-gate "platform .lgx" "$lgx_bytes" 135000000 150000000
-gate "variant uncompressed" "$var_bytes" 250000000 300000000
+gate "platform .lgx" "$lgx_bytes" "$GATE_LGX_WARN" "$GATE_LGX_FAIL"
+gate "variant uncompressed" "$var_bytes" "$GATE_VAR_WARN" "$GATE_VAR_FAIL"
 
 # ---- 10. Linux: the GLIBC_ and GLIBCXX_ floors (RF M1) ----------------------
 # Per ELF, the highest GLIBC_ and GLIBCXX_ versions (glibc_scan; "none" is
@@ -525,8 +535,9 @@ else fail "rapidsnark symbols or libraries in:$rs_bad"; fi
 ( cd "$V" && find . -type f | sort | sed 's|^\./||' | while IFS= read -r f; do sha "$f"; done ) > "$out/sha256s.txt"
 lgx_sha=$(sha "$lgx_file" | cut -d' ' -f1)
 jq -n --arg v "$variant" --arg ver "$version" --arg sha "$lgx_sha" --argjson lb "$lgx_bytes" --argjson vb "$var_bytes" --argjson n "$nfiles" \
+  --argjson lw "$GATE_LGX_WARN" --argjson lf "$GATE_LGX_FAIL" --argjson vw "$GATE_VAR_WARN" --argjson vf "$GATE_VAR_FAIL" --arg gb "$GATE_BASIS" \
   '{variant: $v, version: $ver, lgx_bytes: $lb, lgx_sha256: $sha, variant_uncompressed_bytes: $vb, files: $n,
-    gates: {lgx: {warn: 135000000, fail: 150000000}, variant_uncompressed: {warn: 250000000, fail: 300000000}}}' > "$out/sizes.json"
+    gates: {basis: $gb, lgx: {warn: $lw, fail: $lf}, variant_uncompressed: {warn: $vw, fail: $vf}}}' > "$out/sizes.json"
 
 echo "check-static: $fails failed, $warns warnings" | tee -a "$report"
 finished=1

@@ -5,6 +5,7 @@
 #
 # Usage:
 #   e2e.sh --pilot DIR --data DIR --port-base B [--deny-nix]
+#          [--slow-observer N [--delay-ms D]]
 #
 #   --pilot DIR     the extracted variant: the folder with xmr-pilot and every
 #                   program it starts. It is also the pilot's --resources.
@@ -13,6 +14,13 @@
 #   --deny-nix      macOS: /nix (so /nix/store) is unreadable for the pilot
 #                   and everything it starts. On Linux, CI runs this whole
 #                   script without /nix instead (ci.yml's nonix wrapper).
+#   --slow-observer N  observer N (1-5) reaches the regtest monerod through
+#                   the driver's loopback delay proxy on B+50, D ms a request
+#                   (--delay-ms, default 3300: boldsuck's 3.3 s on 16 Dec), as
+#                   XMR_PILOT_TEST_OBSERVER_DAEMON=N=http://127.0.0.1:<B+50>.
+#                   The pilot honours that only with a test base, so B must
+#                   be 19000-19999 (0.2.1 design 3, T6). The run then also
+#                   requires that requests reached the proxy.
 #
 # The clean environment:
 #   - the pilot gets only HOME, TMPDIR and PATH=/usr/bin:/bin. HOME and
@@ -47,18 +55,34 @@ PATH=/usr/bin:/bin
 die() { echo "e2e: $*" >&2; exit 2; }
 
 here=$(cd "$(dirname "$0")" && pwd -P)
-pilot="" data="" base="" deny_nix=0
+pilot="" data="" base="" deny_nix=0 slow="" delay=""
+usage="usage: e2e.sh --pilot DIR --data DIR --port-base B [--deny-nix] [--slow-observer N [--delay-ms D]]"
 while [ $# -gt 0 ]; do
   case "$1" in
     --pilot) [ $# -ge 2 ] || die "--pilot needs a folder"; pilot=$2; shift 2 ;;
     --data) [ $# -ge 2 ] || die "--data needs a folder"; data=$2; shift 2 ;;
     --port-base) [ $# -ge 2 ] || die "--port-base needs a number"; base=$2; shift 2 ;;
     --deny-nix) deny_nix=1; shift ;;
-    *) die "unknown argument: $1 (usage: e2e.sh --pilot DIR --data DIR --port-base B [--deny-nix])" ;;
+    --slow-observer) [ $# -ge 2 ] || die "--slow-observer needs a number"; slow=$2; shift 2 ;;
+    --delay-ms) [ $# -ge 2 ] || die "--delay-ms needs a number"; delay=$2; shift 2 ;;
+    *) die "unknown argument: $1 ($usage)" ;;
   esac
 done
-[ -n "$pilot" ] && [ -n "$data" ] && [ -n "$base" ] || die "usage: e2e.sh --pilot DIR --data DIR --port-base B [--deny-nix]"
+[ -n "$pilot" ] && [ -n "$data" ] && [ -n "$base" ] || die "$usage"
 case "$base" in *[!0-9]*|"") die "--port-base must be a number" ;; esac
+slow_args=()
+if [ -n "$slow" ]; then
+  case "$slow" in [1-5]) ;; *) die "--slow-observer must be 1 to 5" ;; esac
+  delay=${delay:-3300}
+  case "$delay" in *[!0-9]*) die "--delay-ms must be a number" ;; esac
+  if [ "${#delay}" -gt 6 ] || [ "$delay" -gt 600000 ]; then die "--delay-ms must be 0 to 600000"; fi
+  if [ "$base" -lt 19000 ] || [ "$base" -gt 19999 ]; then
+    die "--slow-observer needs a test port base (19000-19999): the pilot honours its override only there"
+  fi
+  slow_args=(--slow-observer "$slow" --delay-ms "$delay")
+elif [ -n "$delay" ]; then
+  die "--delay-ms goes with --slow-observer"
+fi
 [ "$base" -ge 1024 ] && [ "$base" -le 65436 ] || die "--port-base must be from 1024 to 65436"
 # Never the app's default block (18700-18799) or the real LEZ deployments'
 # ports (18840-18849): not even the free-port probe may touch them.
@@ -113,7 +137,8 @@ fi
 rc=0
 env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B "$here/e2e/driver.py" \
   --pilot "$pilot" --data "$data" --port-base "$base" \
-  --home "$env_dir/home" --tmp "$env_dir/tmp" ${sandbox_args[@]+"${sandbox_args[@]}"} || rc=$?
+  --home "$env_dir/home" --tmp "$env_dir/tmp" ${sandbox_args[@]+"${sandbox_args[@]}"} \
+  ${slow_args[@]+"${slow_args[@]}"} || rc=$?
 
 # No file outside --data.
 outside=0

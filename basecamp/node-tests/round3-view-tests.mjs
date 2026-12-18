@@ -53,6 +53,10 @@ function state(top = {}, lezFields = {}) {
 function pin(fields = {}) {
   return { mode: "stagenet", node: "monerodevs-1", host: "node.monerodevs.org:38089", expected: FP_OLD, got: FP_NEW, ...fields };
 }
+// A pin as the view parses it: 0.2.1 adds reason ("" for a pinned node).
+function parsed(fields = {}) {
+  return { ...pin(fields), reason: "" };
+}
 
 // A folder with a space and a quote, as an install's paths may have.
 function scratch(tag) {
@@ -229,12 +233,12 @@ test("R3-D5: every composed command runs verbatim in sh, zsh and bash (each one 
 
 // ------------------------------------------------------------- R3-D3
 
-test("R3-D3: node_pins are parsed strictly; the question is the current mode's", () => {
+test("R3-D3: node_pins are parsed strictly; the questions are the current mode's", () => {
   const s = state({ node_pins: [pin(), pin({ mode: "dev", node: "kernal" })] });
-  assert.deepEqual(plain(s.node_pins), [pin(), pin({ mode: "dev", node: "kernal" })]);
-  assert.deepEqual(plain(alpha.nodePinQuestion(s)), pin());
-  assert.equal(alpha.nodePinQuestion(state({ mode: "dev", node_pins: [pin()] })), null, "dev shows no stagenet question");
-  assert.equal(alpha.nodePinQuestion(state()), null);
+  assert.deepEqual(plain(s.node_pins), [parsed(), parsed({ mode: "dev", node: "kernal" })]);
+  assert.deepEqual(plain(alpha.nodePinQuestions(s)), [parsed()]);
+  assert.deepEqual(plain(alpha.nodePinQuestions(state({ mode: "dev", node_pins: [pin()] }))), [], "dev shows no stagenet question");
+  assert.deepEqual(plain(alpha.nodePinQuestions(state())), []);
   assert.deepEqual(plain(state({ node_pins: [pin({ expected: null })] }).node_pins[0]).expected, "");
   for (const bad of [{ node: "Monerodevs-1" }, { node: "a b" }, { host: "node.monerodevs.org" }, { host: "/Users/x:1" },
                      { got: FP_NEW.toUpperCase() }, { got: "ab" }, { expected: "zz" }, { mode: "mainnet" }, { got: null }])
@@ -243,48 +247,49 @@ test("R3-D3: node_pins are parsed strictly; the question is the current mode's",
   assert.deepEqual(plain(alpha.emptyState().node_pins), []);
 });
 
-test("VR2-1: with several questions of a mode, the newest (last) is asked, never an older node's", () => {
-  // kernal from an earlier start, boldsuck from the latest: boldsuck is asked.
-  const older = pin({ node: "kernal", host: "stagenet.xmr.kernal.eu:38089" });
-  const newer = pin({ node: "boldsuck", host: "xmr-lux.boldsuck.org:38081" });
-  const s = state({ node_pins: [older, newer] });
+test("0.2.1 (design 1.7, replaces VR2-1): every question of the mode is asked, one card per node, in the pilot's node order", () => {
+  // kernal asked first, boldsuck later: both are asked, boldsuck (NODES order) first.
+  const kernal = pin({ node: "kernal", host: "stagenet.xmr.kernal.eu:38089" });
+  const boldsuck = pin({ node: "boldsuck", host: "xmr-lux.boldsuck.org:38081" });
+  const s = state({ node_pins: [kernal, boldsuck] });
   assert.equal(s.node_pins.length, 2);
-  assert.deepEqual(plain(alpha.nodePinQuestion(s)), newer);
-  assert.match(alpha.nodePinText(alpha.nodePinQuestion(s)), /The stagenet node boldsuck \(xmr-lux\.boldsuck\.org:38081\)/);
-  // Another mode's newer question does not hide this mode's own.
-  const mixed = state({ node_pins: [newer, pin({ mode: "dev", node: "kernal" })] });
-  assert.deepEqual(plain(alpha.nodePinQuestion(mixed)), newer);
+  assert.deepEqual(plain(alpha.nodePinQuestions(s)).map((q) => q.node), ["boldsuck", "kernal"]);
+  assert.match(alpha.nodePinText(alpha.nodePinQuestions(s)[0], s), /^The stagenet node boldsuck \(xmr-lux\.boldsuck\.org:38081\)/);
+  // Another mode's question is not shown; two of the same node: the later one.
+  const mixed = state({ node_pins: [boldsuck, pin({ mode: "dev", node: "kernal" }), { ...boldsuck, got: "ab".repeat(32) }] });
+  assert.deepEqual(plain(alpha.nodePinQuestions(mixed)), [parsed({ node: "boldsuck", host: "xmr-lux.boldsuck.org:38081", got: "ab".repeat(32) })]);
 });
 
 test("R3-D3: the question names the node, its host, both fingerprints, renewal or attack; the confirmation says what trusting does", () => {
-  const t = alpha.nodePinText(pin());
-  for (const w of ["monerodevs-1", "node.monerodevs.org:38089", "nothing was pinned", "routine renewal", "an attack"])
+  const t = alpha.nodePinText(alpha.nodePinQuestions(state({ node_pins: [pin()] }))[0], state({ node_pins: [pin()] }));
+  for (const w of ["monerodevs-1", "node.monerodevs.org:38089", "Nothing was pinned", "routine renewal", "an attack"])
     assert.ok(t.includes(w), w);
-  const c = alpha.nodePinConfirmText(pin());
-  for (const w of ["monerodevs-1", "node.monerodevs.org:38089", "next start pins it", "attacker", "until you confirm"])
+  const c = alpha.nodePinConfirmText(parsed());
+  for (const w of ["monerodevs-1", "node.monerodevs.org:38089", "start with it now (or at the next start)", "attacker", "until you confirm"])
     assert.ok(c.includes(w), w);
   assert.equal(alpha.fingerprintGroups(FP_OLD), "1490 7145 00eb 04ff c91f d7b7 e684 4f85 c277 1583 868c ddfb afeb ca46 9522 d65b");
   assert.equal(alpha.fingerprintGroups("x"), "");
 });
 
-test("R3-D3: the view sends acceptNodePin only from the confirmation, for exactly the certificate shown", () => {
+test("R3-D3: the view sends acceptNodePin only from a node's confirmation, for exactly the certificate shown", () => {
   const main = read("../src/qml/Main.qml");
-  for (const name of ["xmrAlpha.nodePin", "xmrAlpha.nodePin.node", "xmrAlpha.nodePin.pinned", "xmrAlpha.nodePin.got",
-                      "xmrAlpha.nodePin.trust", "xmrAlpha.nodePin.confirmation", "xmrAlpha.nodePin.confirm",
-                      "xmrAlpha.nodePin.cancel", "xmrAlpha.nodePin.waiting"])
-    assert.ok(main.includes(`objectName: "${name}"`), name);
-  // One call site, inside trustNodePin, with the question's own node and got.
+  assert.ok(main.includes('objectName: "xmrAlpha.nodePins"'));
+  assert.ok(main.includes('objectName: "xmrAlpha.nodePin." + node'));
+  for (const part of ["question", "node", "pinnedLabel", "pinned", "got", "trust", "confirmation", "confirm", "cancel", "waiting"])
+    assert.ok(main.includes(`objectName: "xmrAlpha.nodePin." + pinCard.node + ".${part}"`), part);
+  // One call site, inside trustNodePin, with the question's own node and got,
+  // sent only while that node's confirmation is open for that certificate.
   assert.equal((main.match(/acceptNodePin\(/g) || []).length, 1);
-  assert.match(main, /function trustNodePin\(\) \{[\s\S]*?b\.acceptNodePin\(pin\.node, pin\.got\)[\s\S]*?\n {4}\}/);
-  // The first button only opens the confirmation; the confirmation's button answers.
-  assert.match(main, /objectName: "xmrAlpha\.nodePin\.trust"[\s\S]{0,300}onClicked: root\.nodePinConfirming = true/);
-  assert.match(main, /objectName: "xmrAlpha\.nodePin\.confirm"[\s\S]{0,300}onClicked: root\.trustNodePin\(\)/);
-  assert.match(main, /objectName: "xmrAlpha\.nodePin\.cancel"[\s\S]{0,200}onClicked: root\.nodePinConfirming = false/);
+  assert.match(main, /function trustNodePin\(node\) \{[\s\S]*?if \(root\.nodePinConfirming\[node\] !== key\)\s*return[\s\S]*?b\.acceptNodePin\(pin\.node, pin\.got\)[\s\S]*?\n {4}\}/);
+  // The first button only opens the node's confirmation; the confirmation's button answers.
+  assert.match(main, /objectName: "xmrAlpha\.nodePin\." \+ pinCard\.node \+ "\.trust"[\s\S]{0,300}onClicked: root\.confirmNodePin\(pinCard\.pin, true\)/);
+  assert.match(main, /objectName: "xmrAlpha\.nodePin\." \+ pinCard\.node \+ "\.confirm"[\s\S]{0,300}onClicked: root\.trustNodePin\(pinCard\.node\)/);
+  assert.match(main, /objectName: "xmrAlpha\.nodePin\." \+ pinCard\.node \+ "\.cancel"[\s\S]{0,200}onClicked: root\.confirmNodePin\(pinCard\.pin, false\)/);
   // The backend's slot.
   assert.match(read("../src/xmr_attestation_alpha.rep"), /SLOT\(void acceptNodePin\(QString node, QString fingerprint\)\);/);
   // I03 B1: the pinned value may be a certificate the user accepted earlier
   // (pins.rs recheck), so its label does not say it was shipped.
-  assert.match(main, /objectName: "xmrAlpha\.nodePin\.pinnedLabel"[\s\S]{0,120}text: qsTr\("Pinned, SHA-256:"\)/);
+  assert.match(main, /objectName: "xmrAlpha\.nodePin\." \+ pinCard\.node \+ "\.pinnedLabel"[\s\S]{0,120}text: qsTr\("Pinned, SHA-256:"\)/);
   assert.ok(!main.includes("shipped with the app"), "a label still says shipped with the app");
 });
 
@@ -324,7 +329,7 @@ test("the fake pilot, live: lez.admin in stagenet runs verbatim; the real image 
     const failed = await until((l) => l.event === "state" && l.state.stack.phase === "error", "the failed start");
     const st = alpha.parseState(JSON.stringify({ ...failed.state,
       node_pins: [{ mode: ev.mode, node: ev.node, host: ev.host, expected: ev.expected, got: ev.got }] }));
-    const q = alpha.nodePinQuestion(st);
+    const q = alpha.nodePinQuestions(st)[0];
     assert.equal(q.node, "boldsuck");
     assert.equal(q.host, "xmr-lux.boldsuck.org:38081");
     assert.equal(q.expected, "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a");

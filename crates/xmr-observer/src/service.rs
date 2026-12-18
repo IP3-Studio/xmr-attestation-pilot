@@ -1,13 +1,22 @@
 //! The observer's checks (`spec/OBSERVER-v1-alpha.md` section 4) and the
 //! replies of its API (section 3). Requests are handled one at a time, so a
 //! check never interleaves with another request's wallet calls or guard
-//! update.
+//! update. Between requests the same thread runs the idle work: the
+//! recheck, the pre-scan of agreements waiting for their payment (design
+//! 3.4 D14) and the re-verify of a CA node (design 2.5).
+//!
+//! Since 0.2.1 (design 7.1 D25) the observer also decodes the candidate
+//! output's amount itself, from a second daemon's copy of the transaction
+//! (step 12): the wallet's amount comes only from the node it scans.
 
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use xmr_attest_protocol::Network;
 
 use serde_json::{json, Value};
 use xmr_attest_protocol::{bip340, hex, recipient_commitment, statement_hash, Address, Statement};
+use xmr_monero::amount::{decode_amount, AmountReader, TxAmounts};
 use xmr_monero::daemon::{BlockHeader, DaemonError, DaemonInfo, TxInfo};
 use xmr_monero::keys::view_key_matches;
 use xmr_monero::wallet::WalletError;
@@ -28,6 +37,14 @@ pub const MAX_STATEMENT_LEN: usize = 237 + 128;
 pub const REQUIRED_HARD_FORK: u64 = 16;
 /// Agreements that are not closed, per observer (each holds a wallet).
 pub const MAX_OPEN_AGREEMENTS: usize = 64;
+/// The amount reader's per-request timeout, as `main.rs` sets for the
+/// daemon clients.
+const AMOUNT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reads a transaction's amount data (step 12, design 7.1 D25): `None` if
+/// the daemon does not know it. [`Observer::new`] makes one from the
+/// configuration; tests replace it.
+pub type ReadAmounts = Box<dyn FnMut(&[u8; 32]) -> Result<Option<TxAmounts>, DaemonError>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
@@ -121,6 +138,20 @@ fn random32() -> Result<Zeroizing<[u8; 32]>, Reply> {
     Ok(b)
 }
 
+/// The idle re-verify of a CA node's certificate (design 2.5, outcome B),
+/// which the observer's `main.rs` plugs in. The observer's thread runs it
+/// between requests once it is due, shown as busy with "recheck".
+pub struct Reverify<W> {
+    /// When it is next due.
+    pub due: Instant,
+    /// Verifies the daemon's certificate again (CA and host) and, when the
+    /// verified fingerprint changed, calls [`Wallets::repin_daemon`] with
+    /// it; a certificate that fails the check changes nothing. Returns how
+    /// long until it is due again: 30 s while no fingerprint has been
+    /// verified, `recheck_seconds` after.
+    pub run: Box<dyn FnMut(&mut W) -> Duration>,
+}
+
 pub struct Observer<C: Chain, W: Wallets> {
     pub cfg: Config,
     pub chain: C,
@@ -132,6 +163,19 @@ pub struct Observer<C: Chain, W: Wallets> {
     pub public_key: [u8; 32],
     /// Seconds since the epoch; replaceable in tests.
     pub clock: fn() -> u64,
+    /// The re-verify of a CA node, if this observer's daemon is one.
+    pub reverify: Option<Reverify<W>>,
+    /// How often an idle observer pre-scans one waiting agreement's wallet
+    /// (D14): 120 s on stagenet, 10 s in dev.
+    pub prescan_every: Duration,
+    /// The agreement whose candidate was just accepted: pre-scanned first.
+    prescan_first: Option<String>,
+    /// The agreement pre-scanned last; the next turn goes to the one after
+    /// it, in id order.
+    prescan_last: Option<String>,
+    /// Reads the amount data of step 12 from the cross-check daemon or,
+    /// without one (dev), from the observer's own daemon.
+    pub read_amounts: ReadAmounts,
 }
 
 struct Candidate {
@@ -192,7 +236,30 @@ impl<C: Chain, W: Wallets> Observer<C, W> {
         if cfg.cross_check_daemon.is_some() != cross.is_some() {
             return Err("cross-check daemon configured but not connected, or the reverse".into());
         }
-        Ok(Observer { cfg, chain, cross, wallets, store, secret_key, public_key, clock: unix_now })
+        let prescan_every = Duration::from_secs(if cfg.network == Network::Stagenet { 120 } else { 10 });
+        // Step 12's amount: from the cross-check daemon, the second
+        // operator's node. Without one (dev: the local regtest daemon) it
+        // reads the observer's own daemon, which adds no security there but
+        // runs the decoding on every dev attestation (the dev e2e's
+        // regtest transactions are its real-data vectors).
+        let amounts_from = cfg.cross_check_daemon.as_ref().unwrap_or(&cfg.daemon);
+        let reader = AmountReader::new(&amounts_from.url, AMOUNT_READ_TIMEOUT, amounts_from.tls_pin.as_ref())
+            .map_err(|e| format!("amount reader: {e}"))?;
+        Ok(Observer {
+            cfg,
+            chain,
+            cross,
+            wallets,
+            store,
+            secret_key,
+            public_key,
+            clock: unix_now,
+            reverify: None,
+            prescan_every,
+            prescan_first: None,
+            prescan_last: None,
+            read_amounts: Box::new(move |txid| reader.tx_amounts(txid)),
+        })
     }
 
     fn identity(&self) -> Value {
@@ -477,7 +544,64 @@ impl<C: Chain, W: Wallets> Observer<C, W> {
             self.store.state.agreements.get_mut(id_hex).expect("present").candidate = previous;
             return storage_err(e);
         }
+        // D14: its wallet's first long scan starts now, while the payment
+        // gathers its confirmations.
+        self.prescan_first = Some(id_hex.to_string());
         Reply::Ok(self.public_view(id_hex))
+    }
+
+    // ----- pre-scan (design 3.4 D14) -----------------------------------------------
+
+    /// Whether an agreement's candidate was just accepted, so a pre-scan is
+    /// due at the next idle moment.
+    pub fn prescan_soon(&self) -> bool {
+        self.prescan_first.is_some()
+    }
+
+    /// The agreement to pre-scan now, and its turn taken: the one whose
+    /// candidate was just accepted, else the next one in id order after the
+    /// last (round robin). Only agreements with a candidate that are not
+    /// signed, closed or suspect are pre-scanned: a bootstrap-only one may
+    /// never be paid.
+    pub fn next_prescan(&mut self) -> Option<String> {
+        let agreements = &self.store.state.agreements;
+        let waiting = |id: &str| {
+            agreements.get(id).is_some_and(|r| {
+                r.candidate.is_some() && r.signed.is_none() && r.closed_at.is_none() && r.suspect_reorg.is_none()
+            })
+        };
+        let next = match self.prescan_first.take() {
+            Some(first) if waiting(&first) => Some(first),
+            _ => {
+                let ids: Vec<&String> = agreements.keys().filter(|k| waiting(k)).collect();
+                let after = self.prescan_last.as_deref().and_then(|last| ids.iter().find(|k| k.as_str() > last));
+                after.or(ids.first()).map(|k| (*k).clone())
+            }
+        };
+        if next.is_some() {
+            self.prescan_last = next.clone();
+        }
+        next
+    }
+
+    /// Scans `id_hex`'s wallet to the daemon's tip between requests (D14),
+    /// by attest's own wallet path (4.4 step 6): open it, refresh, and check
+    /// that the open wallet is the agreement's. It reads no daemon and
+    /// signs, records and guards nothing; the attest that follows scans
+    /// only what came since. Returns the blocks the wallet has scanned.
+    pub fn prescan(&mut self, id_hex: &str) -> Result<u64, Reply> {
+        let Some(rec) = self.store.state.agreements.get(id_hex).cloned() else {
+            return Err(Reply::NotFound { detail: "no bootstrap for this agreement_id".into() });
+        };
+        if rec.closed_at.is_some() {
+            return Err(reject("AgreementClosed", "this agreement was closed"));
+        }
+        let secrets = self.store.read_agreement_secrets(id_hex).map_err(|e| retry("StorageError", e))?;
+        let height = self.wallets.sync(&rec.wallet_file, &secrets.wallet_password).map_err(wallet_err)?;
+        if self.wallets.address().map_err(wallet_err)? != rec.recipient_address {
+            return Err(retry("WalletUnavailable", "the open wallet is not this agreement's"));
+        }
+        Ok(height)
     }
 
     // ----- closing -------------------------------------------------------------
@@ -807,6 +931,7 @@ impl<C: Chain, W: Wallets> Observer<C, W> {
         }
 
         // 10. Amount.
+        let wallet_amount = mine.amount;
         if mine.amount != agreement.amount_atomic {
             return Err(reject("WrongAmount", format!("the output pays {} atomic units", mine.amount)));
         }
@@ -866,6 +991,38 @@ impl<C: Chain, W: Wallets> Observer<C, W> {
             if cross_confirmations < u64::from(agreement.confirmations_required) {
                 return Err(retry("DaemonDisagreement", "the deposit is not K deep on the cross-check daemon"));
             }
+        }
+
+        // 12, the amount (0.2.1, design 7.1 D25). The wallet's amount comes
+        // only from the node it scans: monero-wallet-rpc never hashes the
+        // transactions it is sent, so a lying main node can re-encrypt an
+        // output's amount and commitment unseen. The observer decodes the
+        // candidate output's amount itself, with the agreement's view key,
+        // from the cross-check daemon's copy (the observer's own daemon's
+        // in dev), and it must open that copy's commitment and equal the
+        // wallet's. The view key stays out of every reply.
+        let node = if self.cross.is_some() { "the cross-check daemon" } else { "the daemon" };
+        let view_key = Zeroizing::new(
+            hex::decode32(&secrets.private_view_key).map_err(|_| retry("StorageError", "the stored view key does not parse"))?,
+        );
+        let amounts = match (self.read_amounts)(&cand.txid) {
+            Ok(Some(a)) => a,
+            Ok(None) => return Err(retry("AmountDisagreement", format!("{node} does not return the transaction's amount data"))),
+            Err(e) if self.cross.is_some() => return Err(cross_err(e)),
+            Err(e) => return Err(daemon_err(e)),
+        };
+        if amounts.output_keys != tx.output_keys {
+            return Err(retry("AmountDisagreement", format!("{node} returns other output keys with the amount data")));
+        }
+        match decode_amount(&view_key, &amounts, idx) {
+            Ok(a) if a == wallet_amount => {}
+            Ok(a) => {
+                return Err(retry(
+                    "AmountDisagreement",
+                    format!("{node}'s copy of the transaction pays {a} atomic units in this output; the wallet reports {wallet_amount}"),
+                ))
+            }
+            Err(e) => return Err(retry("AmountDisagreement", format!("{node}'s copy of the transaction: {e}"))),
         }
 
         Ok(Verified { statement: agreement.statement(cand.txid, cand.output_index, h, header.hash), one_time_key: key })

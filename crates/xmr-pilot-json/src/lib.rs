@@ -8,7 +8,7 @@ pub mod deployment;
 pub mod strict_json;
 
 pub use agreement::{differing_fields, statement_json, Agreement, PROTOCOL_VERSION};
-pub use daemon_endpoint::{https_host_port, loopback_http_port, parse_daemon, DaemonEndpoint};
+pub use daemon_endpoint::{https_host_port, loopback_http_port, parse_daemon, parse_daemon_tls, Daemon, DaemonEndpoint, EndpointTls, TlsRoots};
 pub use deployment::{parse_registry, registry_json};
 pub use strict_json::BadJson;
 

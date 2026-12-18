@@ -54,6 +54,28 @@ it from that step with no warning. A walk still running at a start is not
 started twice: the start sends the real pilot's warning "The <mode> LEZ setup
 did not start: LEZ setup is already running." (lez_setup()'s refusal).
 
+0.2.1 (design draft 2, 17 Dec; hello version 0.2.1-fake, package 0.2.1):
+- Several node certificates (D1, D4): XMR_FAKE_NODE_PIN takes a comma list
+  ("monerodevs-2,kernal"). Each start forgets the questions of the last one
+  (pins.rs clear_pending) and checks every node on its own: one
+  node_pin_mismatch and one warning per node that shows a certificate neither
+  shipped nor accepted. Observer i runs when both nodes of ASSIGN[i] pass; the
+  stack starts with the runnable observers when there are at least 3 (the
+  others are "waiting", with waiting_for), else the start fails naming every
+  waiting node. The coordinator and funder nodes fall back by COORD_ORDER and
+  FUNDER_ORDER (D2) and are in stack.nodes {coordinator, funder, waiting}
+  (stagenet, while the stack runs; null otherwise). accept_node_pin while the
+  stack runs starts the observers whose two nodes now pass (Job::Join), and
+  never forgets the other nodes' questions; when stopped, the next start
+  uses the answer, as before.
+- Agreements are set up with the observers that run (D3): bootstrap at >= 3,
+  later observers merged until the payment; only those observers are asked
+  to sign.
+- Busy observers (D13): observers[i] carry busy {what, since} | null and
+  as_of (null for a fresh answer, the cached health's time when busy).
+- Change 6 and D18: lez.sequencer_reason, and the setup phase older_version.
+- LEZ setup failures end with the three forms of lez_setup.rs Causes::text.
+
 Scripted amounts (section 8):
   0.404 XMR          create-agreement refused AddressNotWithheld; failed
   0.503              publish refused_locally SetNotAllowed, can_send true
@@ -64,6 +86,8 @@ Scripted amounts (section 8):
   0.88               SUSPECT_REORG after the package; consumption paused
   0.89               publish AlreadyPublished (equivocation); consumption paused
   0.606              the payment becomes uncertain, then found (sent)
+  0.607              attested; the observer that did not sign answers
+                     retryable AmountDisagreement (0.2.1 QA2): can't check
   0.666              the payment does not match; every observer refuses it
   0.999999999999     the first create crashes the fake (exit 70), once per
                      data folder
@@ -73,6 +97,11 @@ re-read every 250 ms and before every command, so a knob written before a
 command is seen by it; a key in the file wins over the environment, and a
 knob acts when its value changes):
   XMR_FAKE_LEZ=ok|down|unknown|setting_up|setup_failed|not_registered
+                                 setup_failed[:<n>[:differ]]: the failed step's
+                                 detail ends "(cause: ...)" (one attempt),
+                                 "(cause, the same in each of <n> attempts:
+                                 ...)" or, with differ, "(first cause: ...;
+                                 last cause, attempt <n>: ...)"
   XMR_FAKE_LEZ_LEDGER=elsewhere  stagenet lez_setup refused SetRegisteredElsewhere
   XMR_FAKE_LEZ_PAUSED=1|0        consumption paused (0: the operator unpaused)
   XMR_FAKE_MODE=dev|stagenet     the mode (at start; later it stops the stack
@@ -80,13 +109,34 @@ knob acts when its value changes):
   XMR_FAKE_FUNDER_ATOMIC=<n>     the stagenet funder's unlocked balance
   XMR_FAKE_PAUSE_FAIL=1          the app's consumer-pause after a mark fails
                                  (marks.pause "failed"; consumption stays open)
-  XMR_FAKE_NODE_PIN=<node>       a stagenet start finds <node> (monerodevs-1,
+  XMR_FAKE_NODE_PIN=<node>[,<node>...]
+                                 a stagenet start finds each <node> (monerodevs-1,
                                  monerodevs-2, monerodevs-3, boldsuck, kernal)
                                  showing a new certificate; "none" or unset: all
                                  five show the shipped ones. <node>:2 shows a
                                  second new one: after the first was accepted,
                                  the question's expected is that accepted pin
-                                 (pins.rs recheck), not the shipped one
+                                 (pins.rs recheck), not the shipped one. Alone,
+                                 boldsuck stops the start (observers 1, 3, 4);
+                                 any other node leaves 3 or 4 observers running
+  XMR_FAKE_OBSERVER_BUSY=<i>[:<what>[:<age>]][,...]
+                                 observer i (1-5) is busy since the stack ran
+                                 (or since the knob was set), <age> seconds
+                                 earlier if given; <what> attest (default),
+                                 candidate, bootstrap, close or prescan. Its
+                                 health is "busy <what> <since>"; it signs
+                                 nothing and takes no new agreement while busy
+  XMR_FAKE_LEZ_OLD_CHAIN=1|0     1: the mode's LEZ chain was made by an earlier
+                                 version (change 6): no sequencer, no setup,
+                                 setup phase older_version, a warning at each
+                                 start; the Monero side runs. Start dev over
+                                 (reset_dev) makes a new dev chain. 0 clears it
+  XMR_FAKE_SEQUENCER_REASON=<reason>
+                                 lez.sequencer_reason (D18): port_held,
+                                 not_ours, other_chain, unreadable (sequencer
+                                 unknown) or never_started, older_version,
+                                 binaries_changed (sequencer down); "none" or
+                                 unset: the fake's own reason
 
 Knobs for the backend's native tests (environment only):
   XMR_FAKE_TICK=<s>            one scripted step (default 0.2)
@@ -118,7 +168,7 @@ import sys
 import time
 
 PROTOCOL = 2
-VERSION = "0.2.0-fake"
+VERSION = "0.2.1-fake"
 APP_ID = "xmr-attestation-pilot-alpha"
 K = 10
 ATOMIC_PER_XMR = 10 ** 12
@@ -129,19 +179,46 @@ LEZ_STEP = 3 * TICK  # one LEZ stage, long enough to show in a state event
 MIN_STATE_GAP = 0.25  # at most four state events a second
 CONTROL_POLL = 0.25
 OBSERVERS = ["observer-%d" % i for i in range(1, 6)]
-# Stagenet cross-check nodes, as scripts/phase_c_stagenet.py assigns them.
-CROSS_CHECK = ["boldsuck", "kernal", "boldsuck", "monerodevs-1", "monerodevs-2"]
+THRESHOLD = 3
+# Each observer's (main node, cross-check node): crates/xmr-pilot/src/layout.rs
+# ASSIGN, as scripts/phase_c_stagenet.py assigns them.
+ASSIGN = (("monerodevs-1", "boldsuck"), ("monerodevs-2", "kernal"), ("monerodevs-3", "boldsuck"),
+          ("boldsuck", "monerodevs-1"), ("kernal", "monerodevs-2"))
+CROSS_CHECK = [cross for _, cross in ASSIGN]
+# 0.2.1 (design D2): the coordinator's and the funder's node, the first that
+# passes in this order with at most 3 of this computer's wallet connections.
+COORD_ORDER = ("kernal", "boldsuck", "monerodevs-1", "monerodevs-3", "monerodevs-2")
+FUNDER_ORDER = ("monerodevs-3", "boldsuck", "monerodevs-1", "kernal", "monerodevs-2")
+WALLET_CONNECTIONS_PER_NODE = 3
+# 0.2.1 (design 3.6): what a busy observer is doing, in the row's words.
+BUSY_WORDS = {"attest": "checking the payment", "candidate": "checking the payment",
+              "bootstrap": "setting up an agreement", "close": "closing an agreement",
+              "prescan": "pre-scanning a payment's wallet"}
+AS_OF_AFTER = 120  # a cached health older than this says "(as of HH:MM)"
+# 0.2.1 (design D18): lez.sequencer_reason. The identity check's reasons go
+# with sequencer "unknown", the others with "down".
+IDENTITY_REASONS = ("port_held", "not_ours", "other_chain", "unreadable")
+NOT_STARTED_REASONS = ("never_started", "older_version", "binaries_changed")
+# 0.2.1 (design D17, 5.2): a chain made by an earlier version.
+OLDER_CHAIN_TEXT = {
+    "dev": "This Dev chain was made by an earlier version of the app. Press Start dev over to make a "
+           "new one (Dev holds test data only).",
+    "stagenet": "This stagenet chain was made by an earlier version of the app. The app does not delete "
+                "stagenet chains, which hold keys and may hold coins; see the README, 'A stagenet chain "
+                "from an earlier version'.",
+}
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 DEV_STEPS = ["init", "install-programs", "deploy", "register-set", "allow-set",
              "consumer-config", "consumer-unpause", "show"]
 # 0.2.0 (design D3): stagenet sets up the install's own chain, as dev does.
 STAGENET_STEPS = list(DEV_STEPS)
-PACKAGE_VERSION = "0.2.0"
+PACKAGE_VERSION = "0.2.1"
 FUNDER_NO_VALUE = "stagenet coins only; they have no value"
 STAGENET_SETUP_TIME = "about 4-5 minutes"
 CONTROL_KNOBS = ("XMR_FAKE_LEZ", "XMR_FAKE_LEZ_LEDGER", "XMR_FAKE_LEZ_PAUSED",
                  "XMR_FAKE_MODE", "XMR_FAKE_FUNDER_ATOMIC", "XMR_FAKE_PAUSE_FAIL",
-                 "XMR_FAKE_NODE_PIN")
+                 "XMR_FAKE_NODE_PIN", "XMR_FAKE_OBSERVER_BUSY", "XMR_FAKE_LEZ_OLD_CHAIN",
+                 "XMR_FAKE_SEQUENCER_REASON")
 # The trusted image ids (R3-D8): crates/xmr-lez-admin/src/expected_images.rs,
 # the only source of image ids, by policy. The real pilot sends the mode's
 # pair as lez.programs.attest_image and consumer_image.
@@ -160,7 +237,7 @@ NODES = (("monerodevs-1", "node.monerodevs.org", 38089),
          ("kernal", "stagenet.xmr.kernal.eu", 38089))
 SHIPPED_PINS = {
     "monerodevs-1": "1490714500eb04ffc91fd7b7e6844f85c2771583868cddfbafebca469522d65b",
-    "monerodevs-2": "bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5",
+    "monerodevs-2": "f7dfea72ead737fb295563b5ad268152528cc7f73ab3a0d0151948c3d9730817",
     "monerodevs-3": "0889b1a1d4b68dd7febf1af056af4e5b6026b06b967557fb312340f107138244",
     "boldsuck": "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a",
     "kernal": "4e2e2b4dca36a1839788bb9efaf7c9816439be8cc4781541f30862cb48224e63",
@@ -179,6 +256,7 @@ BLOCKED = "820000000000"
 SUSPECT_REORG = "880000000000"
 EQUIVOCATION = "890000000000"
 UNCERTAIN = "606000000000"
+AMOUNT_DISAGREEMENT = "607000000000"
 MISMATCH_ATOMIC = "666000000000"
 CRASH_ATOMIC = "999999999999"
 READ_BACK = ("published", "already_published", "consumed", "already_consumed",
@@ -283,6 +361,107 @@ def new_certificate(node):
     return hexid("fake renewed certificate " + node)
 
 
+def and_list(items):
+    """"a", "a and b", "a, b and c"."""
+    items = list(items)
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def hhmm(unix):
+    return time.strftime("%H:%M", time.localtime(unix))
+
+
+def parse_node_pins(value):
+    """XMR_FAKE_NODE_PIN: [(node, generation)] in NODES order; unknown names
+    and repeats are ignored ("none" names no node)."""
+    found = {}
+    for part in (value or "").split(","):
+        node, _, generation = part.strip().partition(":")
+        if node in SHIPPED_PINS and node not in found:
+            found[node] = generation
+    return [(n, found[n]) for n, _, _ in NODES if n in found]
+
+
+def parse_busy(value):
+    """XMR_FAKE_OBSERVER_BUSY: {index: (what, seconds earlier)}."""
+    out = {}
+    for part in (value or "").split(","):
+        bits = part.strip().split(":")
+        if not (bits[0].isdigit() and 1 <= int(bits[0]) <= len(OBSERVERS)):
+            continue
+        what = bits[1] if len(bits) > 1 and bits[1] else "attest"
+        if what not in BUSY_WORDS:
+            continue
+        age = int(bits[2]) if len(bits) > 2 and bits[2].isdigit() else 0
+        out[int(bits[0]) - 1] = (what, age)
+    return out
+
+
+def users_of(node):
+    """The observers (indexes) whose main or cross-check node is `node`."""
+    return [i for i, pair in enumerate(ASSIGN) if node in pair]
+
+
+def runnable_with(waiting):
+    """D1: observer i runs iff both nodes of ASSIGN[i] pass."""
+    return [i for i, (main, cross) in enumerate(ASSIGN) if main not in waiting and cross not in waiting]
+
+
+def choose_nodes(waiting, runnable):
+    """D2: the coordinator's node, then the funder's (or None): the first
+    passing node of each order that stays at most at 3 wallet connections
+    (one per running observer whose main node it is)."""
+    count = {n: 0 for n, _, _ in NODES}
+    for i in runnable:
+        count[ASSIGN[i][0]] += 1
+    chosen = []
+    for order in (COORD_ORDER, FUNDER_ORDER):
+        pick = None
+        for n in order:
+            if n not in waiting and count[n] + 1 <= WALLET_CONNECTIONS_PER_NODE:
+                pick = n
+                count[n] += 1
+                break
+        chosen.append(pick)
+    return chosen[0], chosen[1]
+
+
+def waiting_words(nodes):
+    """wording.rs health_words("waiting") (design 1.6)."""
+    if len(nodes) == 1:
+        return "waiting: the certificate of %s changed" % nodes[0]
+    return "waiting: the certificates of %s changed" % and_list(nodes)
+
+
+def too_few_text(waiting, runnable):
+    """D1: fewer than 3 observers can run; one message naming every waiting
+    node and the observers it holds."""
+    def held(node):
+        nums = [str(i + 1) for i in users_of(node)]
+        return ("observer %s" if len(nums) == 1 else "observers %s") % and_list(nums)
+    nodes = [n for n, _, _ in NODES if n in waiting]
+    if len(nodes) == 1:
+        why = "the certificate of %s changed (%s %s it)" % (
+            nodes[0], held(nodes[0]), "uses" if len(users_of(nodes[0])) == 1 else "use")
+        ask = "Answer the question below, then start again."
+    else:
+        why = "the certificates of %s changed (%s)" % (
+            and_list(nodes), "; ".join("%s: %s" % (n, held(n)) for n in nodes))
+        ask = "Answer the questions below, then start again."
+    return "Only %d of %d observers can run: %s. %s" % (len(runnable), len(OBSERVERS), why, ask)
+
+
+def causes_text(first, last, attempts):
+    """lez_setup.rs Causes::text: the clause a failed step's detail ends with."""
+    if attempts <= 1:
+        return "cause: %s" % last
+    if first == last:
+        return "cause, the same in each of %d attempts: %s" % (attempts, last)
+    return "first cause: %s; last cause, attempt %d: %s" % (first, attempts, last)
+
+
 def write_private(path, value):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
@@ -336,6 +515,18 @@ class Fake:
         self.forced_unknown = 0  # >0 while a script holds the sequencer unknown
         self.pending_pins = {}  # node -> the certificate shown in this run, unanswered
         self.setup_walk = None  # the token of the LEZ setup walk now scheduled, if any
+        # 0.2.1: the stack's run (D1, D2, D4). runnable: the observers started
+        # (indexes); waiting_nodes: node -> the certificate it showed; joining:
+        # observers starting after an answer; the coordinator's and funder's
+        # nodes (stagenet), chosen at the start.
+        self.runnable = set()
+        self.waiting_nodes = {}
+        self.joining = set()
+        self.coord_node = None
+        self.funder_node = None
+        self.running_since = None  # wall clock, when the stack last turned running
+        self.busy_set_at = 0.0  # wall clock, when XMR_FAKE_OBSERVER_BUSY last changed
+        self.started_once = False  # the stack ran in this process (sequencer_reason)
         try:
             self.port_base = int(os.environ.get("XMR_PILOT_PORT_BASE", "18700"))
         except ValueError:
@@ -433,11 +624,24 @@ class Fake:
                     self.funder_atomic = int(value)
                 except ValueError:
                     pass
+            elif name == "XMR_FAKE_OBSERVER_BUSY":
+                self.busy_set_at = time.time()
+            elif name == "XMR_FAKE_LEZ_OLD_CHAIN":
+                # The mode's chain; at the process start not one that Start
+                # dev over made in this data folder (_fresh).
+                if value == "1" and not (initial and self.lez.get("_fresh")):
+                    self.lez["_older"] = True
+                elif value != "1":
+                    self.lez.pop("_older", None)
             self.changed()
             if not initial:
                 self.save()
 
     def apply_lez_knob(self, value):
+        # setup_failed[:<n>[:differ]] (0.2.1, design 6.3): how many attempts
+        # failed, and whether the first cause differs from the last.
+        value, _, attempts = value.partition(":")
+        attempts, _, differ = attempts.partition(":")
         if value not in LEZ_KNOB_VALUES:
             return
         lez = self.lez
@@ -454,9 +658,16 @@ class Fake:
             lez["held"] = True
         elif value == "setup_failed":
             step = "deploy" if self.mode == "dev" else "allow-set"
-            lez["setup"] = {"phase": "failed", "step": step, "code_name": "CountMismatch"
-                            if self.mode == "dev" else "AllowListFull",
-                            "detail": "LEZ setup stopped at %s" % step}
+            code = "CountMismatch" if self.mode == "dev" else "AllowListFull"
+            # As lez_setup.rs admin_cause words a refusal, and a sequencer
+            # that was not there yet for the first of differing attempts.
+            last = "xmr-lez-admin %s exited 2, refused_locally %s: %s" % (
+                step, code, "the deployment lists 2 programs and the chain holds 1" if self.mode == "dev"
+                else "the consumer's allowed list is full")
+            first = "xmr-lez-admin %s exited 1, unknown (sequencer down): no pid" % step if differ == "differ" else last
+            n = int(attempts) if attempts.isdigit() and int(attempts) >= 1 else 1
+            lez["setup"] = {"phase": "failed", "step": step, "code_name": code,
+                            "detail": "LEZ setup stopped at %s (%s)" % (step, causes_text(first, last, n))}
         elif value == "not_registered":
             # 0.2.0: both modes' setups stop before register-set; lez_setup
             # resumes there.
@@ -483,6 +694,7 @@ class Fake:
             self.cut_setup()
             self.phase = "stopped"
             self.detail = "The stack is stopped."
+            self.end_run()
         self.save()
         self.mode = mode
         self.load_mode()
@@ -578,7 +790,20 @@ class Fake:
             self.send({"event": "children", "pgids": pgids})
 
     # ----------------------------------------------------------------- state
+    def older_chain(self):
+        """Change 6: this mode's chain was made by an earlier version."""
+        return bool(self.lez.get("_older"))
+
+    def reason_knob(self):
+        value = self.knobs.get("XMR_FAKE_SEQUENCER_REASON")
+        return value if value in IDENTITY_REASONS + NOT_STARTED_REASONS else None
+
     def sequencer(self):
+        if self.older_chain():
+            return "down"  # D17: nothing is started on the LEZ side
+        reason = self.reason_knob()
+        if reason:
+            return "unknown" if reason in IDENTITY_REASONS else "down"
         knob = self.knobs.get("XMR_FAKE_LEZ")
         if knob in ("down", "unknown"):
             return knob
@@ -587,6 +812,22 @@ class Fake:
         if self.phase in ("running", "starting", "stopping"):
             return "ok"
         return "down"
+
+    def sequencer_reason(self):
+        """D18: lez.sequencer_reason, null while the sequencer is ok or the
+        fake has no reason (a sequencer the XMR_FAKE_LEZ knob put down while
+        the stack runs)."""
+        if self.older_chain():
+            return "older_version"
+        reason = self.reason_knob()
+        if reason:
+            return reason
+        seq = self.sequencer()
+        if seq == "unknown":
+            return "unreadable"
+        if seq == "down" and not self.started_once:
+            return "never_started"
+        return None
 
     def lez_ready(self):
         lez = self.lez
@@ -599,16 +840,24 @@ class Fake:
     def lez_state(self):
         lez = self.lez
         mode = self.mode
-        made = lez["setup"]["phase"] != "not_started"
-        deployed = lez["setup"]["phase"] == "done" or (
-            lez["setup"]["step"] not in (None, "init", "install-programs"))
+        made = lez["setup"]["phase"] != "not_started" or self.older_chain()
+        setup = dict(lez["setup"])
+        if self.older_chain():
+            # D17: the setup phase older_version; nothing runs or is set up.
+            setup = {"phase": "older_version", "step": None, "code_name": None,
+                     "detail": OLDER_CHAIN_TEXT[mode]}
+        deployed = setup["phase"] == "done" or (
+            setup["step"] not in (None, "init", "install-programs"))
         # 0.2.0: stagenet's set is a new one, epoch 202 (RS L6).
         set_id = hexid("set" + mode + "202" + self.data if mode == "stagenet" else "set" + mode + self.data)
         policy = "development" if mode == "dev" else "stage-a"
         out = {
             "deployment": mode,
             "sequencer": self.sequencer(),
-            "started_here": self.phase in ("running", "starting", "stopping"),
+            # D18 (0.2.1): why the sequencer is not ok, or null.
+            "sequencer_reason": self.sequencer_reason(),
+            "started_here": self.phase in ("running", "starting", "stopping") and not self.older_chain()
+                            and not self.reason_knob(),
             "height": str(lez["height"]) if made else None,
             "block_interval": "2s" if mode == "dev" else "15s",
             "zone_id": hexid("zone" + mode + self.data) if made else None,
@@ -619,7 +868,7 @@ class Fake:
                          "consumer_image": IMAGE_IDS[policy][1]} if deployed else None,
             "accounts": {"admin": b58id("admin" + mode), "relayer": b58id("relayer" + mode),
                          "relayer_balance": str(lez["relayer_balance"])} if made else None,
-            "setup": dict(lez["setup"]),
+            "setup": setup,
             "set": {"observer_set_id": set_id, "registered": lez["set"]["registered"],
                     "allowed": lez["set"]["allowed"], "in_consumer": lez["set"]["in_consumer"],
                     "ledger": lez["set"]["ledger"]},
@@ -638,17 +887,49 @@ class Fake:
             }
         return out
 
+    # ------------------------------------------------- observers (0.2.1)
+    def waiting_for(self, i):
+        """The nodes observer i waits for (D1): [] when it runs."""
+        if self.mode != "stagenet" or i in self.runnable:
+            return []
+        return [n for n in ASSIGN[i] if n in self.waiting_nodes]
+
+    def observer_running(self, i):
+        """Observer i answers requests: the stack runs, it was started and is
+        not starting after a join."""
+        return self.phase == "running" and i in self.runnable and i not in self.joining
+
+    def busy_now(self):
+        """{index: (what, since)} for the running observers the knob makes
+        busy (D13): since the stack turned running, or since the knob was set
+        if later, minus the knob's age."""
+        if self.phase != "running" or self.running_since is None:
+            return {}
+        out = {}
+        for i, (what, age) in parse_busy(self.knobs.get("XMR_FAKE_OBSERVER_BUSY")).items():
+            if self.observer_running(i):
+                out[i] = (what, int(max(self.running_since, self.busy_set_at)) - age)
+        return out
+
+    def observers_in(self, a):
+        """D3: the observers that took the agreement's bootstrap; a record
+        without it (0.2.0 data) means all five."""
+        return a.get("_observers_in", list(range(len(OBSERVERS))))
+
     def observer_rows(self):
         if self.phase in ("stopped", "stopping"):
             return []
         rows = []
+        busy = self.busy_now()
+        now = time.time()
         for i, oid in enumerate(OBSERVERS):
-            starting = self.phase == "starting"
-            open_count = sum(1 for a in self.agreements if a["stage"] not in ("closed", "created", "failed"))
+            starting = self.phase == "starting" or i in self.joining
+            open_count = sum(1 for a in self.agreements if a["stage"] not in ("closed", "created", "failed")
+                             and i in self.observers_in(a))
             signed = sum(1 for a in self.agreements
                          for o in a["observers"] if o["id"] == oid and o["reply"] == "signed")
             suspect = [a["agreement_id"] for a in self.agreements if a.get("_suspect_by") == oid]
-            rows.append({
+            row = {
                 "id": oid,
                 "health": "retryable DaemonUnreachable" if starting else "ok",
                 "friendly": "starting up" if starting else "ready",
@@ -657,8 +938,37 @@ class Fake:
                 "open": open_count,
                 "signed": signed,
                 "suspect": suspect,
-            })
+                # 0.2.1 (STATE): the nodes it waits for, what it is busy with
+                # and since when, and the time of a cached health (or null).
+                "waiting_for": self.waiting_for(i),
+                "busy": None,
+                "as_of": None,
+            }
+            if row["waiting_for"]:
+                row.update(health="waiting", friendly=waiting_words(row["waiting_for"]), daemon_height=None)
+            elif i in busy:
+                what, since = busy[i]
+                # Its health comes from the cache made before the request.
+                friendly = "busy %s (since %s)" % (BUSY_WORDS[what], hhmm(since))
+                if now - since > AS_OF_AFTER:
+                    friendly += " (as of %s)" % hhmm(since)
+                row.update(health="busy %s %d" % (what, since), friendly=friendly,
+                           busy={"what": what, "since": since}, as_of=since)
+            rows.append(row)
         return rows
+
+    def running_detail(self):
+        n = len(self.runnable)
+        if n == len(OBSERVERS):
+            return "Five observers and the coordinator are running"
+        return "The %s stack is running with %d of %d observers." % (self.mode, n, len(OBSERVERS))
+
+    def stack_nodes(self):
+        """D2 (0.2.1): stack.nodes, stagenet while the stack runs."""
+        if self.mode != "stagenet" or self.phase not in ("starting", "running") or self.coord_node is None:
+            return None
+        return {"coordinator": self.coord_node, "funder": self.funder_node,
+                "waiting": [n for n, _, _ in NODES if n in self.waiting_nodes]}
 
     def state(self):
         running = self.phase in ("running", "starting")
@@ -670,6 +980,7 @@ class Fake:
             "auto_mine": self.auto_mine,
             "funder": None,
             "observers": self.observer_rows(),
+            "nodes": self.stack_nodes(),
         }
         if self.mode == "stagenet":
             stack["funder"] = {"unlocked_xmr": xmr(self.funder_atomic),
@@ -744,8 +1055,11 @@ class Fake:
             if (name == "register-set" and self.mode == "stagenet"
                     and self.knob("XMR_FAKE_LEZ_LEDGER") == "elsewhere"):
                 self.setup_walk = None
+                cause = ("xmr-lez-admin register-set exited 2, refused_locally SetRegisteredElsewhere: "
+                         "the set is registered on another zone")
                 lez["setup"] = {"phase": "failed", "step": name, "code_name": "SetRegisteredElsewhere",
-                                "detail": "This observer set is registered on another LEZ zone"}
+                                "detail": "This observer set is registered on another LEZ zone (%s)"
+                                          % causes_text(cause, cause, 1)}
                 self.notice("error", "LEZ setup stopped: this observer set is registered on another zone "
                                      "(SetRegisteredElsewhere). Only a new set epoch gets past it.")
                 self.changed()
@@ -799,8 +1113,47 @@ class Fake:
 
     # ------------------------------------------------------------- the stack
     def set_observers(self, agreement, reply, friendly):
-        for o in agreement["observers"]:
-            o["reply"], o["friendly"] = reply, friendly
+        """The reply of every observer that took the agreement (D3: the
+        others are never asked)."""
+        ins = self.observers_in(agreement)
+        for i, o in enumerate(agreement["observers"]):
+            if i in ins:
+                o["reply"], o["friendly"] = reply, friendly
+
+    def bootstrap_detail(self, ins):
+        """D3: the bootstrap's detail, naming the observers without it."""
+        if len(ins) == len(OBSERVERS):
+            return "All five observers accepted the agreement"
+        busy = self.busy_now()
+        out = [i for i in range(len(OBSERVERS)) if i not in ins]
+        waiting = [OBSERVERS[i] for i in out if i not in busy]
+        busy = [OBSERVERS[i] for i in out if i in busy]
+        parts = []
+        if waiting:
+            parts.append("%s %s waiting" % (and_list(waiting), "is" if len(waiting) == 1 else "are"))
+        if busy:
+            parts.append("%s did not answer in time" % and_list(busy))
+        return "%d of %d observers have the agreement (%s); pay it when you are ready" % (
+            len(ins), len(OBSERVERS), "; ".join(parts))
+
+    def merge_bootstrap(self):
+        """D3: until the payment (the candidate), each pass gives the
+        agreement to the running observers that lack it."""
+        busy = self.busy_now()
+        for a in self.agreements:
+            if a["stage"] not in ("bootstrapped", "waiting_payment") or "_observers_in" not in a:
+                continue
+            new = [i for i in range(len(OBSERVERS)) if i not in a["_observers_in"]
+                   and self.observer_running(i) and i not in busy]
+            if not new:
+                continue
+            a["_observers_in"] = sorted(a["_observers_in"] + new)
+            for i in new:
+                a["observers"][i]["reply"], a["observers"][i]["friendly"] = "accepted", "accepted the agreement"
+            if a["stage"] == "bootstrapped":
+                a["detail"] = self.bootstrap_detail(a["_observers_in"])
+            self.changed()
+            self.save()
 
     def find(self, cmd):
         aid = cmd.get("agreement_id")
@@ -839,17 +1192,47 @@ class Fake:
     def attest(self, a):
         if a["stage"] != "attesting":
             return
-        for o in a["observers"][:3]:
-            o["reply"], o["friendly"] = "signed", "signed"
-        a["observers"][3]["reply"] = "retryable Shallow"
-        a["observers"][3]["friendly"] = "%d of %d confirmations" % (K - 1, K)
-        a["observers"][4]["reply"] = "retryable DaemonUnreachable"
-        a["observers"][4]["friendly"] = "can't check right now (retrying)"
+        # D3, D11 (0.2.1): only the observers that took the agreement are
+        # asked; the first three that answer sign. A busy or stopped one holds
+        # nothing up while three others can sign; with fewer, the signatures
+        # so far are shown and the pilot asks again.
+        before = json.dumps([a["detail"], a["observers"]])
+        ins = self.observers_in(a)
+        busy = self.busy_now()
+        able = [i for i in ins if self.observer_running(i) and i not in busy]
+        signers = able[:THRESHOLD]
+        for i in signers:
+            a["observers"][i]["reply"], a["observers"][i]["friendly"] = "signed", "signed"
+        held = []
+        for i in ins:
+            if i in busy:
+                a["observers"][i]["reply"] = None
+                a["observers"][i]["friendly"] = "busy %s" % BUSY_WORDS[busy[i][0]]
+                held.append("%s is busy %s" % (OBSERVERS[i], BUSY_WORDS[busy[i][0]]))
+            elif i not in able:
+                a["observers"][i]["reply"] = "unreachable"
+                a["observers"][i]["friendly"] = "not answering"
+                held.append("%s is not answering" % OBSERVERS[i])
+        if len(signers) < THRESHOLD:
+            a["detail"] = "%d of %d signatures so far; %s" % (len(signers), THRESHOLD, "; ".join(held))
+            if json.dumps([a["detail"], a["observers"]]) != before:
+                self.changed()
+                self.save()
+            self.after(TICK * 2, lambda: self.attest(a))
+            return
+        # The others, as before: one a block behind, one whose node is down.
+        rest = [i for i in able if i not in signers]
+        # 0.607: the second answers AmountDisagreement, which the real pilot
+        # reads as "can't check right now" (wording.rs, VR V6).
+        down = "retryable AmountDisagreement" if a.get("_scenario") == "amount_disagreement" else "retryable DaemonUnreachable"
+        for i, (reply, friendly) in zip(rest, (("retryable Shallow", "%d of %d confirmations" % (K - 1, K)),
+                                               (down, "can't check right now (retrying)"))):
+            a["observers"][i]["reply"], a["observers"][i]["friendly"] = reply, friendly
         a["package"] = {
             "statement_hash": hexid("statement" + a["agreement_id"]),
             "approvals": 3,
             "verified": True,
-            "observers": OBSERVERS[:3],
+            "observers": [OBSERVERS[i] for i in signers],
         }
         a["stage"] = "attested"
         # The real pilot's text (agreement.rs attested_detail).
@@ -881,6 +1264,7 @@ class Fake:
     def auto_block(self):
         """Dev: auto-mine while a payment waits. Stagenet: the network's blocks."""
         if self.phase == "running":
+            self.merge_bootstrap()  # D3: the bootstrap's later passes
             if self.mode == "stagenet" or (self.auto_mine and self.mining_wanted()):
                 self.new_block()
         self.after(TICK * (3 if self.mode == "stagenet" else 1), self.auto_block)
@@ -938,33 +1322,49 @@ class Fake:
     def cmd_start(self, cid, cmd):
         if self.phase not in ("stopped", "error"):
             return self.reply(cid, error="The stack is already running.")
+        runnable, waiting = list(range(len(OBSERVERS))), {}
         if self.mode == "stagenet":
-            # R3-D3 (pins.rs): every node's certificate is checked before
-            # any node is used; a mismatch pins nothing and stops the start.
-            refused = self.check_node_pins()
-            if refused:
+            # R3-D3, 0.2.1 D1 (pins.rs): every node is checked on its own
+            # before any is used; nothing is pinned for a node that shows a
+            # new certificate, and its observers wait. Fewer than 3
+            # runnable observers stop the start.
+            waiting, runnable = self.check_node_pins()
+            if len(runnable) < THRESHOLD:
+                refused = too_few_text(waiting, runnable)
                 self.reply(cid)
                 self.phase = "error"
                 self.detail = "Start failed: " + refused
                 self.notice("error", "The stagenet stack did not start: " + refused)
                 self.changed()
                 return
+        self.waiting_nodes = waiting
+        self.runnable = set(runnable)
+        self.joining = set()
+        self.coord_node, self.funder_node = (choose_nodes(waiting, runnable) if self.mode == "stagenet"
+                                             else (None, None))
         self.phase = "starting"
+        self.started_once = True
         first = self.lez["setup"]["phase"] == "not_started"
         self.detail = ("Starting monerod, the payer wallet, five observers and the dev LEZ sequencer"
                        if self.mode == "dev"
-                       else "Starting the funder wallet, five observers on public stagenet nodes and "
+                       else "Starting the funder wallet, %s observers on public stagenet nodes and "
                             "this computer's stagenet LEZ sequencer"
+                            % ("five" if len(runnable) == len(OBSERVERS) else "%d of 5" % len(runnable))
                             + ("; the first start sets up its LEZ chain, %s" % STAGENET_SETUP_TIME if first else ""))
         self.reply(cid)
         self.start_child()
-        self.resume_setup()
+        if self.older_chain():
+            # D17: no sequencer, no setup; the Monero side runs.
+            self.notice("warning", OLDER_CHAIN_TEXT[self.mode])
+        else:
+            self.resume_setup()
         self.changed()
 
         def up():
             if self.phase == "starting":
                 self.phase = "running"
-                self.detail = "Five observers and the coordinator are running"
+                self.running_since = time.time()
+                self.detail = self.running_detail()
                 self.changed()
         self.after(TICK * 2, up)
 
@@ -1002,38 +1402,45 @@ class Fake:
         self.save()
 
     def check_node_pins(self):
-        """pins.rs pin_node for the node XMR_FAKE_NODE_PIN names: None when
-        every node shows the shipped (or an accepted) certificate; else the
-        refusal's text, after the node_pin_mismatch event and the warning."""
-        knob = self.knobs.get("XMR_FAKE_NODE_PIN") or ""
-        node, _, generation = knob.partition(":")
-        if node not in SHIPPED_PINS:
-            return None
-        got = new_certificate(node) if generation in ("", "1") else new_certificate(node + " " + generation)
+        """pins.rs (0.2.1, D1) for the nodes XMR_FAKE_NODE_PIN names: each
+        node passes with the shipped or an accepted certificate, or waits.
+        Returns ({waiting node: certificate shown}, [runnable observers]),
+        after one node_pin_mismatch event and one warning per waiting node.
+        The questions of an earlier start are forgotten first (clear_pending)."""
+        self.pending_pins = {}
         accepted = read_json(os.path.join(self.mode_dir("stagenet"), "node-pins-accepted.json"), {})
         accepted = accepted if isinstance(accepted, dict) else {}
-        if accepted.get(node) == got:
-            return None
-        host, port = [(h, p) for (n, h, p) in NODES if n == node][0]
-        self.pending_pins[node] = got
-        recorded = accepted.get(node)
-        if recorded:
-            # pins.rs recheck: the node changed again after the user accepted
-            # a certificate for it; expected is that recorded pin.
-            expected = recorded
-            text = ("The certificate of the stagenet node %s (%s:%d) changed since it was pinned "
-                    "(sha256 %s…, pinned %s…), and it is not the one shipped with the app. Nothing was "
-                    "pinned. Accept it only if you trust this network, then start again."
-                    % (node, host, port, got[:16], expected[:16]))
-        else:
-            expected = SHIPPED_PINS[node]
-            text = ("The certificate of the stagenet node %s (%s:%d) is not the one shipped with the app "
-                    "(sha256 %s…, expected %s…). Nothing was pinned. Accept it only if you trust this network, "
-                    "then start again." % (node, host, port, got[:16], expected[:16]))
-        self.send({"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
-                   "host": "%s:%d" % (host, port), "expected": expected, "got": got})
-        self.notice("warning", text)
-        return text
+        waiting = {}
+        for node, generation in parse_node_pins(self.knobs.get("XMR_FAKE_NODE_PIN")):
+            got = new_certificate(node) if generation in ("", "1") else new_certificate(node + " " + generation)
+            if accepted.get(node) != got:
+                waiting[node] = got
+        runnable = runnable_with(waiting)
+        runs = len(runnable) >= THRESHOLD
+        for node, got in waiting.items():
+            host, port = [(h, p) for (n, h, p) in NODES if n == node][0]
+            self.pending_pins[node] = got
+            users = [OBSERVERS[i] for i in users_of(node)]
+            # Running: its observers wait and the others run; stopped: start again.
+            tail = ("Nothing was pinned, and the observers that use this node (%s) wait. Accept it only if you "
+                    "trust this network." % and_list(users) if runs else
+                    "Nothing was pinned. Accept it only if you trust this network, then start again.")
+            recorded = accepted.get(node)
+            if recorded:
+                # pins.rs recheck: the node changed again after the user accepted
+                # a certificate for it; expected is that recorded pin.
+                expected = recorded
+                text = ("The certificate of the stagenet node %s (%s:%d) changed since it was pinned "
+                        "(sha256 %s…, pinned %s…), and it is not the one shipped with the app. %s"
+                        % (node, host, port, got[:16], expected[:16], tail))
+            else:
+                expected = SHIPPED_PINS[node]
+                text = ("The certificate of the stagenet node %s (%s:%d) is not the one shipped with the app "
+                        "(sha256 %s…, expected %s…). %s" % (node, host, port, got[:16], expected[:16], tail))
+            self.send({"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
+                       "host": "%s:%d" % (host, port), "expected": expected, "got": got})
+            self.notice("warning", text)
+        return waiting, runnable
 
     def cmd_accept_node_pin(self, cid, cmd):
         """pins.rs parse_command and accept: only the certificate shown for
@@ -1061,6 +1468,35 @@ class Fake:
         write_private(path, accepted)
         del self.pending_pins[node]
         self.reply(cid, {"node": node, "fingerprint": fp})
+        if self.mode == "stagenet" and self.phase in ("starting", "running") and node in self.waiting_nodes:
+            self.join(node)
+
+    def join(self, node):
+        """D4 (Job::Join): the answered node passes now; the waiting observers
+        whose two nodes pass start. The other waiting nodes keep their
+        questions (no clear_pending), and the coordinator's and funder's
+        nodes stay as chosen."""
+        del self.waiting_nodes[node]
+        joining = [i for i in range(len(OBSERVERS)) if i not in self.runnable
+                   and not any(n in self.waiting_nodes for n in ASSIGN[i])]
+        self.changed()
+        if not joining:
+            return
+        self.runnable |= set(joining)
+        self.joining |= set(joining)
+
+        def up():
+            self.joining -= set(joining)
+            if self.phase not in ("starting", "running"):
+                return
+            if self.phase == "running":
+                self.detail = self.running_detail()
+            names = [OBSERVERS[i] for i in joining]
+            self.notice("info", "%s started with the new certificate of %s; the stagenet stack runs with %d of %d "
+                                "observers." % (and_list(names), node, len(self.runnable), len(OBSERVERS)))
+            self.merge_bootstrap()
+            self.changed()
+        self.after(LEZ_STEP, up)  # longer than the state throttle: a state shows them starting
 
     def cmd_stop(self, cid, cmd):
         if self.phase not in ("running", "starting", "error"):
@@ -1076,8 +1512,18 @@ class Fake:
                 self.stop_children()
                 self.phase = "stopped"
                 self.detail = "The stack is stopped."
+                self.end_run()
                 self.changed()
         self.after(TICK, down)
+
+    def end_run(self):
+        """The run's observers and nodes go with the stack; unanswered
+        questions stay (the next start forgets them)."""
+        self.runnable = set()
+        self.waiting_nodes = {}
+        self.joining = set()
+        self.coord_node = self.funder_node = None
+        self.running_since = None
 
     def cmd_create(self, cid, cmd):
         amount = cmd.get("amount_atomic")
@@ -1125,6 +1571,7 @@ class Fake:
             SET_NOT_ALLOWED: "set_not_allowed", DROPPED: "dropped",
             UNKNOWN_DURING_PUBLISH: "unknown_during_publish", BLOCKED: "blocked",
             SUSPECT_REORG: "suspect_reorg", EQUIVOCATION: "equivocation", UNCERTAIN: "uncertain",
+            AMOUNT_DISAGREEMENT: "amount_disagreement",
         }.get(amount)
         self.agreements.append(a)
         self.reply(cid, {"agreement_id": aid})
@@ -1151,15 +1598,37 @@ class Fake:
         def read_back():
             block = a["lez"]["agreement"]["block"]
             self.set_lez_step(a, "agreement", "applied", block=block, created_at_lez_height=block)
-            a["detail"] = "On LEZ since block %s; setting up the agreement at the five observers" % block
+            a["detail"] = "On LEZ since block %s; setting up the agreement at the observers" % block
             self.after(TICK, bootstrapped)
 
         def bootstrapped():
             # As the real pilot: bootstrapped lasts until a pay or a reveal
             # (crates/xmr-pilot engine.rs; APP 4 allows pay only here).
+            # D3 (0.2.1): done with the observers that run and answer, at
+            # least 3; a waiting or busy one is merged in later (until the
+            # payment), and only these are asked to sign.
+            busy = self.busy_now()
+            ins = [i for i in range(len(OBSERVERS)) if self.observer_running(i) and i not in busy]
+            if len(ins) < THRESHOLD:
+                detail = "waiting: only %d observers can take the agreement" % len(ins)
+                if a["detail"] != detail:
+                    a["detail"] = detail
+                    self.changed()
+                self.after(TICK * 2, bootstrapped)
+                return
             a["stage"] = "bootstrapped"
-            a["detail"] = "All five observers accepted the agreement"
+            a["_observers_in"] = ins
             self.set_observers(a, "accepted", "accepted the agreement")
+            for i in range(len(OBSERVERS)):
+                if i in ins:
+                    continue
+                o = a["observers"][i]
+                if i in busy:
+                    o["reply"], o["friendly"] = "unreachable", "busy %s" % BUSY_WORDS[busy[i][0]]
+                else:
+                    nodes = self.waiting_for(i)
+                    o["reply"], o["friendly"] = None, waiting_words(nodes) if nodes else "not running"
+            a["detail"] = self.bootstrap_detail(ins)
             self.changed()
             self.save()
 
@@ -1285,7 +1754,13 @@ class Fake:
             return self.reply(cid, error="Start the stack first.")
         self.reply(cid)
         extra = " (cross-check nodes included)" if self.mode == "stagenet" else ""
-        self.notice("info", "All five observers answered%s." % extra)
+        running = sorted(self.runnable - self.joining)
+        if len(running) == len(OBSERVERS):
+            self.notice("info", "All five observers answered%s." % extra)
+        else:
+            others = [OBSERVERS[i] for i in range(len(OBSERVERS)) if i not in running]
+            self.notice("info", "%d of %d observers answered%s; %s %s waiting." % (
+                len(running), len(OBSERVERS), extra, and_list(others), "is" if len(others) == 1 else "are"))
 
     def cmd_close(self, cid, cmd):
         a = self.find(cmd)
@@ -1492,6 +1967,9 @@ class Fake:
             return self.reply(cid, error="Stop the stack before starting dev over.")
         shutil.rmtree(os.path.join(self.data, "dev"), ignore_errors=True)
         self.load_mode()
+        # A new chain (change 6: no longer an older one); a restarted fake
+        # does not mark it older again from the environment.
+        self.lez["_fresh"] = True
         self.save()
         self.reply(cid)
         self.notice("info", "Dev was deleted; the next start sets it up again with new keys.")

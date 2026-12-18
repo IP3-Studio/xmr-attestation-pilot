@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests of the fake pilot (spec/APP-v1-alpha.md section 8, draft 4: 0.2.0).
+"""Tests of the fake pilot (spec/APP-v1-alpha.md section 8, draft 4: 0.2.0; 0.2.1 design draft 2).
 
     /usr/bin/python3 -I basecamp/fake-pilot/test_fake_pilot.py
 
@@ -296,18 +296,22 @@ def find_addresses(obj):
 def sc_hello_and_shape(f):
     s = f.wait(lambda s: True, "first state")
     h = f.hello
-    expect(h and h["protocol"] == 2 and h["fake"] is True and h["version"].startswith("0.2.0"),
-           "hello is not protocol 2 with fake true: %s" % h)
-    # 0.2.0 hello fields; --alpha is a developer override.
-    expect(h.get("package_version") == "0.2.0" and h.get("resources") == "override"
+    expect(h and h["protocol"] == 2 and h["fake"] is True and h["version"] == "0.2.1-fake",
+           "hello is not protocol 2 with fake true and version 0.2.1-fake: %s" % h)
+    # 0.2.0 hello fields (0.2.1 values); --alpha is a developer override.
+    expect(h.get("package_version") == "0.2.1" and h.get("resources") == "override"
            and re.fullmatch(r"(darwin|linux)-(arm64|aarch64|x86_64)", h.get("platform", "")),
            "hello lacks the 0.2.0 fields: %s" % h)
     keys = {"mode", "fake", "alpha_dir_ok", "missing", "port_base", "stack", "lez", "agreements"}
     expect(keys <= set(s), "state lacks keys: %s" % (keys - set(s)))
     expect(s["fake"] is True and s["port_base"] == 19000, "fake flag or port base wrong")
     lez_keys = {"deployment", "sequencer", "started_here", "height", "block_interval", "zone_id", "programs",
-                "accounts", "setup", "set", "app_paused", "consumer", "ready"}
+                "accounts", "setup", "set", "app_paused", "consumer", "ready", "sequencer_reason"}
     expect(lez_keys <= set(s["lez"]), "lez lacks keys: %s" % (lez_keys - set(s["lez"])))
+    # 0.2.1 (STATE): stack.nodes (null in dev), lez.sequencer_reason.
+    expect("nodes" in s["stack"] and s["stack"]["nodes"] is None, "dev stack.nodes: %s" % s["stack"].get("nodes"))
+    expect(s["lez"]["sequencer_reason"] == "never_started", "sequencer_reason before a start: %s"
+           % s["lez"]["sequencer_reason"])
     expect(f.cmd("no_such_command")["ok"] is False, "an unknown command was accepted")
     return "hello %s" % json.dumps(h)
 
@@ -315,7 +319,7 @@ def sc_hello_and_shape(f):
 def sc_resources(f):
     s = f.wait(lambda s: True, "first state")
     h = f.hello
-    expect(h.get("resources") == "bundled" and h.get("package_version") == "0.2.0",
+    expect(h.get("resources") == "bundled" and h.get("package_version") == "0.2.1",
            "hello with --resources: %s" % h)
     expect(s["port_base"] == 19050, "--port-base not used: %s" % s["port_base"])
     return "hello %s; port_base %s from --port-base" % (json.dumps(h), s["port_base"])
@@ -477,6 +481,15 @@ def sc_777(f):
     s = f.wait(lambda s: s["lez"]["sequencer"] == "ok", "sequencer ok again", since=u)
     a = f.wait_agreement(aid, lambda a: a["lez"]["publish"]["stage"] == "published", "published", since=u)
     return "sequencer ok>unknown>ok during publish; " + ">".join(stages_seen(f, aid, "publish", since))
+
+
+def sc_607(f):
+    start_dev(f)
+    aid, a = to_attested(f, "0.607")
+    rows = {o["reply"]: o["friendly"] for o in a["observers"]}
+    expect(rows.get("retryable AmountDisagreement") == "can't check right now (retrying)", "rows %s" % a["observers"])
+    expect(not a["alerts"], "alerts %s" % a["alerts"])
+    return "attested; AmountDisagreement reads can't check right now (retrying), no alert"
 
 
 def sc_820(f):
@@ -672,9 +685,11 @@ def sh_words(text):
 
 def sc_node_pin(f):
     """R3-D3 and R3-D5: a stagenet node's new certificate is shown, refused
-    and pinned only after accept_node_pin; lez.admin in stagenet only."""
+    and pinned only after accept_node_pin; lez.admin in stagenet only.
+    0.2.1 (D1): boldsuck serves observers 1, 3 and 4, so alone it stops the
+    start (2 of 5 can run)."""
     mod = fake_constants()
-    node = "monerodevs-1"
+    node = "boldsuck"
     s = f.wait(lambda s: True, "first state")
     expect(s["mode"] == "stagenet", "mode %s" % s["mode"])
     admin = s["lez"].get("admin")
@@ -696,11 +711,16 @@ def sc_node_pin(f):
     ev = pins[0]
     got = mod.new_certificate(node)
     expect(ev == {"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
-                  "host": "node.monerodevs.org:38089", "expected": mod.SHIPPED_PINS[node], "got": got},
+                  "host": "xmr-lux.boldsuck.org:38081", "expected": mod.SHIPPED_PINS[node], "got": got},
            "event: %s" % ev)
-    expect(any(n["level"] == "warning" and "Nothing was pinned" in n["text"] for n in notices), "no warning notice")
-    expect(s["stack"]["detail"].startswith("Start failed: The certificate of the stagenet node monerodevs-1"),
-           "detail: %s" % s["stack"]["detail"])
+    expect(any(n["level"] == "warning" and "Nothing was pinned" in n["text"] and "then start again" in n["text"]
+               for n in notices), "no warning notice")
+    want = ("Start failed: Only 2 of 5 observers can run: the certificate of boldsuck changed (observers 1, 3 "
+            "and 4 use it). Answer the question below, then start again.")
+    expect(s["stack"]["detail"] == want, "detail: %s" % s["stack"]["detail"])
+    expect(any(n["level"] == "error" and n["text"] == "The stagenet stack did not start: " + want[len("Start failed: "):]
+               for n in notices), "no error notice naming the waiting node")
+    expect(s["stack"]["nodes"] is None, "stack.nodes after a failed start: %s" % s["stack"]["nodes"])
     expect(s["lez"]["setup"]["phase"] == "not_started", "setup ran despite the mismatch: %s" % s["lez"]["setup"])
     expect(not os.path.exists(accepted), "something was accepted without an answer")
     # pins.rs parse_command and accept, strictly.
@@ -1104,25 +1124,30 @@ def sc_mode_switch_cuts_setup(f):
 
 def sc_node_pin_after_accept(f):
     """I03 B1 (pins.rs recheck): after the user accepted a node's new
-    certificate, a later change asks with expected = that accepted pin."""
+    certificate, a later change asks with expected = that accepted pin.
+    0.2.1: kernal serves observers 2 and 5, so the stack runs with 3 and
+    each answer, given while it runs, starts them (D4)."""
     mod = fake_constants()
     node = "kernal"
     f.wait(lambda s: True, "first state")
     since = f.count()
     f.ok("start")
-    f.wait(lambda s: s["stack"]["phase"] == "error", "first mismatch", since=since)
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running with 3 after the first mismatch", since=since)
+    expect([o["health"] for o in s["stack"]["observers"]] == ["ok", "waiting", "ok", "ok", "waiting"],
+           "rows: %s" % [o["health"] for o in s["stack"]["observers"]])
+    expect(s["stack"]["nodes"] == {"coordinator": "boldsuck", "funder": "monerodevs-3", "waiting": ["kernal"]},
+           "D2 fallback: %s" % s["stack"]["nodes"])
     first = mod.new_certificate(node)
     f.ok("accept_node_pin", node=node, fingerprint=first)
-    since = f.count()
-    f.ok("start")
-    f.wait(lambda s: s["stack"]["phase"] == "running", "running after the accept", since=since)
+    f.wait(lambda s: all(o["health"] == "ok" for o in s["stack"]["observers"])
+           and s["stack"]["nodes"]["waiting"] == [], "observers 2 and 5 joined", since=since)
     since = f.count()
     f.ok("stop")
     f.wait(lambda s: s["stack"]["phase"] == "stopped", "stopped", since=since)
     f.set_control({"XMR_FAKE_NODE_PIN": node + ":2"})
     since = f.count()
     f.ok("start")
-    s = f.wait(lambda s: s["stack"]["phase"] == "error", "second mismatch", since=since)
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running with 3 after the second mismatch", since=since)
     with f.lock:
         pins = list(f.pins)
         notices = list(f.notices)
@@ -1131,12 +1156,22 @@ def sc_node_pin_after_accept(f):
     expect(pins[1] == {"event": "node_pin_mismatch", "mode": "stagenet", "node": node,
                        "host": "stagenet.xmr.kernal.eu:38089", "expected": first, "got": second},
            "second event: %s" % pins[1])
-    expect(any("changed since it was pinned" in n["text"] for n in notices), "no recheck notice")
+    expect(any("changed since it was pinned" in n["text"] and "observer-2 and observer-5" in n["text"]
+               for n in notices), "no recheck notice naming the observers")
+    expect(s["stack"]["detail"] == "The stagenet stack is running with 3 of 5 observers.", "detail: %s"
+           % s["stack"]["detail"])
     f.ok("accept_node_pin", node=node, fingerprint=second)
+    s = f.wait(lambda s: all(o["health"] == "ok" for o in s["stack"]["observers"]), "joined again", since=since)
+    with open(os.path.join(f.data, "stagenet", "node-pins-accepted.json")) as fh:
+        expect(json.load(fh) == {node: second}, "accepted file after the second answer")
+    since = f.count()
+    f.ok("stop")
+    f.wait(lambda s: s["stack"]["phase"] == "stopped", "stopped", since=since)
     since = f.count()
     f.ok("start")
-    f.wait(lambda s: s["stack"]["phase"] == "running", "running after the second accept", since=since)
-    return "second change asked against the accepted pin (expected %s…), then accepted" % first[:8]
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running after the second accept", since=since)
+    expect(s["stack"]["nodes"]["waiting"] == [] and len(f.pins) == 2, "asked again after the answer")
+    return "second change asked against the accepted pin (expected %s…); each answer joined observers 2 and 5" % first[:8]
 
 
 def sc_knob_funder(f):
@@ -1221,6 +1256,382 @@ def sc_child_stays(f):
     return "XMR_FAKE_CHILD_STAYS=1: the child group outlived a SIGKILLed fake (then killed by the test)"
 
 
+# ------------------------------------------------------- 0.2.1 (F1)
+ROW_KEYS = {"id", "health", "friendly", "daemon_height", "cross_check", "open", "signed", "suspect",
+            "waiting_for", "busy", "as_of"}
+LEZ_DETAIL_CAUSE = re.compile(r"^LEZ setup stopped at deploy \((.*)\)$")
+
+
+def healths(s):
+    return [o["health"] for o in s["stack"]["observers"]]
+
+
+def sc_rules_d1_d2(f):
+    """D1 and D2 over all 32 pass/wait subsets of the five nodes, from the
+    fake's own tables: observer i runs iff both its nodes pass; the
+    coordinator always finds a node when at least 3 run; no node takes more
+    than 3 wallet connections; the PLAN examples hold."""
+    f.wait(lambda s: True, "first state")
+    mod = fake_constants()
+    names = [n for n, _, _ in mod.NODES]
+    started = 0
+    for bits in range(32):
+        waiting = {n for k, n in enumerate(names) if bits >> k & 1}
+        runnable = mod.runnable_with(waiting)
+        want = [i for i, (m, c) in enumerate(mod.ASSIGN) if m not in waiting and c not in waiting]
+        expect(runnable == want, "runnable %s for %s" % (runnable, sorted(waiting)))
+        if len(runnable) < mod.THRESHOLD:
+            continue
+        started += 1
+        coord, funder = mod.choose_nodes(waiting, runnable)
+        expect(coord is not None and coord not in waiting, "no coordinator for %s" % sorted(waiting))
+        expect(funder is None or funder not in waiting, "funder on a waiting node for %s" % sorted(waiting))
+        count = {n: 0 for n in names}
+        for i in runnable:
+            count[mod.ASSIGN[i][0]] += 1
+        for n in (coord, funder):
+            if n:
+                count[n] += 1
+        expect(max(count.values()) <= mod.WALLET_CONNECTIONS_PER_NODE, "budget %s for %s" % (count, sorted(waiting)))
+    expect(mod.runnable_with({"monerodevs-2"}) == [0, 2, 3] and mod.runnable_with({"boldsuck"}) == [1, 4],
+           "PLAN's examples")
+    expect(mod.choose_nodes({"monerodevs-3"}, [0, 1, 3, 4]) == ("kernal", "boldsuck"), "funder fallback")
+    expect(mod.choose_nodes(set(), list(range(5))) == ("kernal", "monerodevs-3"), "the 0.2.0 choice")
+    for node in names:
+        expect(mod.users_of(node) == [i for i, pair in enumerate(mod.ASSIGN) if node in pair], node)
+    return "32 subsets: runnable per D1, %d start; coordinator always found, budget <= 3" % started
+
+
+def sc_pin_runs_with_three(f):
+    """D1: monerodevs-2 waits; observers 2 and 5 wait, 1, 3 and 4 run;
+    agreements go with the three (D3); check_observers says so."""
+    f.wait(lambda s: True, "first state")
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "running with 3", since=since)
+    with f.lock:
+        pins = list(f.pins)
+        notices = list(f.notices)
+    expect([p["node"] for p in pins] == ["monerodevs-2"], "events: %s" % pins)
+    expect(any(n["level"] == "warning" and "Nothing was pinned, and the observers that use this node "
+               "(observer-2 and observer-5) wait." in n["text"] and "start again" not in n["text"]
+               for n in notices), "warning: %s" % notices)
+    rows = s["stack"]["observers"]
+    expect(all(set(o) == ROW_KEYS for o in rows), "row keys: %s" % [sorted(o) for o in rows][:1])
+    expect(healths(s) == ["ok", "waiting", "ok", "ok", "waiting"], "rows: %s" % healths(s))
+    w = rows[1]
+    expect(w["waiting_for"] == ["monerodevs-2"] and w["friendly"] == "waiting: the certificate of monerodevs-2 changed"
+           and w["busy"] is None and w["as_of"] is None and w["daemon_height"] is None, "waiting row: %s" % w)
+    expect(rows[4]["waiting_for"] == ["monerodevs-2"] and rows[0]["waiting_for"] == [], "waiting_for")
+    expect(s["stack"]["nodes"] == {"coordinator": "kernal", "funder": "monerodevs-3", "waiting": ["monerodevs-2"]},
+           "nodes: %s" % s["stack"]["nodes"])
+    expect(s["stack"]["detail"] == "The stagenet stack is running with 3 of 5 observers.", "detail %s"
+           % s["stack"]["detail"])
+    n = len(f.notices)
+    f.ok("check_observers")
+    f.wait(lambda s: True, "a state")
+    time.sleep(0.2)
+    with f.lock:
+        texts = [x["text"] for x in f.notices[n:]]
+    expect(any(t.startswith("3 of 5 observers answered (cross-check nodes included); observer-2 and observer-5 "
+                            "are waiting") for t in texts), "check_observers: %s" % texts)
+    aid, since = create(f, "0.3")
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "bootstrapped", "bootstrapped with 3", since=since)
+    expect(a["detail"].startswith("3 of 5 observers have the agreement (observer-2 and observer-5 are waiting)"),
+           "bootstrap detail: %s" % a["detail"])
+    expect([o["reply"] for o in a["observers"]] == ["accepted", None, "accepted", "accepted", None]
+           and a["observers"][1]["friendly"] == "waiting: the certificate of monerodevs-2 changed",
+           "bootstrap replies: %s" % a["observers"])
+    f.ok("pay", agreement_id=aid)
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "attested", "attested with 1, 3 and 4", since=since)
+    expect(a["package"]["observers"] == ["observer-1", "observer-3", "observer-4"], "package %s" % a["package"])
+    expect(a["observers"][1]["reply"] is None and a["observers"][4]["reply"] is None,
+           "a waiting observer was asked: %s" % a["observers"])
+    s = f.latest()
+    expect(s["stack"]["observers"][1]["open"] == 0 and s["stack"]["observers"][0]["open"] == 1, "open counts")
+    return "monerodevs-2: rows %s, nodes %s; agreement attested by 1, 3, 4" % (healths(s), s["stack"]["nodes"])
+
+
+def sc_pin_two_stop(f):
+    """D1: monerodevs-1 and monerodevs-2 leave only observer 3: the start
+    stops, naming both nodes; both questions are open, each answer is taken."""
+    mod = fake_constants()
+    f.wait(lambda s: True, "first state")
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "error", "the start stops", since=since)
+    want = ("Start failed: Only 1 of 5 observers can run: the certificates of monerodevs-1 and monerodevs-2 changed "
+            "(monerodevs-1: observers 1 and 4; monerodevs-2: observers 2 and 5). Answer the questions below, "
+            "then start again.")
+    expect(s["stack"]["detail"] == want, "detail: %s" % s["stack"]["detail"])
+    with f.lock:
+        pins = list(f.pins)
+    expect([p["node"] for p in pins] == ["monerodevs-1", "monerodevs-2"], "events %s" % pins)
+    for p in pins:
+        r = f.ok("accept_node_pin", node=p["node"], fingerprint=mod.new_certificate(p["node"]))
+        expect(r["node"] == p["node"], "accept %s" % r)
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running after both answers", since=since)
+    expect(healths(s) == ["ok"] * 5 and s["stack"]["nodes"]["waiting"] == [], "rows %s" % healths(s))
+    expect(len(f.pins) == 2, "asked again")
+    return "two waiting nodes stop the start (1 of 5); both answers taken while stopped; next start 5 of 5"
+
+
+def sc_pin_two_accept_while_running(f):
+    """D4: monerodevs-2 and kernal wait (observers 2 and 5 need both); the
+    coordinator falls back to boldsuck; the answer for monerodevs-2 starts no
+    one and keeps kernal's question; kernal's answer starts 2 and 5, and the
+    open agreement takes them (D3)."""
+    mod = fake_constants()
+    f.wait(lambda s: True, "first state")
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running" and s["lez"]["ready"], "running with 3", since=since)
+    rows = s["stack"]["observers"]
+    expect(rows[1]["waiting_for"] == ["monerodevs-2", "kernal"] and rows[4]["waiting_for"] == ["kernal", "monerodevs-2"],
+           "waiting_for: %s" % [o["waiting_for"] for o in rows])
+    expect(rows[1]["friendly"] == "waiting: the certificates of monerodevs-2 and kernal changed", rows[1]["friendly"])
+    expect(s["stack"]["nodes"] == {"coordinator": "boldsuck", "funder": "monerodevs-3",
+                                   "waiting": ["monerodevs-2", "kernal"]}, "nodes %s" % s["stack"]["nodes"])
+    aid, asince = create(f, "0.2")
+    f.wait_agreement(aid, lambda a: a["stage"] == "bootstrapped", "bootstrapped with 3", since=asince)
+    since = f.count()
+    f.ok("accept_node_pin", node="monerodevs-2", fingerprint=mod.new_certificate("monerodevs-2"))
+    s = f.wait(lambda s: s["stack"]["nodes"]["waiting"] == ["kernal"], "monerodevs-2 passes", since=since)
+    expect(s["stack"]["observers"][1]["waiting_for"] == ["kernal"] and healths(s)[1] == "waiting",
+           "after the first answer: %s" % s["stack"]["observers"][1])
+    n = len(f.notices)
+    f.ok("accept_node_pin", node="kernal", fingerprint=mod.new_certificate("kernal"))
+    s = f.wait(lambda s: healths(s) == ["ok"] * 5, "5 of 5", since=since)
+    expect(s["stack"]["detail"] == "Five observers and the coordinator are running", s["stack"]["detail"])
+    expect(s["stack"]["nodes"] == {"coordinator": "boldsuck", "funder": "monerodevs-3", "waiting": []},
+           "the coordinator stays as chosen: %s" % s["stack"]["nodes"])
+    a = f.wait_agreement(aid, lambda a: a["detail"] == "All five observers accepted the agreement",
+                         "the open agreement takes the joined observers", since=since)
+    expect([o["reply"] for o in a["observers"]] == ["accepted"] * 5, "replies %s" % a["observers"])
+    with f.lock:
+        texts = [x["text"] for x in f.notices[n:]]
+    expect(any(t == "observer-2 and observer-5 started with the new certificate of kernal; the stagenet stack "
+                    "runs with 5 of 5 observers." for t in texts), "join notice: %s" % texts)
+    with open(os.path.join(f.data, "stagenet", "node-pins-accepted.json")) as fh:
+        expect(set(json.load(fh)) == {"monerodevs-2", "kernal"}, "accepted file")
+    f.ok("pay", agreement_id=aid)
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "attested", "attested", since=asince)
+    expect(a["package"]["observers"] == ["observer-1", "observer-2", "observer-3"], "package %s" % a["package"])
+    return "two questions; the first answer kept the second; the second started 2 and 5 (5 of 5), agreement merged"
+
+
+def sc_observer_busy_env(f):
+    """D13: XMR_FAKE_OBSERVER_BUSY=4 from the environment: busy since the
+    stack ran; it takes no agreement until it is free, then joins it."""
+    t0 = time.time()
+    start_dev(f)
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running")
+    row = s["stack"]["observers"][3]
+    since = row["busy"]["since"] if row["busy"] else None
+    expect(row["busy"] is not None and row["busy"]["what"] == "attest" and isinstance(since, int)
+           and int(t0) - 1 <= since <= time.time() + 1, "busy row %s" % row)
+    expect(row["health"] == "busy attest %d" % since and row["as_of"] == since
+           and row["friendly"] == "busy checking the payment (since %s)" % time.strftime("%H:%M", time.localtime(since)),
+           "busy row words %s" % row)
+    expect(all(o["busy"] is None and o["as_of"] is None for i, o in enumerate(s["stack"]["observers"]) if i != 3),
+           "other rows busy")
+    expect(not any("not answering" in o["friendly"] for o in s["stack"]["observers"]), "not answering shown")
+    aid, asince = create(f, "0.2")
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "bootstrapped", "bootstrapped", since=asince)
+    expect(a["detail"].startswith("4 of 5 observers have the agreement (observer-4 did not answer in time)"),
+           "detail %s" % a["detail"])
+    expect(a["observers"][3]["friendly"] == "busy checking the payment", "row %s" % a["observers"][3])
+    since2 = f.count()
+    f.set_control({"XMR_FAKE_OBSERVER_BUSY": "none"})
+    a = f.wait_agreement(aid, lambda a: a["observers"][3]["reply"] == "accepted", "observer-4 merged", since=since2)
+    expect(a["detail"] == "All five observers accepted the agreement", a["detail"])
+    s = f.latest()
+    expect(s["stack"]["observers"][3]["busy"] is None and s["stack"]["observers"][3]["health"] == "ok", "free row")
+    return "observer-4 busy since %s; bootstrap with 4; free, then merged" % since
+
+
+def sc_observer_busy_attest(f):
+    """D11/D13: three observers busy while attesting: 2 of 3 signatures so
+    far, naming what each is doing; free again, three sign. An <age> older
+    than 2 minutes adds "(as of HH:MM)"."""
+    start_dev(f)
+    aid, asince = create(f, "0.2")
+    f.wait_agreement(aid, lambda a: a["stage"] == "bootstrapped" and a["detail"].startswith("All five"),
+                     "bootstrapped with 5", since=asince)
+    since = f.count()
+    f.set_control({"XMR_FAKE_OBSERVER_BUSY": "1:attest,2:prescan,3:close:300"})
+    s = f.wait(lambda s: [o["busy"] and o["busy"]["what"] for o in s["stack"]["observers"]]
+               == ["attest", "prescan", "close", None, None], "three busy", since=since)
+    rows = s["stack"]["observers"]
+    expect(rows[1]["friendly"].startswith("busy pre-scanning a payment's wallet (since ")
+           and "(as of" not in rows[1]["friendly"], rows[1]["friendly"])
+    expect(rows[2]["friendly"].startswith("busy closing an agreement (since ") and rows[2]["friendly"].endswith(
+        "(as of %s)" % time.strftime("%H:%M", time.localtime(rows[2]["as_of"]))), rows[2]["friendly"])
+    expect(time.time() - rows[2]["busy"]["since"] >= 299 and rows[2]["as_of"] == rows[2]["busy"]["since"],
+           "age %s" % rows[2])
+    f.ok("pay", agreement_id=aid)
+    a = f.wait_agreement(aid, lambda a: a["detail"].startswith("2 of 3 signatures so far"), "2 of 3", since=asince)
+    expect(a["detail"] == "2 of 3 signatures so far; observer-1 is busy checking the payment; observer-2 is busy "
+                          "pre-scanning a payment's wallet; observer-3 is busy closing an agreement", a["detail"])
+    expect(a["stage"] == "attesting" and [o["reply"] for o in a["observers"]][3:] == ["signed", "signed"],
+           "replies %s" % a["observers"])
+    f.set_control({"XMR_FAKE_OBSERVER_BUSY": "2:bootstrap"})
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "attested", "attested", since=asince)
+    expect(a["package"]["observers"] == ["observer-1", "observer-3", "observer-4"], "package %s" % a["package"])
+    s = f.latest()
+    expect(s["stack"]["observers"][1]["friendly"].startswith("busy setting up an agreement (since "),
+           s["stack"]["observers"][1]["friendly"])
+    return "2 of 3 while three were busy; attested by 1, 3, 4 once two were free; as of shown at 300 s"
+
+
+def sc_older_chain_dev(f):
+    """Change 6 (D17): the dev chain is older: no setup, no sequencer, the
+    message at the start, the Monero side runs; Start dev over makes a new
+    chain, which a restarted fake does not mark older again."""
+    s = f.wait(lambda s: True, "first state")
+    setup = s["lez"]["setup"]
+    want = ("This Dev chain was made by an earlier version of the app. Press Start dev over to make a new one "
+            "(Dev holds test data only).")
+    expect(setup == {"phase": "older_version", "step": None, "code_name": None, "detail": want}, "setup %s" % setup)
+    expect(s["lez"]["sequencer"] == "down" and s["lez"]["sequencer_reason"] == "older_version", "lez %s" % s["lez"])
+    n = len(f.notices)
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "Monero side running", since=since)
+    time.sleep(0.5)
+    with f.lock:
+        texts = [(x["level"], x["text"]) for x in f.notices[n:]]
+        phases = {st["lez"]["setup"]["phase"] for _, st in f.states[since:]}
+    expect(("warning", want) in texts, "notices %s" % texts)
+    expect(phases == {"older_version"}, "setup phases while running: %s" % phases)
+    s = f.latest()
+    expect(s["lez"]["sequencer"] == "down" and s["lez"]["sequencer_reason"] == "older_version"
+           and s["lez"]["started_here"] is False and not s["lez"]["ready"], "lez while running %s" % s["lez"])
+    expect(healths(s) == ["ok"] * 5, "the Monero side: %s" % healths(s))
+    expect(f.refused("create", amount_atomic="200000000000"), "create on an older chain")
+    expect(f.refused("lez_setup"), "lez_setup on an older chain")
+    stop_stack(f)
+    since = f.count()
+    f.ok("reset_dev")
+    s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "not_started", "a new chain", since=since)
+    expect(s["lez"]["sequencer_reason"] is None, "reason after a stop: %s" % s["lez"]["sequencer_reason"])
+    f.shutdown()
+    f.start()
+    s = f.wait(lambda s: True, "first state after a restart")
+    expect(s["lez"]["setup"]["phase"] == "not_started", "the new chain marked older again: %s" % s["lez"]["setup"])
+    since = f.count()
+    f.ok("start")
+    f.wait(lambda s: s["lez"]["ready"], "set up", since=since)
+    return "older_version: message, no setup, Monero side runs; Start dev over then set up (kept after a restart)"
+
+
+def sc_older_chain_stagenet(f):
+    """Change 6 in stagenet: the message, no button (reset_dev is dev only);
+    the control file's 0 clears the knob's mark."""
+    s = f.wait(lambda s: True, "first state")
+    want = ("This stagenet chain was made by an earlier version of the app. The app does not delete stagenet "
+            "chains, which hold keys and may hold coins; see the README, 'A stagenet chain from an earlier version'.")
+    expect(s["lez"]["setup"]["phase"] == "older_version" and s["lez"]["setup"]["detail"] == want, s["lez"]["setup"])
+    since = f.count()
+    f.ok("start")
+    s = f.wait(lambda s: s["stack"]["phase"] == "running", "running", since=since)
+    expect(s["lez"]["sequencer"] == "down" and s["lez"]["setup"]["phase"] == "older_version", "lez %s" % s["lez"])
+    stop_stack(f)
+    expect(f.refused("reset_dev"), "reset_dev in stagenet")
+    since = f.count()
+    f.set_control({"XMR_FAKE_LEZ_OLD_CHAIN": "0"})
+    s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "not_started", "cleared", since=since)
+    return "stagenet older_version message; reset_dev refused; 0 clears it"
+
+
+def sc_sequencer_reasons(f):
+    """D18: each XMR_FAKE_SEQUENCER_REASON value, with its sequencer state;
+    the fake's own reasons (never_started, unreadable, null)."""
+    mod = fake_constants()
+    s = f.wait(lambda s: True, "first state")
+    expect(s["lez"]["sequencer_reason"] == "never_started", "before the start %s" % s["lez"]["sequencer_reason"])
+    start_dev(f)
+    expect(f.latest()["lez"]["sequencer_reason"] is None, "reason while ok")
+    out = []
+    for reason in mod.IDENTITY_REASONS + mod.NOT_STARTED_REASONS:
+        since = f.count()
+        f.set_control({"XMR_FAKE_SEQUENCER_REASON": reason})
+        want = "unknown" if reason in mod.IDENTITY_REASONS else "down"
+        s = f.wait(lambda s: s["lez"]["sequencer_reason"] == reason, reason, timeout=1.0, since=since)
+        expect(s["lez"]["sequencer"] == want and not s["lez"]["ready"] and s["lez"]["started_here"] is False,
+               "%s: %s" % (reason, {k: s["lez"][k] for k in ("sequencer", "ready", "started_here")}))
+        out.append("%s/%s" % (reason, want))
+    since = f.count()
+    f.set_control({"XMR_FAKE_SEQUENCER_REASON": "none"})
+    f.wait(lambda s: s["lez"]["sequencer"] == "ok" and s["lez"]["sequencer_reason"] is None and s["lez"]["ready"],
+           "back to ok", timeout=1.0, since=since)
+    since = f.count()
+    f.set_control({"XMR_FAKE_SEQUENCER_REASON": "none", "XMR_FAKE_LEZ": "unknown"})
+    f.wait(lambda s: s["lez"]["sequencer"] == "unknown" and s["lez"]["sequencer_reason"] == "unreadable",
+           "XMR_FAKE_LEZ=unknown reads unreadable", timeout=1.0, since=since)
+    return "; ".join(out) + "; none -> ok/null; XMR_FAKE_LEZ=unknown -> unreadable"
+
+
+def sc_causes_texts(f):
+    """6.3: the three forms of lez_setup.rs Causes::text in the failed
+    step's detail (and the same templates as the Rust source, in a checkout)."""
+    mod = fake_constants()
+    start_dev(f)
+    last = "xmr-lez-admin deploy exited 2, refused_locally CountMismatch: the deployment lists 2 programs and the chain holds 1"
+    first = "xmr-lez-admin deploy exited 1, unknown (sequencer down): no pid"
+    cases = [("setup_failed", "cause: " + last),
+             ("setup_failed:3", "cause, the same in each of 3 attempts: " + last),
+             ("setup_failed:2:differ", "first cause: %s; last cause, attempt 2: %s" % (first, last))]
+    for value, clause in cases:
+        since = f.count()
+        f.set_control({"XMR_FAKE_LEZ": value})
+        s = f.wait(lambda s: s["lez"]["setup"]["phase"] == "failed" and LEZ_DETAIL_CAUSE.match(s["lez"]["setup"]["detail"])
+                   and LEZ_DETAIL_CAUSE.match(s["lez"]["setup"]["detail"]).group(1) == clause,
+                   "XMR_FAKE_LEZ=%s" % value, timeout=1.0, since=since)
+        expect(s["lez"]["setup"]["code_name"] == "CountMismatch", "code %s" % s["lez"]["setup"])
+        since = f.count()
+        f.set_control({"XMR_FAKE_LEZ": "ok"})
+        f.wait(lambda s: s["lez"]["ready"], "ok after %s" % value, timeout=1.0, since=since)
+    rs_path = os.path.join(REPO, "crates", "xmr-pilot", "src", "lez_setup.rs")
+    if not os.path.isfile(rs_path):
+        return "3 forms; Rust templates skipped (not a checkout)"
+    with open(rs_path) as fh:
+        rs = fh.read()
+    templates = re.findall(r'format!\("((?:first )?cause[^"]*)"', rs)
+    want = ["cause: {}", "cause, the same in each of {} attempts: {}", "first cause: {}; last cause, attempt {}: {}"]
+    expect(all(t in templates for t in want), "lez_setup.rs Causes::text templates: %s" % templates)
+    expect(mod.causes_text("A", "B", 1) == "cause: B" and mod.causes_text("B", "B", 4) ==
+           "cause, the same in each of 4 attempts: B" and mod.causes_text("A", "B", 2) ==
+           "first cause: A; last cause, attempt 2: B", "causes_text")
+    return "3 forms in the detail; templates equal lez_setup.rs Causes::text"
+
+
+def sc_old_agreement_record(f):
+    """D3: an agreement saved without observers_in (0.2.0 data) means all
+    five: every running observer counts it as open and is asked to sign."""
+    start_dev(f)
+    aid, since = create(f, "0.2")
+    f.wait_agreement(aid, lambda a: a["stage"] == "bootstrapped", "bootstrapped", since=since)
+    f.shutdown()
+    path = os.path.join(f.data, "dev", "pilot-state.json")
+    with open(path) as fh:
+        saved = json.load(fh)
+    expect(saved["agreements"][0].get("_observers_in") == [0, 1, 2, 3, 4], "saved %s" % saved["agreements"][0].keys())
+    del saved["agreements"][0]["_observers_in"]
+    with open(path, "w") as fh:
+        json.dump(saved, fh)
+    f.start()
+    s = start_dev(f)
+    expect([o["open"] for o in s["stack"]["observers"]] == [1] * 5, "open %s" % [o["open"] for o in s["stack"]["observers"]])
+    since = f.count()
+    f.ok("pay", agreement_id=aid)
+    a = f.wait_agreement(aid, lambda a: a["stage"] == "attested", "attested", since=since)
+    expect(a["package"]["observers"] == ["observer-1", "observer-2", "observer-3"], "package %s" % a["package"])
+    return "a record without observers_in: all five open, attested by 1-3"
+
+
 SCENARIOS = [
     ("other commands and reset_dev", sc_other_commands, {}),
     ("children exit with a killed fake", sc_child_outlives_nothing, {}),
@@ -1238,6 +1649,7 @@ SCENARIOS = [
     ("amount 0.88", sc_880, {}),
     ("amount 0.89", sc_890, {}),
     ("amount 0.606", sc_606, {}),
+    ("amount 0.607", sc_607, {}),
     ("XMR_FAKE_PAUSE_FAIL through the control file", sc_pause_fail, {}),
     ("gate at execution: a pause after lez_consume", sc_gate_at_execution, {"XMR_FAKE_TICK": "0.4"}),
     ("pay only at bootstrapped", sc_pay_only_bootstrapped, {}),
@@ -1253,7 +1665,7 @@ SCENARIOS = [
                                                 "XMR_FAKE_FUNDER_ATOMIC": "5000000000000"}),
     # Round 3 (U02).
     ("XMR_FAKE_NODE_PIN: mismatch, accept_node_pin, start again; lez.admin; image ids", sc_node_pin,
-     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "monerodevs-1", "__args__": "resources"}),
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "boldsuck", "__args__": "resources"}),
     ("a saved build-programs step reads as install-programs", sc_build_programs_alias, {}),
     # Repair R4-1-U02 (I03 B3, B1).
     ("a knob written just before a command is in force for it; command log", sc_knob_before_command,
@@ -1271,6 +1683,22 @@ SCENARIOS = [
      {"XMR_FAKE_TICK": "0.4"}),
     ("the control file's mode switch cuts the setup too; Start resumes it", sc_mode_switch_cuts_setup,
      {"XMR_FAKE_TICK": "0.4", "XMR_FAKE_MODE": "dev"}),
+    # 0.2.1 (F1, design 1.8, 3.6, 5.2-5.3, 6.3).
+    ("D1/D2 over the 32 pass/wait subsets", sc_rules_d1_d2, {}),
+    ("XMR_FAKE_NODE_PIN=monerodevs-2 runs with 3; agreements with the three", sc_pin_runs_with_three,
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "monerodevs-2"}),
+    ("XMR_FAKE_NODE_PIN=monerodevs-1,monerodevs-2 stops (1 of 5); both answers", sc_pin_two_stop,
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "monerodevs-1,monerodevs-2"}),
+    ("XMR_FAKE_NODE_PIN=monerodevs-2,kernal: accept while running, Join, coordinator fallback",
+     sc_pin_two_accept_while_running, {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_NODE_PIN": "monerodevs-2,kernal"}),
+    ("XMR_FAKE_OBSERVER_BUSY=4 from the environment", sc_observer_busy_env, {"XMR_FAKE_OBSERVER_BUSY": "4"}),
+    ("XMR_FAKE_OBSERVER_BUSY while attesting; as of", sc_observer_busy_attest, {}),
+    ("XMR_FAKE_LEZ_OLD_CHAIN=1 dev; Start dev over", sc_older_chain_dev, {"XMR_FAKE_LEZ_OLD_CHAIN": "1"}),
+    ("XMR_FAKE_LEZ_OLD_CHAIN=1 stagenet", sc_older_chain_stagenet,
+     {"XMR_FAKE_MODE": "stagenet", "XMR_FAKE_LEZ_OLD_CHAIN": "1"}),
+    ("XMR_FAKE_SEQUENCER_REASON, each reason", sc_sequencer_reasons, {}),
+    ("LEZ failure texts: the three (cause: ...) forms", sc_causes_texts, {}),
+    ("a 0.2.0 agreement record (no observers_in) means all five", sc_old_agreement_record, {}),
 ] + [("XMR_FAKE_LEZ=%s from the environment" % v, make_env_knob_scenario(v), {"XMR_FAKE_LEZ": v})
      for v in ("ok", "down", "unknown", "setting_up", "setup_failed", "not_registered")]
 

@@ -93,7 +93,7 @@ xmr-lez-admin <command> --deployment NAME [--root DIR | --alpha DIR] …
   create-agreement --coordinator-data DIR --agreement HEX [--beneficiary ACCOUNT]
   block-agreement  --app-id ID --agreement HEX --reason TEXT
   show            [--app-id ID]
---root DIR: throwaway (under $TMPDIR), app-dev and app-stagenet (absolute, never under alpha/run) only.
+--root DIR: throwaway (under $TMPDIR, /tmp, /private/tmp or /private/var/folders), app-dev and app-stagenet (absolute, never under alpha/run) only.
 stagenet and dev take no --root: they live in <alpha>/run/lez and need --alpha DIR or $XMR_ALPHA_DIR (no default).
 Every command but init refuses a deployment without \"programs_abi\": \"v2\" (v1 deployments: the frozen v1 tools).";
 
@@ -380,5 +380,28 @@ mod tests {
             assert!(USAGE.contains(name), "{name} is not in the usage");
         }
         assert!(matches!(dispatch(&args(&["nonsense"])), Err(Fail::Usage(_))));
+    }
+
+    /// 0.2.1 design 6.3: the usage names every temporary folder a throwaway
+    /// root may lie in, as `layout::temp_roots` accepts and README:32 lists.
+    #[test]
+    fn usage_names_the_throwaway_roots() {
+        let line = USAGE.lines().find(|l| l.starts_with("--root DIR:")).expect("a --root line");
+        assert_eq!(
+            line,
+            "--root DIR: throwaway (under $TMPDIR, /tmp, /private/tmp or /private/var/folders), app-dev and app-stagenet (absolute, never under alpha/run) only."
+        );
+        let readme = include_str!("../README.md");
+        let bullet = readme.lines().find(|l| l.starts_with("- Kind `throwaway`:")).expect("README's throwaway bullet");
+        assert!(bullet.contains("`$TMPDIR`"), "{bullet}");
+        // The folders layout accepts besides $TMPDIR (temp_dir()) are these
+        // three, and both texts name each.
+        let fixed = ["/tmp", "/private/tmp", "/private/var/folders"];
+        let roots = layout::temp_roots();
+        assert!(roots.ends_with(&fixed.map(std::path::PathBuf::from)), "{roots:?}");
+        for t in fixed {
+            assert!(line.contains(&format!(" {t}")), "{t} is not in the usage");
+            assert!(bullet.contains(&format!("`{t}`")), "{t} is not in README's throwaway bullet");
+        }
     }
 }

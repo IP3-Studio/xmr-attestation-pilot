@@ -1,11 +1,13 @@
 //! `<data>/coordinator.json`: the coordinator's daemon and wallet, the
-//! deployment's agreement defaults and observer set, and where to reach
-//! each observer.
+//! deployment's agreement defaults and observer set, where to reach each
+//! observer, and how long one request to one observer may take.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use xmr_attest_protocol::{Network, Registry, MAINNET_GENESIS, STAGENET_GENESIS};
-use xmr_pilot_json::{https_host_port, parse_daemon, parse_registry, DaemonEndpoint};
+use xmr_monero::tls::{DaemonTls, Roots};
+use xmr_pilot_json::{https_host_port, parse_daemon_tls, parse_registry, Daemon, EndpointTls};
 use xmr_pilot_json::strict_json::{self, object};
 
 #[derive(Debug, Clone)]
@@ -34,7 +36,9 @@ pub fn api_port(url: &str) -> Option<u16> {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub network: Network,
-    pub daemon: DaemonEndpoint,
+    /// Loopback, pin mode, or (0.2.1, design 2.3 D6) CA mode with
+    /// `"tls_roots"`.
+    pub daemon: Daemon,
     pub wallet_rpc_binary: PathBuf,
     pub wallet_rpc_port: u16,
     pub app_id: String,
@@ -48,10 +52,22 @@ pub struct Config {
     /// `xmr-lez-admin create-agreement` writes. Optional key, default false:
     /// phase C's configurations leave it out and behave as before.
     pub lez_agreement_required: bool,
+    /// How long one request to one observer may take (0.2.1, design 3.3
+    /// D12): `"observer_timeout_seconds"`, optional, a u64 decimal string
+    /// of 1 to [`MAX_OBSERVER_TIMEOUT_SECONDS`]; [`DEFAULT_OBSERVER_TIMEOUT_SECONDS`]
+    /// when absent. The pilot writes 120 on stagenet and 60 in dev.
+    pub observer_timeout: Duration,
 }
 
-/// The one optional key of `coordinator.json`.
+/// The optional keys of `coordinator.json`.
 const LEZ_AGREEMENT_REQUIRED: &str = "lez_agreement_required";
+const OBSERVER_TIMEOUT_SECONDS: &str = "observer_timeout_seconds";
+const OPTIONAL: [&str; 2] = [LEZ_AGREEMENT_REQUIRED, OBSERVER_TIMEOUT_SECONDS];
+
+/// 0.2.0's agent waited up to 900 s; 0.2.1 asks in parallel (D11), so a
+/// shorter limit costs nothing once t observers have answered (D12).
+pub const DEFAULT_OBSERVER_TIMEOUT_SECONDS: u64 = 120;
+pub const MAX_OBSERVER_TIMEOUT_SECONDS: u64 = 3600;
 
 const KEYS: [&str; 9] = [
     "network",
@@ -68,20 +84,27 @@ const KEYS: [&str; 9] = [
 impl Config {
     pub fn parse(bytes: &[u8]) -> Result<Config, String> {
         let v = strict_json::parse(bytes)?;
-        // Exactly KEYS, plus the optional key when it is present.
-        let has_lez_option = v.get(LEZ_AGREEMENT_REQUIRED).is_some();
+        // Exactly KEYS, plus each optional key that is present.
+        let has = |k: &str| v.get(k).is_some();
         let mut keys = KEYS.to_vec();
-        if has_lez_option {
-            keys.push(LEZ_AGREEMENT_REQUIRED);
-        }
+        keys.extend(OPTIONAL.into_iter().filter(|k| has(k)));
         let o = object(&v, &keys, "config")?;
-        let lez_agreement_required = if has_lez_option { o.bool(LEZ_AGREEMENT_REQUIRED)? } else { false };
+        let lez_agreement_required = if has(LEZ_AGREEMENT_REQUIRED) { o.bool(LEZ_AGREEMENT_REQUIRED)? } else { false };
+        let observer_timeout_seconds = if has(OBSERVER_TIMEOUT_SECONDS) {
+            let s = o.dec_u64(OBSERVER_TIMEOUT_SECONDS)?;
+            if !(1..=MAX_OBSERVER_TIMEOUT_SECONDS).contains(&s) {
+                return Err(format!("config.{OBSERVER_TIMEOUT_SECONDS}: expected 1 to {MAX_OBSERVER_TIMEOUT_SECONDS} seconds"));
+            }
+            s
+        } else {
+            DEFAULT_OBSERVER_TIMEOUT_SECONDS
+        };
         let network = match o.str("network")? {
             "stagenet" => Network::Stagenet,
             "regtest" => Network::Regtest,
             other => return Err(format!("config.network: {other:?} is not supported by the alpha")),
         };
-        let daemon = parse_daemon(o.value("daemon"), "config.daemon")?;
+        let daemon = parse_daemon_tls(o.value("daemon"), "config.daemon")?;
         let registry = parse_registry(o.value("deployment"), "config.deployment")?;
         let mut observers: Vec<Endpoint> = Vec::new();
         for item in o.array("observers")? {
@@ -127,7 +150,14 @@ impl Config {
             registry,
             observers,
             lez_agreement_required,
+            observer_timeout: Duration::from_secs(observer_timeout_seconds),
         })
+    }
+
+    /// The daemon's TLS check for xmr-monero: `None` for loopback, the pin,
+    /// or the compiled-in root set and the URL's host (CA mode).
+    pub fn daemon_tls(&self) -> Result<Option<DaemonTls>, String> {
+        daemon_tls(&self.daemon)
     }
 
     pub fn chain_id(&self) -> [u8; 32] {
@@ -143,6 +173,18 @@ impl Config {
             _ => "fakechain",
         }
     }
+}
+
+/// [`Config::daemon_tls`] (C2a's conversion: no shared crate can hold it).
+pub fn daemon_tls(d: &Daemon) -> Result<Option<DaemonTls>, String> {
+    Ok(match d.tls {
+        None => None,
+        Some(EndpointTls::Pin(pin)) => Some(DaemonTls::Pin(pin)),
+        Some(EndpointTls::Roots(r)) => Some(DaemonTls::Ca {
+            roots: Roots::from_name(r.name()).ok_or_else(|| format!("config.daemon.tls_roots: {:?} is not compiled into this program", r.name()))?,
+            host: d.host().to_string(),
+        }),
+    })
 }
 
 #[cfg(test)]
@@ -240,6 +282,89 @@ mod tests {
         let mut unpinned = ep(1);
         unpinned.as_object_mut().unwrap().remove("tls_fingerprint");
         assert!(config(json!([unpinned])).unwrap_err().contains("missing key \"tls_fingerprint\""));
+    }
+
+    #[test]
+    fn observer_timeout_seconds_option() {
+        // Absent (every 0.2.0 configuration): 120 s.
+        assert_eq!(config(json!([ep(1)])).expect("absent").observer_timeout, Duration::from_secs(120));
+        for (value, secs) in [("60", 60), ("120", 120), ("1", 1), ("3600", 3600)] {
+            let mut v = config_json(json!([ep(1)]));
+            v["observer_timeout_seconds"] = json!(value);
+            assert_eq!(Config::parse(v.to_string().as_bytes()).expect(value).observer_timeout, Duration::from_secs(secs));
+        }
+        // A u64 decimal string only, as every seconds value in the configs.
+        for bad in [json!(60), json!("060"), json!("-1"), json!(""), json!("1e2"), json!(null), json!(true)] {
+            let mut v = config_json(json!([ep(1)]));
+            v["observer_timeout_seconds"] = bad.clone();
+            let err = Config::parse(v.to_string().as_bytes()).unwrap_err();
+            assert!(err.contains("config.observer_timeout_seconds: expected"), "{bad}: {err}");
+        }
+        for bad in ["0", "3601", "18446744073709551615"] {
+            let mut v = config_json(json!([ep(1)]));
+            v["observer_timeout_seconds"] = json!(bad);
+            let err = Config::parse(v.to_string().as_bytes()).unwrap_err();
+            assert!(err.contains("expected 1 to 3600 seconds"), "{bad}: {err}");
+        }
+        // With the other option too; a misspelling and a duplicate are refused.
+        let mut v = config_json(json!([ep(1)]));
+        v["observer_timeout_seconds"] = json!("60");
+        v["lez_agreement_required"] = json!(true);
+        let c = Config::parse(v.to_string().as_bytes()).expect("both options");
+        assert!(c.lez_agreement_required && c.observer_timeout == Duration::from_secs(60));
+        let mut v = config_json(json!([ep(1)]));
+        v["observer_timeout_second"] = json!("60");
+        assert!(Config::parse(v.to_string().as_bytes()).unwrap_err().contains("unknown key \"observer_timeout_second\""));
+        let dup = config_json(json!([ep(1)]))
+            .to_string()
+            .replacen('{', r#"{"observer_timeout_seconds":"60","observer_timeout_seconds":"120","#, 1);
+        assert!(Config::parse(dup.as_bytes()).unwrap_err().contains("duplicate key"));
+    }
+
+    #[test]
+    fn daemon_in_each_mode() {
+        let parse = |daemon: serde_json::Value| {
+            let mut v = config_json(json!([ep(1)]));
+            v["daemon"] = daemon;
+            Config::parse(v.to_string().as_bytes())
+        };
+        let c = parse(json!({"url": "http://127.0.0.1:18081", "tls_fingerprint": ""})).expect("loopback");
+        assert!(c.daemon.is_loopback());
+        assert_eq!(c.daemon_tls(), Ok(None));
+        let c = parse(json!({"url": "https://node.example:38081", "tls_fingerprint": "ab".repeat(32)})).expect("pin");
+        assert!(!c.daemon.is_loopback());
+        assert_eq!(c.daemon_tls(), Ok(Some(DaemonTls::Pin([0xab; 32]))));
+        for (name, roots) in [("kernal", Roots::Kernal), ("boldsuck", Roots::Boldsuck)] {
+            let c = parse(json!({"url": "https://stagenet.xmr.kernal.eu:38089", "tls_fingerprint": "", "tls_roots": name})).expect(name);
+            // CA mode has no pin, and is still not loopback (the wallet RPC
+            // must use TLS and not trust the node).
+            assert!(!c.daemon.is_loopback() && c.daemon.tls_pin().is_none());
+            assert_eq!(c.daemon_tls(), Ok(Some(DaemonTls::Ca { roots, host: "stagenet.xmr.kernal.eu".into() })));
+            assert_eq!(c.daemon.host_port(), "stagenet.xmr.kernal.eu:38089");
+        }
+        for bad in [
+            json!({"url": "https://a.example:1", "tls_fingerprint": "ab".repeat(32), "tls_roots": "kernal"}),
+            json!({"url": "http://127.0.0.1:1", "tls_fingerprint": "", "tls_roots": "kernal"}),
+            json!({"url": "https://a.example:1", "tls_fingerprint": "", "tls_roots": "mozilla"}),
+            json!({"url": "https://a.example:1", "tls_fingerprint": ""}),
+            json!({"url": "http://node.example:1", "tls_fingerprint": ""}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// Every root set the endpoint JSON can name is compiled into
+    /// xmr-monero under the same name (C2a's suggestion).
+    #[test]
+    fn every_tls_roots_name_maps_to_a_compiled_in_set() {
+        for r in xmr_pilot_json::TlsRoots::ALL {
+            let d = Daemon { url: "https://h.example:1".into(), tls: Some(EndpointTls::Roots(r)) };
+            match daemon_tls(&d) {
+                Ok(Some(DaemonTls::Ca { roots, host })) => assert_eq!((roots.name(), host.as_str()), (r.name(), "h.example")),
+                other => panic!("{}: {other:?}", r.name()),
+            }
+        }
+        assert_eq!(Roots::ALL.len(), xmr_pilot_json::TlsRoots::ALL.len());
     }
 
     #[test]

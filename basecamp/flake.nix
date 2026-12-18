@@ -54,29 +54,46 @@
         # The fake's "#!/usr/bin/env python3" is fine with the nix sandbox off
         # (this Mac's setting); patched, it also runs with the sandbox on. Only
         # the build's own copy of the source is changed.
+        #
+        # The same `nix build --rebuild` must give the same $out. On macOS the
+        # build folder differs in every build (/nix/var/nix/builds/nix-<pid>-<random>),
+        # and the test programs carried it in three ways:
+        # - QTest's __FILE__: the prefix map in preConfigure;
+        # - Qt's QT_TESTCASE_BUILDDIR (QTEST_MAIN; only QFINDTESTDATA, which
+        #   the tests do not use, reads it): QT_SKIP_DEFAULT_TESTCASE_DIRS;
+        # - test_pilot_bridge's default fake path, a -D string no prefix map
+        #   reaches: the build's copy of native-tests/CMakeLists.txt gets the
+        #   same /build name. XMR_TEST_FAKE_PILOT (checkPhase, and every rerun
+        #   from $out) wins anyway.
         postPatch = ''
           patchShebangs fake-pilot/xmr-pilot-fake
+          substituteInPlace native-tests/CMakeLists.txt \
+            --replace-fail 'set(FAKE_PILOT ''${CMAKE_CURRENT_SOURCE_DIR}/../fake-pilot/xmr-pilot-fake)' \
+                           "set(FAKE_PILOT /build/$sourceRoot/fake-pilot/xmr-pilot-fake)"
+        '';
+        cmakeFlags = [ "-DQT_SKIP_DEFAULT_TESTCASE_DIRS=ON" ];
+        preConfigure = ''
+          export CXXFLAGS="''${CXXFLAGS-} -ffile-prefix-map=$NIX_BUILD_TOP=/build"
+        '' + lib.optionalString pkgs.stdenv.hostPlatform.isDarwin ''
+          export LDFLAGS="''${LDFLAGS-} -Wl,-oso_prefix,$NIX_BUILD_TOP/"
         '';
         doCheck = true;
         # pilot_protocol (pure) and pilot_bridge (against the fake pilot,
-        # spec section 8), then the fake pilot's own test. Every output line
-        # is kept in $out.
+        # spec section 8), then the fake pilot's own test. Their output goes to
+        # the build log (`nix log .#backend-tests`), not $out: it carries
+        # timings and temporary folder names.
         checkPhase = ''
           runHook preCheck
-          # A failing ctest or fake-pilot test fails the build despite the tee.
-          set -o pipefail
           export HOME="$TMPDIR/home"
           mkdir -p "$HOME"
           export XMR_TEST_FAKE_PILOT="$PWD/../fake-pilot/xmr-pilot-fake"
-          ctest --output-on-failure -V 2>&1 | tee ctest.log
-          python3 -I ../fake-pilot/test_fake_pilot.py 2>&1 | tee test_fake_pilot.log
+          ctest --output-on-failure -V
+          python3 -I ../fake-pilot/test_fake_pilot.py
           runHook postCheck
         '';
+        # Only the test programs, to rerun them outside nix (repeat runs):
+        # XMR_TEST_FAKE_PILOT=<alpha>/basecamp/fake-pilot/xmr-pilot-fake.
         installPhase = ''
-          mkdir -p $out
-          cp Testing/Temporary/LastTest.log ctest.log test_fake_pilot.log $out/
-          # The test programs too, to rerun them outside nix (repeat runs):
-          # XMR_TEST_FAKE_PILOT=<alpha>/basecamp/fake-pilot/xmr-pilot-fake.
           mkdir -p $out/bin
           cp test_pilot_protocol test_pilot_bridge $out/bin/
         '';

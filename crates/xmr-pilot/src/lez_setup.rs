@@ -137,7 +137,8 @@ impl SetupProgress {
     /// Records one failed attempt of `step` (R5-D2): diagged at once, the
     /// first cause kept while the same step keeps failing, the last replaced.
     fn note_failure(&mut self, mode: Mode, step: SetupStep, cause: &str) {
-        crate::diag!("LEZ setup: the {} {} attempt failed: {cause}", mode.name(), command_of(step));
+        let line = attempt_line(mode, step, cause);
+        let _ = std::io::Write::write_all(&mut std::io::stderr().lock(), line.as_bytes());
         match &mut self.causes {
             Some(c) if c.step == step => {
                 c.last = cause.to_owned();
@@ -190,6 +191,17 @@ impl SetupProgress {
             causes,
         })
     }
+}
+
+/// The per-attempt diag line, `LEZ setup: the <mode> <command> attempt
+/// failed: <cause>`: scrubbed, one line, capped at
+/// [`crate::util::LONG_DIAG_CHARS`] rather than 240, so the whole cause
+/// reaches the log (0.2.1 design 6.3; phase G D06 open problem 3).
+pub fn attempt_line(mode: Mode, step: SetupStep, cause: &str) -> String {
+    crate::util::diag_line_capped(
+        &format!("LEZ setup: the {} {} attempt failed: {cause}", mode.name(), command_of(step)),
+        crate::util::LONG_DIAG_CHARS,
+    )
 }
 
 // ----- the cause of a failure (R5-D2) ------------------------------------------------------
@@ -499,6 +511,160 @@ pub fn file_readback(dep_dir: &Path, secrets: &Path) -> (InitState, bool, bool) 
     let built = progs.iter().all(|p| p["image_id"].as_str().is_some_and(|s| s.len() == 64) && p["bin_sha256"].is_string());
     let deployed = progs.iter().all(|p| p["header_readback"].is_object());
     (init, built, deployed)
+}
+
+// ----- a chain this version cannot use (0.2.1 design D17) --------------------------------
+
+/// `deployment.json`'s key, and the value 0.2.0's `init` writes
+/// (`xmr-lez-admin/src/main.rs:39-40`, `setup.rs:304-305`). The pre-release
+/// alpha wrote none.
+pub const PROGRAMS_ABI_KEY: &str = "programs_abi";
+pub const PROGRAMS_ABI: &str = "v2";
+
+/// Whether this version can use a mode's LEZ chain (0.2.1 design D17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compat {
+    /// Nothing says the chain is older (also: no chain yet). The existing
+    /// checks still apply: `check_binaries` at each sequencer start.
+    Usable,
+    /// A chain made by an earlier version: start nothing on the LEZ side
+    /// and run no setup.
+    Older(OlderWhy),
+}
+
+/// Which rule of D17 found the chain older.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OlderWhy {
+    /// Rule 1: `deployment.json` has no `programs_abi: "v2"`.
+    NoProgramsAbi,
+    /// Rule 2: its `bin_dir` is not the deployment's own `<root>/bin`.
+    BinDirElsewhere,
+    /// Rule 4: the store's raw progress names `build-programs`.
+    OldStepNames,
+}
+
+impl OlderWhy {
+    /// A diag clause (no path, no value from the file).
+    pub fn text(self) -> &'static str {
+        match self {
+            OlderWhy::NoProgramsAbi => "its deployment.json has no programs_abi v2",
+            OlderWhy::BinDirElsewhere => "its bin_dir is not the deployment's own bin folder",
+            OlderWhy::OldStepNames => "its setup record names build-programs",
+        }
+    }
+}
+
+/// D17: whether the chain at `dep_dir` (`<data>/<mode>/lez/<mode>`) is one
+/// this version cannot use, checked before either branch of the sequencer
+/// start. Older when any of these holds:
+///
+/// 1. `deployment.json` exists without `programs_abi: "v2"`;
+/// 2. its `bin_dir` is not the deployment's own `<data>/<mode>/lez/bin`
+///    (`init --copy-binaries`, D12 of 0.2.0), compared as the same folder by
+///    device and inode, by canonical paths when one of them does not exist
+///    (R1-L8: a link to the right folder is the right folder);
+/// 4. `deployment.json` exists and `raw_progress`, the store's `lez_setup`
+///    record for the mode as stored (before [`SetupProgress::from_json`]
+///    reads `build-programs` as `install-programs`), names `build-programs`
+///    in `done`, `failed` or `causes`. A 0.2.0 save rewrote the name, so
+///    rules 1 and 2 catch such chains. With no `deployment.json` there is no
+///    chain to call older (VR V4): a stale record is dropped at the start
+///    instead ([`forget_progress_without_chain`]).
+///
+/// Rule 3 (a builds list) is not built (D16). A `deployment.json` that
+/// cannot be read or parsed is left to the existing paths (an incomplete
+/// `init`), and so are binaries that differ from their record
+/// (`check_binaries`, reason `binaries_changed`). `secrets` is the
+/// deployment's `secrets/<mode>` folder; no rule reads it (kept for the
+/// shared interface, `LEZ_BUILDS`).
+pub fn chain_compat(dep_dir: &Path, secrets: &Path, raw_progress: &Value) -> Compat {
+    let _ = secrets;
+    if let Some(v) = fs::read_to_string(dep_dir.join("deployment.json")).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
+        if v[PROGRAMS_ABI_KEY].as_str() != Some(PROGRAMS_ABI) {
+            return Compat::Older(OlderWhy::NoProgramsAbi);
+        }
+        let own = dep_dir.parent().map(|root| root.join("bin"));
+        let named = v["bin_dir"].as_str().filter(|b| !b.is_empty()).map(PathBuf::from).filter(|b| b.is_absolute());
+        match (named, own) {
+            (Some(named), Some(own)) if same_folder(&named, &own) => {}
+            _ => return Compat::Older(OlderWhy::BinDirElsewhere),
+        }
+    }
+    if dep_dir.join("deployment.json").exists() && raw_names_old_steps(raw_progress) {
+        return Compat::Older(OlderWhy::OldStepNames);
+    }
+    Compat::Usable
+}
+
+/// VR V4 (0.2.1): with no chain at all ([`InitState::Absent`]), a stored
+/// setup record with steps done belongs to a chain that is gone. Its steps
+/// must not count (`holds` trusts the record for `consumer-unpause` and
+/// `show`), so the setup starts from a clean record. A record with nothing
+/// done (an `init` that failed before it made anything) is kept, with its
+/// one `init` retry. Returns whether a record was dropped.
+pub fn forget_progress_without_chain(store: &dyn SetupStore, mode: Mode, init: InitState) -> Result<bool, String> {
+    if init != InitState::Absent {
+        return Ok(false);
+    }
+    if store.setup_progress(mode)?.done.is_empty() {
+        return Ok(false);
+    }
+    store.save_setup_progress(mode, &SetupProgress::default())?;
+    Ok(true)
+}
+
+/// Rule 4: the raw `lez_setup` record names step 2's pre-0.2.0 name.
+fn raw_names_old_steps(raw: &Value) -> bool {
+    let old = crate::state::OLD_INSTALL_PROGRAMS;
+    raw["done"].as_array().is_some_and(|d| d.iter().any(|s| s.as_str() == Some(old)))
+        || raw["failed"]["step"].as_str() == Some(old)
+        || raw["causes"]["step"].as_str() == Some(old)
+}
+
+/// Whether `a` and `b` are the same folder: by device and inode when both
+/// exist, else by their canonical forms (the longest existing ancestor
+/// resolved, the rest appended).
+fn same_folder(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
+        (Err(_), Err(_)) => canonical_lenient(a) == canonical_lenient(b),
+    }
+}
+
+/// `p` with its longest existing ancestor canonicalized and the rest kept;
+/// `.` and `..` in the rest are resolved by name.
+fn canonical_lenient(p: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut base = p.to_path_buf();
+    let resolved = loop {
+        if let Ok(c) = fs::canonicalize(&base) {
+            break c;
+        }
+        match (base.file_name().map(|n| n.to_owned()), base.parent().map(Path::to_path_buf)) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                base = parent;
+            }
+            _ => break base,
+        }
+    };
+    let mut out = resolved;
+    for part in rest.iter().rev() {
+        out.push(part);
+    }
+    let mut clean = PathBuf::new();
+    for c in out.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            c => clean.push(c),
+        }
+    }
+    clean
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -2669,5 +2835,313 @@ exit 1
         assert_eq!(next, PauseNext::Applied);
         assert_eq!(f.cmds(), ["consumer-pause", "consumer-pause"]);
         assert!(f.argv()[0].ends_with("--reason SUSPECT_REORG abcdef0123456789"));
+    }
+}
+
+/// Test helpers for D17 (P6a), shared with the engine's tests (P6b).
+#[cfg(test)]
+pub mod test_support {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use serde_json::{json, Value};
+
+    /// `crates/xmr-pilot/tests/fixtures/old-dev-chain`.
+    pub fn old_dev_chain_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/old-dev-chain")
+    }
+
+    fn copy_tree(from: &Path, to: &Path, data: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&src, &dst, data);
+            } else {
+                let text = fs::read_to_string(&src).unwrap().replace("@DATA@", &data.display().to_string());
+                fs::write(&dst, text).unwrap();
+            }
+        }
+    }
+
+    /// Copies the fixture's `dev/` into `<data>/dev`, `@DATA@` replaced by
+    /// `data`: `<data>/dev/lez/dev/deployment.json` and
+    /// `<data>/dev/pilot-state.json`. Returns `<data>/dev`.
+    pub fn install_old_dev_chain(data: &Path) -> PathBuf {
+        copy_tree(&old_dev_chain_fixture().join("dev"), &data.join("dev"), data);
+        data.join("dev")
+    }
+
+    /// A chain as 0.2.0's `init --copy-binaries` leaves it, in
+    /// `<mode_dir>/lez`: `programs_abi` v2, `bin_dir` its own `lez/bin`
+    /// (canonical, with both binaries), `init.complete`. Returns the
+    /// deployment's folder `<mode_dir>/lez/<mode>`.
+    pub fn make_020_chain(mode_dir: &Path, mode: &str) -> PathBuf {
+        let root = mode_dir.join("lez");
+        let (dep, bin) = (root.join(mode), root.join("bin"));
+        fs::create_dir_all(&dep).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("secrets").join(mode).join("sequencer")).unwrap();
+        for b in ["sequencer_service", "wallet"] {
+            fs::write(bin.join(b), b).unwrap();
+        }
+        let bin = fs::canonicalize(&bin).unwrap();
+        let d = json!({
+            "format": "xmr-lez-deployment/v1-alpha", "name": mode, "kind": mode, "port": 18740,
+            "policy": "development", "app_id": "xmr-attestation-pilot-alpha", "lez_commit": "fixture", "block_interval": "2s",
+            "sequencer_home": root.join("secrets").join(mode).join("sequencer").display().to_string(),
+            "bin_dir": bin.display().to_string(),
+            "binaries_sha256": {"sequencer_service": "11".repeat(32), "wallet": "22".repeat(32)},
+            "admin": {"account_id": "a", "initial_key": "none"}, "relayer": {"account_id": "r", "initial_key": "none"},
+            "programs_abi": "v2", "lez_version": "fixture", "init": {"complete": true},
+        });
+        write_deployment(&dep, &d);
+        dep
+    }
+
+    pub fn read_deployment(dep: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(dep.join("deployment.json")).unwrap()).unwrap()
+    }
+
+    pub fn write_deployment(dep: &Path, d: &Value) {
+        fs::write(dep.join("deployment.json"), serde_json::to_string_pretty(d).unwrap()).unwrap();
+    }
+}
+
+/// D17 (`chain_compat`) and the per-attempt diag cap (design 6.3), P6a.
+#[cfg(test)]
+mod compat_tests {
+    use super::test_support::*;
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static N: AtomicU32 = AtomicU32::new(0);
+
+    fn scratch(label: &str) -> PathBuf {
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let dir = base.join(format!("xmr-p6a-{label}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn secrets_of(dep: &Path) -> PathBuf {
+        dep.parent().unwrap().join("secrets").join(dep.file_name().unwrap())
+    }
+
+    fn compat(dep: &Path, raw: &Value) -> Compat {
+        chain_compat(dep, &secrets_of(dep), raw)
+    }
+
+    /// 0.2.0's own progress record (the names it writes).
+    fn progress_020() -> Value {
+        let mut p = SetupProgress::default();
+        p.done = SetupStep::ALL.to_vec();
+        p.to_json()
+    }
+
+    #[test]
+    fn the_16_dec_fixture_is_older() {
+        let data = scratch("fixture");
+        let dev = install_old_dev_chain(&data);
+        let dep = dev.join("lez").join("dev");
+        let raw = read_json_file(&dev.join("pilot-state.json"))["lez_setup"].clone();
+        assert_eq!(compat(&dep, &raw), Compat::Older(OlderWhy::NoProgramsAbi));
+        // The fixture holds no key, and its placeholders were replaced.
+        let text = fs::read_to_string(dep.join("deployment.json")).unwrap();
+        assert!(!text.contains("@DATA@") && text.contains(&data.display().to_string()));
+        assert!(!dev.join("lez").join("secrets").exists() && !dev.join("wallets").exists());
+        // 0.2.0's loader reads the old name as install-programs: only the
+        // raw record shows it.
+        let p = SetupProgress::from_json(&raw).unwrap();
+        assert!(SetupStep::ALL.iter().all(|s| p.has(*s)));
+        assert!(!p.to_json().to_string().contains(crate::state::OLD_INSTALL_PROGRAMS));
+        // Each of its rules on its own: with programs_abi, rule 2; with its
+        // own bin_dir too, rule 4; with 0.2.0's record, usable.
+        let mut d = read_deployment(&dep);
+        d["programs_abi"] = json!("v2");
+        write_deployment(&dep, &d);
+        assert_eq!(compat(&dep, &raw), Compat::Older(OlderWhy::BinDirElsewhere));
+        let own = dev.join("lez").join("bin");
+        fs::create_dir_all(&own).unwrap();
+        d["bin_dir"] = json!(own.display().to_string());
+        write_deployment(&dep, &d);
+        assert_eq!(compat(&dep, &raw), Compat::Older(OlderWhy::OldStepNames));
+        assert_eq!(compat(&dep, &progress_020()), Compat::Usable);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    fn read_json_file(p: &Path) -> Value {
+        serde_json::from_str(&fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_020_chain_is_usable() {
+        for mode in ["dev", "stagenet"] {
+            let data = scratch("v020");
+            let dep = make_020_chain(&data.join(mode), mode);
+            assert_eq!(compat(&dep, &progress_020()), Compat::Usable, "{mode}");
+            assert_eq!(compat(&dep, &Value::Null), Compat::Usable, "{mode}");
+            // A setup that stopped at a step (0.2.0's names): still usable.
+            let mut p = SetupProgress::default();
+            p.done = vec![SetupStep::Init];
+            p.failed = Some((SetupStep::InstallPrograms, None));
+            p.causes = Some(Causes { step: SetupStep::InstallPrograms, first: "x".into(), last: "y".into(), attempts: 2 });
+            assert_eq!(compat(&dep, &p.to_json()), Compat::Usable, "{mode}");
+            fs::remove_dir_all(&data).unwrap();
+        }
+    }
+
+    #[test]
+    fn no_chain_or_an_unreadable_file_is_left_to_the_setup() {
+        let data = scratch("none");
+        let dep = data.join("dev").join("lez").join("dev");
+        assert_eq!(compat(&dep, &Value::Null), Compat::Usable);
+        assert_eq!(compat(&dep, &json!({})), Compat::Usable);
+        fs::create_dir_all(&dep).unwrap();
+        fs::write(dep.join("deployment.json"), "{ half").unwrap();
+        assert_eq!(compat(&dep, &progress_020()), Compat::Usable);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Rule 1: no `programs_abi: "v2"`.
+    #[test]
+    fn rule_1_programs_abi() {
+        let data = scratch("rule1");
+        let dep = make_020_chain(&data.join("dev"), "dev");
+        let good = read_deployment(&dep);
+        for abi in [Value::Null, json!("v1"), json!(""), json!(2), json!("V2")] {
+            let mut d = good.clone();
+            if abi.is_null() {
+                d.as_object_mut().unwrap().remove("programs_abi");
+            } else {
+                d["programs_abi"] = abi.clone();
+            }
+            write_deployment(&dep, &d);
+            assert_eq!(compat(&dep, &progress_020()), Compat::Older(OlderWhy::NoProgramsAbi), "{abi}");
+        }
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Rule 2: `bin_dir` is the deployment's own `lez/bin`, by device and
+    /// inode (a link to it passes, R1-L8), by canonical paths when missing.
+    #[test]
+    fn rule_2_bin_dir() {
+        let data = scratch("rule2");
+        let dep = make_020_chain(&data.join("dev"), "dev");
+        let own = dep.parent().unwrap().join("bin");
+        let good = read_deployment(&dep);
+        let with_bin = |b: Value| {
+            let mut d = good.clone();
+            d["bin_dir"] = b;
+            write_deployment(&dep, &d);
+            compat(&dep, &progress_020())
+        };
+        // Outside folders, the alpha's included, and missing or relative values.
+        let alpha_bin = data.join("alpha").join("run").join("lez").join("bin");
+        fs::create_dir_all(&alpha_bin).unwrap();
+        let older = Compat::Older(OlderWhy::BinDirElsewhere);
+        assert_eq!(with_bin(json!(alpha_bin.display().to_string())), older);
+        assert_eq!(with_bin(json!("/Users/user_1/alpha/run/lez/bin")), older);
+        assert_eq!(with_bin(json!(data.join("stagenet/lez/bin").display().to_string())), older);
+        assert_eq!(with_bin(json!(dep.display().to_string())), older);
+        assert_eq!(with_bin(Value::Null), older);
+        assert_eq!(with_bin(json!("")), older);
+        assert_eq!(with_bin(json!("lez/bin")), older);
+        // The same folder by another name: a link to the data folder, a
+        // trailing slash, a `..` step.
+        let link = data.join("data-link");
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        assert_eq!(with_bin(json!(link.join("dev/lez/bin").display().to_string())), Compat::Usable);
+        assert_eq!(with_bin(json!(format!("{}/", own.display()))), Compat::Usable);
+        assert_eq!(with_bin(json!(dep.join("..").join("bin").display().to_string())), Compat::Usable);
+        // A folder linked to the own bin is the same folder.
+        let bin_link = data.join("bin-link");
+        std::os::unix::fs::symlink(&own, &bin_link).unwrap();
+        assert_eq!(with_bin(json!(bin_link.display().to_string())), Compat::Usable);
+        // A folder with the same files is not.
+        let copy = data.join("copy-bin");
+        fs::create_dir_all(&copy).unwrap();
+        for b in ["sequencer_service", "wallet"] {
+            fs::copy(own.join(b), copy.join(b)).unwrap();
+        }
+        assert_eq!(with_bin(json!(copy.display().to_string())), older);
+        // Own bin removed: compared by canonical paths.
+        fs::remove_dir_all(&own).unwrap();
+        assert_eq!(with_bin(json!(own.display().to_string())), Compat::Usable);
+        assert_eq!(with_bin(json!(link.join("dev/lez/bin").display().to_string())), Compat::Usable);
+        assert_eq!(with_bin(json!(data.join("dev/lez/other/../bin").display().to_string())), Compat::Usable);
+        assert_eq!(with_bin(json!(alpha_bin.display().to_string())), older);
+        assert_eq!(with_bin(json!("/nonexistent-p6a/lez/bin")), older);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Rule 4: the raw record names `build-programs`, in `done`, `failed`
+    /// or `causes`.
+    #[test]
+    fn rule_4_old_step_names() {
+        let data = scratch("rule4");
+        let dep = make_020_chain(&data.join("dev"), "dev");
+        let older = Compat::Older(OlderWhy::OldStepNames);
+        assert_eq!(compat(&dep, &json!({"done": ["init", "build-programs"]})), older);
+        assert_eq!(compat(&dep, &json!({"done": ["init"], "failed": {"step": "build-programs", "code_name": null}})), older);
+        assert_eq!(
+            compat(&dep, &json!({"done": ["init"], "causes": {"step": "build-programs", "first": "a", "last": "b", "attempts": 2}})),
+            older
+        );
+        assert_eq!(compat(&dep, &json!({"done": ["init", "install-programs"]})), Compat::Usable);
+        assert_eq!(compat(&dep, &json!({"done": "build-programs"})), Compat::Usable, "not a list of steps");
+        // VR V4: with no deployment at all there is no chain to call
+        // older; the start drops the stale record instead (below).
+        let none = data.join("other").join("lez").join("dev");
+        assert_eq!(compat(&none, &json!({"done": ["init", "build-programs"]})), Compat::Usable);
+        // An unreadable deployment.json is still a chain: rule 4 applies.
+        let broken = data.join("broken").join("lez").join("dev");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("deployment.json"), "{").unwrap();
+        assert_eq!(compat(&broken, &json!({"done": ["init", "build-programs"]})), older);
+        fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// VR V4: with no chain, a record with steps done is dropped, so the
+    /// setup runs every step again; with a chain (complete or not), or with
+    /// nothing done, the record stays.
+    #[test]
+    fn a_record_without_its_chain_is_dropped() {
+        let store = MemoryStore::default();
+        let stale = SetupProgress { done: SetupStep::ALL.to_vec(), ..SetupProgress::default() };
+        store.save_setup_progress(Mode::Dev, &stale).unwrap();
+        for init in [InitState::Complete, InitState::Incomplete] {
+            assert_eq!(forget_progress_without_chain(&store, Mode::Dev, init), Ok(false), "{init:?}");
+            assert_eq!(store.setup_progress(Mode::Dev).unwrap(), stale);
+        }
+        assert_eq!(forget_progress_without_chain(&store, Mode::Dev, InitState::Absent), Ok(true));
+        assert_eq!(store.setup_progress(Mode::Dev).unwrap(), SetupProgress::default());
+        assert_eq!(forget_progress_without_chain(&store, Mode::Dev, InitState::Absent), Ok(false), "nothing left to drop");
+        // A failed first init (nothing done) keeps its one retry.
+        let failed = SetupProgress { init_retried: true, failed: Some((SetupStep::Init, None)), ..SetupProgress::default() };
+        store.save_setup_progress(Mode::Stagenet, &failed).unwrap();
+        assert_eq!(forget_progress_without_chain(&store, Mode::Stagenet, InitState::Absent), Ok(false));
+        assert_eq!(store.setup_progress(Mode::Stagenet).unwrap(), failed);
+    }
+
+    /// Design 6.3: a 1,000-character cause reaches the log whole; the line
+    /// is still scrubbed and one line, and capped at 2,000.
+    #[test]
+    fn the_per_attempt_line_keeps_a_long_cause() {
+        // Words, not one run of Base58 letters (that would be an address).
+        let cause = format!("xmr-lez-admin init exited 1: {}", "error ".repeat(162));
+        assert_eq!(cause.chars().count(), 1_001);
+        let line = attempt_line(Mode::Dev, SetupStep::Init, &cause);
+        assert_eq!(line, format!("xmr-pilot: LEZ setup: the dev init attempt failed: {cause}\n"));
+        let line = attempt_line(Mode::Stagenet, SetupStep::InstallPrograms, &format!("{cause} at /private/tmp/x\nnext"));
+        assert!(line.contains(&cause) && line.contains("<path>") && !line.contains("/private/"), "{line}");
+        assert_eq!(line.matches('\n').count(), 1);
+        let huge = attempt_line(Mode::Dev, SetupStep::Init, &"error ".repeat(1_000));
+        assert_eq!(huge.chars().count(), "xmr-pilot: ".len() + crate::util::LONG_DIAG_CHARS + 1);
+        // Other diag lines keep 240.
+        assert_eq!(crate::util::diag_line(&cause).chars().count(), "xmr-pilot: ".len() + 240 + 1);
     }
 }

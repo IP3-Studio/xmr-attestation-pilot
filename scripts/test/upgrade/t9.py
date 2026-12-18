@@ -6,11 +6,15 @@ backend does (own process group, every `XMR_*` variable removed), from a
 package installed with `lgpm` into a scratch profile. No Basecamp runs.
 
     python3 -I t9.py --lgpm LGPM --v1 OLD.lgx --v2 NEW.lgx --work DIR \
-        --port-base B [--phase upgrade,crash,olddata]
+        --port-base B [--phase upgrade,crash,olddata] \
+        [--expect-v1 0.2.0] [--expect-v2 0.2.1]
 
 - upgrade: install OLD, start dev, install NEW over it while the stack runs,
   then restart the pilot from NEW: the data, the observer keys and the dev
-  LEZ chain (on the binaries copied into <data>) carry on.
+  LEZ chain (on the binaries copied into <data>) carry on. OLD's and NEW's
+  `metadata.json` version and hello `package_version` must equal
+  --expect-v1 and --expect-v2 (default 0.2.0 and 0.2.1: the real v0.2.0
+  `.lgx` to the 0.2.1 candidate; phase G ran 0.2.0 to "0.2.1-test").
 - crash: SIGKILL the pilot, then uninstall (remove the plugin folder, as
   lgpm has no uninstall): list what remains (processes, ports, files). Then
   reinstall NEW and start once, to see whether the next start sweeps the
@@ -331,11 +335,12 @@ def phase_upgrade(a, w):
     copied = bool(after["bin_dir"]) and after["bin_dir"].startswith(str(data)) and seq_exes and all(
         e == str(Path(after["bin_dir"]) / "sequencer_service") for e in seq_exes)
     hashes_ok = after["binaries_sha256"] and all(after["bin_files"].get(n) == h for n, h in after["binaries_sha256"].items() if n in after["bin_files"])
-    ok = (meta1 == "0.2.0" and meta2 == "0.2.1-test" and hello1.get("package_version") == "0.2.0"
-          and hello2.get("package_version") == "0.2.1-test" and hello2.get("resources") == "bundled"
+    ok = (meta1 == a.expect_v1 and meta2 == a.expect_v2 and hello1.get("package_version") == a.expect_v1
+          and hello2.get("package_version") == a.expect_v2 and hello2.get("resources") == "bundled"
           and still == "running" and not left_after_stop and not diff and copied and hashes_ok)
     check("1 upgrade while running: data kept, chain on copied binaries, observer keys unchanged", ok, {
         "package_versions": [meta1, meta2],
+        "expected_versions": [a.expect_v1, a.expect_v2],
         "hello_v1": hello1, "hello_v2": hello2,
         "v1_ready_s": t_ready1, "v2_ready_s": t_ready2,
         "procs_from_plugin_folder_v1": from_plugin,
@@ -521,6 +526,8 @@ def main():
     ap.add_argument("--work", type=Path, required=True)
     ap.add_argument("--port-base", type=int, required=True)
     ap.add_argument("--phase", default="upgrade,crash,olddata")
+    ap.add_argument("--expect-v1", default="0.2.0", help="OLD's metadata version and hello package_version")
+    ap.add_argument("--expect-v2", default="0.2.1", help="NEW's metadata version and hello package_version")
     a = ap.parse_args()
     root = a.work.resolve()
     root.mkdir(parents=True)

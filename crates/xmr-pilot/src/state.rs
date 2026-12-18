@@ -48,7 +48,8 @@ impl Phase {
 pub enum Stage {
     /// The coordinator made it; not every observer has accepted it yet.
     Created,
-    /// All five observers accepted it; nobody has paid yet.
+    /// At least three observers accepted it (design D3; all five in
+    /// 0.2.0); nobody has paid yet.
     Bootstrapped,
     /// Paid (or its address revealed); the payment is not in view yet.
     WaitingPayment,
@@ -123,6 +124,29 @@ pub struct ObserverHealth {
     pub signed: u64,
     /// Agreements this observer marks SUSPECT_REORG.
     pub suspect: Vec<String>,
+    /// The stagenet nodes whose certificate it waits for (design D1):
+    /// empty when it runs.
+    pub waiting_for: Vec<String>,
+    /// What its thread is busy with, from a health answered from its cache
+    /// (design D13).
+    pub busy: Option<Busy>,
+    /// When the observer computed the health shown (unix seconds).
+    pub as_of: Option<u64>,
+}
+
+/// What a busy observer is doing (shared input STATE): `what` is
+/// `attest`, `candidate`, `bootstrap`, `close` or `prescan`; `since` unix
+/// seconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Busy {
+    pub what: String,
+    pub since: u64,
+}
+
+impl Busy {
+    fn to_json(&self) -> Value {
+        json!({"what": self.what, "since": self.since})
+    }
 }
 
 impl ObserverHealth {
@@ -136,6 +160,19 @@ impl ObserverHealth {
             open: 0,
             signed: 0,
             suspect: Vec::new(),
+            waiting_for: Vec::new(),
+            busy: None,
+            as_of: None,
+        }
+    }
+
+    /// An observer that waits for the certificates of `nodes` (design D1).
+    pub fn waiting(id: &str, cross_check: Option<&str>, nodes: Vec<String>) -> ObserverHealth {
+        ObserverHealth {
+            health: "waiting".into(),
+            friendly: crate::wording::waiting_words(&nodes),
+            waiting_for: nodes,
+            ..ObserverHealth::stopped(id, cross_check)
         }
     }
 
@@ -149,6 +186,9 @@ impl ObserverHealth {
             "open": self.open,
             "signed": self.signed,
             "suspect": self.suspect,
+            "waiting_for": self.waiting_for,
+            "busy": self.busy.as_ref().map(Busy::to_json),
+            "as_of": self.as_of,
         })
     }
 }
@@ -287,6 +327,10 @@ pub struct StackView {
     /// Stagenet only.
     pub funder: Option<Funder>,
     pub observers: Vec<ObserverHealth>,
+    /// Stagenet while a stack starts or runs (shared input STATE, design
+    /// D2): `{"coordinator": NODE, "funder": NODE|null, "waiting": [NODE]}`;
+    /// `null` otherwise.
+    pub nodes: Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +365,7 @@ impl StateView {
                 "auto_mine": s.auto_mine,
                 "funder": s.funder.as_ref().map(Funder::to_json),
                 "observers": s.observers.iter().map(ObserverHealth::to_json).collect::<Vec<_>>(),
+                "nodes": s.nodes,
             },
             "lez": extra.lez.to_json(),
             "agreements": self.agreements.iter()
@@ -340,6 +385,11 @@ fn dec<T: ToString>(v: Option<T>) -> Value {
     v.map_or(Value::Null, |n| Value::String(n.to_string()))
 }
 
+/// Which part of the identity check failed (0.2.1 design D18): the
+/// client's kind, named `port_held`, `not_ours`, `other_chain` or
+/// `unreadable` in `lez.sequencer_reason`.
+pub use xmr_lez_client::identity::UnknownKind;
+
 /// `lez.sequencer`: the result of the identity check of `LEZ` 8.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sequencer {
@@ -347,8 +397,8 @@ pub enum Sequencer {
     /// Not running; nothing listens.
     #[default]
     Down,
-    /// Something failed the identity check.
-    Unknown,
+    /// Something failed the identity check, for the reason given (D18).
+    Unknown(UnknownKind),
 }
 
 impl Sequencer {
@@ -356,7 +406,30 @@ impl Sequencer {
         match self {
             Sequencer::Ok => "ok",
             Sequencer::Down => "down",
-            Sequencer::Unknown => "unknown",
+            Sequencer::Unknown(_) => "unknown",
+        }
+    }
+}
+
+/// Why a `down` sequencer was not started (0.2.1 design D18), for
+/// `lez.sequencer_reason`. A sequencer that ran in this session and is
+/// down now has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotStarted {
+    /// No deployment, or not started in this session.
+    NeverStarted,
+    /// The chain was made by an earlier version (D17): nothing is started.
+    OlderVersion,
+    /// `check_binaries` refused the chain's copies of the LEZ binaries.
+    BinariesChanged,
+}
+
+impl NotStarted {
+    pub fn name(self) -> &'static str {
+        match self {
+            NotStarted::NeverStarted => "never_started",
+            NotStarted::OlderVersion => "older_version",
+            NotStarted::BinariesChanged => "binaries_changed",
         }
     }
 }
@@ -368,6 +441,9 @@ pub enum SetupPhase {
     Running,
     Done,
     Failed,
+    /// The mode's chain was made by an earlier version of the app (0.2.1
+    /// design D17): no setup runs and no sequencer starts.
+    OlderVersion,
 }
 
 impl SetupPhase {
@@ -377,6 +453,7 @@ impl SetupPhase {
             SetupPhase::Running => "running",
             SetupPhase::Done => "done",
             SetupPhase::Failed => "failed",
+            SetupPhase::OlderVersion => "older_version",
         }
     }
 }
@@ -511,6 +588,9 @@ pub struct LezView {
     /// The mode whose deployment this is (`dev` or `stagenet`).
     pub deployment: Mode,
     pub sequencer: Sequencer,
+    /// Why a `down` sequencer was not started; `None` once it ran in this
+    /// session (D18). Set with [`LezView::set_sequencer`] and at a start.
+    pub not_started: Option<NotStarted>,
     /// The pilot started the sequencer itself.
     pub started_here: bool,
     pub height: Option<u64>,
@@ -538,6 +618,7 @@ impl LezView {
         LezView {
             deployment,
             sequencer: Sequencer::Down,
+            not_started: Some(NotStarted::NeverStarted),
             started_here: false,
             height: None,
             block_interval: None,
@@ -552,6 +633,42 @@ impl LezView {
             app_paused: false,
             consumer: ConsumerView::default(),
             admin: None,
+        }
+    }
+
+    /// A new identity check's result: a sequencer seen `ok` has run in this
+    /// session, so a later `down` has no "not started" reason.
+    pub fn set_sequencer(&mut self, s: Sequencer) {
+        self.sequencer = s;
+        if s == Sequencer::Ok {
+            self.not_started = None;
+        }
+    }
+
+    /// The chain was made by an earlier version (D17): the setup phase
+    /// `older_version` with the mode's message, the reason `older_version`.
+    pub fn mark_older(&mut self) {
+        self.setup = LezSetupView {
+            phase: SetupPhase::OlderVersion,
+            step: None,
+            code_name: None,
+            detail: crate::wording::older_chain(self.deployment).into(),
+        };
+        self.not_started = Some(NotStarted::OlderVersion);
+    }
+
+    /// `lez.sequencer_reason` (D18): `null` while `ok`; the identity
+    /// check's kind while `unknown`; why it was not started while `down`
+    /// (`null` for one that ran in this session). An older chain says
+    /// `older_version` whatever was read.
+    pub fn sequencer_reason(&self) -> Option<&'static str> {
+        if self.setup.phase == SetupPhase::OlderVersion {
+            return Some(NotStarted::OlderVersion.name());
+        }
+        match self.sequencer {
+            Sequencer::Ok => None,
+            Sequencer::Unknown(k) => Some(k.name()),
+            Sequencer::Down => self.not_started.map(NotStarted::name),
         }
     }
 
@@ -576,6 +693,7 @@ impl LezView {
         let mut v = json!({
             "deployment": self.deployment.name(),
             "sequencer": self.sequencer.name(),
+            "sequencer_reason": self.sequencer_reason(),
             "started_here": self.started_here,
             "height": dec(self.height),
             "block_interval": self.block_interval,
@@ -1049,8 +1167,55 @@ mod tests {
     /// also matches (`the_copy_matches_the_spec`).
     const ADDED_0_2_0: [&str; 5] = ["lez.programs.attest_image", "lez.programs.consumer_image", "lez.admin", "lez.admin.prefix", "lez.admin.args"];
 
+    /// The key paths 0.2.1 adds (shared input STATE, design D1, D2, D13),
+    /// until the spec's example shows them.
+    const ADDED_0_2_1: [&str; 10] = [
+        "stack.nodes",
+        "stack.nodes.coordinator",
+        "stack.nodes.funder",
+        "stack.nodes.waiting",
+        "stack.observers[].waiting_for",
+        "stack.observers[].busy",
+        "stack.observers[].busy.what",
+        "stack.observers[].busy.since",
+        "stack.observers[].as_of",
+        "lez.sequencer_reason",
+    ];
+
     fn without_added(p: BTreeSet<String>) -> BTreeSet<String> {
-        p.into_iter().filter(|x| !ADDED_0_2_0.contains(&x.as_str())).collect()
+        p.into_iter().filter(|x| !ADDED_0_2_0.contains(&x.as_str()) && !ADDED_0_2_1.contains(&x.as_str())).collect()
+    }
+
+    /// Remove the key at `path` (dots, `[]` for every element of a list).
+    fn remove_path(v: &mut Value, path: &str) {
+        let (head, rest) = match path.split_once('.') {
+            Some((h, r)) => (h, Some(r)),
+            None => (path, None),
+        };
+        let (key, each) = match head.strip_suffix("[]") {
+            Some(k) => (k, true),
+            None => (head, false),
+        };
+        let Some(m) = v.as_object_mut() else { return };
+        match (rest, each) {
+            (None, false) => {
+                m.remove(key);
+            }
+            (Some(r), false) => {
+                if let Some(x) = m.get_mut(key) {
+                    remove_path(x, r);
+                }
+            }
+            (r, true) => {
+                if let Some(Value::Array(l)) = m.get_mut(key) {
+                    for x in l {
+                        if let Some(r) = r {
+                            remove_path(x, r);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Every key path of a JSON value: `a.b`, with `[]` for an array's first
@@ -1103,7 +1268,14 @@ mod tests {
                 height: Some(123),
                 auto_mine: false,
                 funder: Some(Funder { unlocked_atomic: Some(0), address: Some("5abc".into()), ok_to_pay: false }),
-                observers: vec![ObserverHealth { health: "ok".into(), daemon_height: Some(123), ..ObserverHealth::stopped("observer-1", Some("boldsuck")) }],
+                observers: vec![ObserverHealth {
+                    health: "busy attest 1796823000".into(),
+                    daemon_height: Some(123),
+                    busy: Some(Busy { what: "attest".into(), since: 1_796_823_000 }),
+                    as_of: Some(1_796_822_990),
+                    ..ObserverHealth::stopped("observer-1", Some("boldsuck"))
+                }],
+                nodes: json!({"coordinator": "boldsuck", "funder": "monerodevs-3", "waiting": ["kernal"]}),
             },
             agreements: vec![AgreementView {
                 agreement_id: id.clone(),
@@ -1172,7 +1344,12 @@ mod tests {
         // 0.2.0's additions are all there (a full stagenet state), and
         // beside them exactly the example's paths.
         let all = all_paths(&v);
-        assert!(ADDED_0_2_0.iter().all(|p| all.contains(*p)), "{all:?}");
+        assert!(ADDED_0_2_0.iter().chain(ADDED_0_2_1.iter()).all(|p| all.contains(*p)), "{all:?}");
+        // 0.2.1 (shared input STATE): the observers' waiting, busy and as_of,
+        // and stack.nodes; unix times as numbers.
+        let o = &v["stack"]["observers"][0];
+        assert_eq!((&o["waiting_for"], &o["busy"], &o["as_of"]), (&json!([]), &json!({"what": "attest", "since": 1_796_823_000u64}), &json!(1_796_822_990u64)));
+        assert_eq!(v["stack"]["nodes"], json!({"coordinator": "boldsuck", "funder": "monerodevs-3", "waiting": ["kernal"]}));
         let (ours, theirs) = (without_added(all), without_added(all_paths(&spec)));
         let missing: Vec<_> = theirs.difference(&ours).collect();
         let extra: Vec<_> = ours.difference(&theirs).collect();
@@ -1275,7 +1452,7 @@ mod tests {
         let (_, x) = full();
         assert!(x.lez.ready());
         let mut l = x.lez.clone();
-        l.sequencer = Sequencer::Unknown;
+        l.sequencer = Sequencer::Unknown(UnknownKind::Unreadable);
         assert!(!l.ready());
         let mut l = x.lez.clone();
         l.setup.phase = SetupPhase::Failed;
@@ -1306,6 +1483,9 @@ mod tests {
             if let Some(m) = theirs.pointer_mut(&format!("/{}", parent.replace('.', "/"))).and_then(Value::as_object_mut) {
                 m.remove(key);
             }
+        }
+        for p in ADDED_0_2_1 {
+            remove_path(&mut theirs, p);
         }
         assert_eq!(ours, theirs, "spec/APP-v1-alpha.md section 4's example changed; update the copy");
     }

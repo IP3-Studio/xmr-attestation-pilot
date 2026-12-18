@@ -4,6 +4,12 @@
   checks.py modes LGX VARIANT DIR
       The installed folder DIR keeps the variant's file modes (RF L4,
       catalogue F18: lgpm restores each mode and adds owner-write).
+  checks.py pin LOCK --basecamp V --commit C --rev R --nar H
+      Basecamp V's flake.lock LOCK (read at its tag's commit C) pins the
+      root input logos-package-manager at R with narHash H (0.2.1 B42a).
+  checks.py same-tree A B
+      Folders A and B hold the same paths, types, modes, symlink targets
+      and file contents (two lgpm installs of one .lgx; 0.2.1 B42a).
   checks.py dep4 --pilot-dir V --data D --squatter-pid N [--case nopid|pid]
       DEP-4 with a second uid (RS M3): every tool reports `sequencer:
       unknown`, fails and reports no stage as success.
@@ -14,6 +20,7 @@
 Each prints PASS/FAIL lines and exits 0 only when everything passed.
 """
 import argparse
+import hashlib
 import json
 import os
 import queue
@@ -63,6 +70,55 @@ def cmd_modes(a):
         check(os.access(os.path.join(a.dir, p), os.X_OK), f"installed {p} is executable")
     if not FAILS:
         print(f"PASS all {seen} file modes kept (owner-write added)")
+
+
+# ---------------------------------------------------------------- pin
+def cmd_pin(a):
+    with open(a.lock) as f:
+        lock = json.load(f)
+    nodes = lock["nodes"]
+    name = nodes[lock["root"]]["inputs"].get("logos-package-manager")
+    what = f"Basecamp {a.basecamp} ({a.commit[:7]}) pins lgpm {a.rev[:7]}"
+    if not isinstance(name, str):
+        check(False, what, f"root input logos-package-manager is {name!r}")
+        return
+    got = nodes[name].get("locked", {})
+    want = {"type": "github", "owner": "logos-co", "repo": "logos-package-manager",
+            "rev": a.rev, "narHash": a.nar}
+    bad = {k: got.get(k) for k in want if got.get(k) != want[k]}
+    check(not bad, what, f"its flake.lock has {bad}" if bad else f"narHash {a.nar}")
+
+
+# ---------------------------------------------------------------- same-tree
+def tree(root):
+    out = {}
+    for d, dirs, files in os.walk(root):
+        for n in dirs + files:
+            p = os.path.join(d, n)
+            st = os.lstat(p)
+            mode = oct(stat.S_IMODE(st.st_mode))
+            if stat.S_ISLNK(st.st_mode):
+                out[os.path.relpath(p, root)] = ("link", os.readlink(p))
+            elif stat.S_ISDIR(st.st_mode):
+                out[os.path.relpath(p, root)] = ("dir", mode)
+            elif stat.S_ISREG(st.st_mode):
+                h = hashlib.sha256()
+                with open(p, "rb") as f:
+                    for b in iter(lambda: f.read(1 << 20), b""):
+                        h.update(b)
+                out[os.path.relpath(p, root)] = ("file", mode, h.hexdigest())
+            else:
+                out[os.path.relpath(p, root)] = ("other", mode)
+    return out
+
+
+def cmd_same_tree(a):
+    ta, tb = tree(a.a), tree(a.b)
+    diff = sorted(k for k in set(ta) | set(tb) if ta.get(k) != tb.get(k))
+    for k in diff[:20]:
+        check(False, f"same {k}", f"{ta.get(k, 'absent')} in {a.a}, {tb.get(k, 'absent')} in {a.b}")
+    check(len(ta) > 0 and not diff, "the same files",
+          f"{len(ta)} entries in each" if not diff else f"{len(diff)} differ")
 
 
 # ---------------------------------------------------------------- dep4
@@ -356,6 +412,13 @@ def main():
     m.add_argument("lgx")
     m.add_argument("variant")
     m.add_argument("dir")
+    p = sub.add_parser("pin")
+    p.add_argument("lock")
+    for k in ("--basecamp", "--commit", "--rev", "--nar"):
+        p.add_argument(k, required=True)
+    s = sub.add_parser("same-tree")
+    s.add_argument("a")
+    s.add_argument("b")
     d = sub.add_parser("dep4")
     d.add_argument("--pilot-dir", required=True)
     d.add_argument("--data", required=True)
@@ -368,7 +431,8 @@ def main():
     o.add_argument("--log", required=True)
     o.add_argument("--timeout", type=int, default=1800)
     a = ap.parse_args()
-    {"modes": cmd_modes, "dep4": cmd_dep4, "orphans": cmd_orphans}[a.cmd](a)
+    {"modes": cmd_modes, "pin": cmd_pin, "same-tree": cmd_same_tree,
+     "dep4": cmd_dep4, "orphans": cmd_orphans}[a.cmd](a)
     if FAILS:
         print(f"FAILED {len(FAILS)}: {FAILS}")
         sys.exit(1)

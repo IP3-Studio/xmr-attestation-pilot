@@ -760,7 +760,7 @@ fn dev_e2e_with_lez() {
     // ----- hello, status, set_mode --------------------------------------------------------------
     let hello = p.raw_line(Duration::from_secs(10)).expect("the hello line");
     let h: Value = serde_json::from_str(&hello).expect("hello is JSON");
-    assert_eq!((&h["event"], &h["protocol"], &h["version"], &h["fake"]), (&json!("hello"), &json!(2), &json!("0.2.0"), &json!(false)), "{hello}");
+    assert_eq!((&h["event"], &h["protocol"], &h["version"], &h["fake"]), (&json!("hello"), &json!(2), &json!("0.2.1"), &json!(false)), "{hello}");
     if c.resources.is_some() {
         // X01: the installed app's hello adds its package, platform and resources.
         assert_eq!(h["resources"], json!("bundled"), "{hello}");

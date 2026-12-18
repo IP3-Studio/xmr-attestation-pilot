@@ -1,7 +1,9 @@
 // Native tests of PilotBridge against the fake pilot (spec/APP-v1-alpha.md
 // section 8, "Backend native tests"): hello and its timeout, the protocol
 // check, restart with backoff, the reply timeout, the children event and the
-// shutdown kill, the curated environment and the redaction of what is logged.
+// shutdown kill, the curated environment and the redaction of what is logged,
+// and the node certificate questions (0.2.1: one per node, kept while the
+// stack runs; one test drives a scripted pilot instead of the fake).
 //
 // Each test runs the fake in its own scratch root (data/, plugin/, home/,
 // tmp/) under $TMPDIR, with a short tick, and checks afterwards that no
@@ -68,6 +70,14 @@ int countLog(const QString& needle)
     return n;
 }
 
+int countLogMatching(const QRegularExpression& re)
+{
+    int n = 0;
+    for (const QString& m : logSnapshot())
+        n += re.match(m).hasMatch() ? 1 : 0;
+    return n;
+}
+
 bool alive(qint64 pid)
 {
     if (pid <= 1)
@@ -121,6 +131,14 @@ bool writePackagePilot(const QString& path)
         return false;
     f.close();
     return QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+}
+
+// Whether the fake takes several nodes in XMR_FAKE_NODE_PIN and runs with the
+// observers 0.2.1's D1 allows (design 1.8; the fake is F1's to change).
+bool fakeTakesSeveralNodePins()
+{
+    QFile f(fakePilot());
+    return f.open(QIODevice::ReadOnly) && f.readAll().contains("def parse_node_pins");
 }
 
 } // namespace
@@ -247,8 +265,13 @@ private Q_SLOTS:
         QCOMPARE(state.value("fake").toBool(), true);
         QCOMPARE(state.value("mode").toString(), QStringLiteral("dev"));
         QVERIFY(state.contains("lez"));
-        // Exactly one hello log line, with the protocol number.
-        QCOMPARE(countLog("xmr-pilot said hello: protocol 2, version 0.2.0-fake, fake"), 1);
+        // Exactly one hello log line, with the protocol number, and (0.2.1,
+        // design D24) the package's version, platform and resources: the
+        // package's own pilot, so "resources bundled".
+        QCOMPARE(countLogMatching(QRegularExpression(
+                     QStringLiteral("^xmr_attestation_alpha: xmr-pilot said hello: protocol 2, version 0\\.2\\.1-fake, "
+                                    "package 0\\.2\\.1, platform (darwin|linux)-[a-z0-9_]+, resources bundled, fake$"))),
+                 1);
         QCOMPARE(countLog("said hello"), 1);
         track(fakePid());
 
@@ -447,8 +470,10 @@ private Q_SLOTS:
         o.stableRunMs = 400;
         PilotBridge bridge(o);
         bridge.start();
-        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
-        QCOMPARE(starts(), 2);
+        // Start 1 says hello before it exits, so the bridge may be running
+        // for a moment with starts() 1: wait for the second start (seen once
+        // under load in `nix build .#backend-tests`, 17 Dec, U1).
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning() && starts() == 2, 15000);
         QTRY_VERIFY_WITH_TIMEOUT(!bridge.stateJson().isEmpty(), 10000);
         QTest::qWait(800);   // longer than stableRunMs: the crash count is reset
         const qint64 pid = fakePid();
@@ -624,11 +649,13 @@ private Q_SLOTS:
 
     void nodePinMismatchIsAskedAndAnsweredOnlyByTheUser()
     {
-        // A stagenet start finds monerodevs-2 with a new certificate: the
+        // A stagenet start finds boldsuck with a new certificate: the
         // question reaches stateJson as node_pins; nothing is accepted by
         // itself; only exactly the certificate shown is sent; the reply drops
-        // the question and says to start again; the next start runs.
-        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "monerodevs-2" } }));
+        // the question and, the stack being stopped, says the next start uses
+        // it; the next start runs. (boldsuck serves observers 1, 3 and 4, so
+        // under 0.2.1's D1 too only 2 can run and the start stops.)
+        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "boldsuck" } }));
         QSignalSpy notices(&bridge, &PilotBridge::notice);
         bridge.start();
         QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
@@ -639,10 +666,10 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
         const NodePin pin = bridge.nodePins().at(0);
         QCOMPARE(pin.mode, QStringLiteral("stagenet"));
-        QCOMPARE(pin.node, QStringLiteral("monerodevs-2"));
-        QCOMPARE(pin.host, QStringLiteral("node2.monerodevs.org:38089"));
-        QCOMPARE(pin.expected, QStringLiteral("bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5"));
-        QCOMPARE(pin.got, renewed("monerodevs-2"));
+        QCOMPARE(pin.node, QStringLiteral("boldsuck"));
+        QCOMPARE(pin.host, QStringLiteral("xmr-lux.boldsuck.org:38081"));
+        QCOMPARE(pin.expected, QStringLiteral("9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a"));
+        QCOMPARE(pin.got, renewed("boldsuck"));
         QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("error"), 5000);
         QJsonArray inState = stateOf(bridge).value("node_pins").toArray();
         QCOMPARE(inState.size(), 1);
@@ -656,8 +683,8 @@ private Q_SLOTS:
         QVERIFY(!QFile::exists(accepted));
         // Not the certificate shown, or not a node shown: refused here, nothing sent.
         int errors = 0;
-        for (const auto& [node, fp] : { std::pair<QString, QString> { "monerodevs-2", QString(64, 'a') },
-                                        { "kernal", pin.got }, { "Monerodevs-2", pin.got }, { "monerodevs-2", pin.got.toUpper() } }) {
+        for (const auto& [node, fp] : { std::pair<QString, QString> { "boldsuck", QString(64, 'a') },
+                                        { "kernal", pin.got }, { "Boldsuck", pin.got }, { "boldsuck", pin.got.toUpper() } }) {
             const int before = notices.count();
             bridge.acceptNodePin(node, fp);
             QCOMPARE(notices.count(), before + 1);
@@ -669,15 +696,21 @@ private Q_SLOTS:
         QTest::qWait(300);
         QVERIFY(!QFile::exists(accepted));
         QCOMPARE(bridge.nodePins().size(), 1);
-        // The user's answer.
+        // The user's answer, with the stack stopped (0.2.1, design 1.7).
         bridge.acceptNodePin(pin.node, pin.got);
         QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
-        QTRY_VERIFY_WITH_TIMEOUT(notices.count() > 0 && notices.last().at(0).toString() == "info"
-                                 && notices.last().at(1).toString().contains("monerodevs-2 is trusted now"), 5000);
-        QVERIFY(notices.last().at(1).toString().contains("Start the stack again"));
+        const auto heard = [&](const QString& text) {
+            for (const auto& args : std::as_const(notices)) {
+                if (args.at(0).toString() == "info" && args.at(1).toString() == text)
+                    return true;
+            }
+            return false;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(
+            heard("The new certificate of the stagenet node boldsuck is trusted. The next start uses it."), 5000);
         QVERIFY(!stateOf(bridge).contains("node_pins"));
-        QCOMPARE(readJson(accepted).toObject().value("monerodevs-2").toString(), pin.got);
-        QCOMPARE(countLog("trusts the new certificate of the node monerodevs-2"), 1);
+        QCOMPARE(readJson(accepted).toObject().value("boldsuck").toString(), pin.got);
+        QCOMPARE(countLog("trusts the new certificate of the node boldsuck"), 1);
         // Start again: pinned silently, the stack runs, no new question.
         bridge.command("start");
         QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("running"), 10000);
@@ -687,10 +720,13 @@ private Q_SLOTS:
 
     void vr2SeveralMismatchesStoppedAndDoubleAccept()
     {
-        // VR2-1: one question per mode, the newest. Start 1 stops on kernal;
-        // the network changes; start 2 passes kernal and stops on boldsuck.
-        // Only boldsuck is asked; the stale kernal question is gone and an
-        // answer to it is refused here, so nothing is sent or recorded.
+        // VR2-1, per node in 0.2.1 (design 1.7): a start asks every node
+        // again, so it drops the mode's questions. Start 1 asks about kernal
+        // (the 0.2.0 fake stops; under 0.2.1's D1 the stack runs with
+        // observers 2 and 5 waiting: either way the question stays); the
+        // network changes; start 2 passes kernal and stops on boldsuck. Only
+        // boldsuck is asked; the stale kernal question is gone and an answer
+        // to it is refused here, so nothing is sent or recorded.
         const QString control = m_rootPath + "/control.json";
         PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "kernal" },
                                      { "XMR_FAKE_CONTROL", control } }));
@@ -702,8 +738,14 @@ private Q_SLOTS:
         bridge.command("start");
         QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
         QCOMPARE(bridge.nodePins().at(0).node, QStringLiteral("kernal"));
-        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("error"), 5000);
+        const auto phase = [&] { return stateOf(bridge).value("stack").toObject().value("phase").toString(); };
+        QTRY_VERIFY_WITH_TIMEOUT(phase() == "error" || phase() == "running", 5000);
         const NodePin stale = bridge.nodePins().at(0);
+        // Stopped (from either), the question stays.
+        bridge.command("stop");
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("stopped"), 10000);
+        QTest::qWait(300);
+        QCOMPARE(bridge.nodePins().size(), 1);
         {
             QFile f(control);
             QVERIFY(f.open(QIODevice::WriteOnly));
@@ -755,10 +797,12 @@ private Q_SLOTS:
         shutDown(bridge);
     }
 
-    void nodePinQuestionGoesWithARunningStackOrThePilot()
+    void nodePinQuestionGoesWithAStartOrThePilot()
     {
-        // The question is dropped once a stagenet stack runs (every node
-        // passed its check) and when the pilot that showed it is gone.
+        // The question is dropped by the next start (it asks every node
+        // again) and when the pilot that showed it is gone. 0.2.1 (design
+        // 1.7): no longer because a stack runs; see
+        // nodePinQuestionsPerNodeKeptWhileRunning.
         const QString control = m_rootPath + "/control.json";
         PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "kernal" },
                                      { "XMR_FAKE_CONTROL", control } }));
@@ -768,7 +812,16 @@ private Q_SLOTS:
         bridge.command("start");
         QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().size() == 1, 5000);
         QCOMPARE(bridge.nodePins().at(0).host, QStringLiteral("stagenet.xmr.kernal.eu:38089"));
-        // The node shows the shipped certificate again: the next start runs.
+        // Stopped (from an error, or from a stack that ran with observers 2
+        // and 5 waiting): the question stays.
+        const auto phase = [&] { return stateOf(bridge).value("stack").toObject().value("phase").toString(); };
+        QTRY_VERIFY_WITH_TIMEOUT(phase() == "error" || phase() == "running", 5000);
+        bridge.command("stop");
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("stopped"), 10000);
+        QTest::qWait(300);
+        QCOMPARE(bridge.nodePins().size(), 1);
+        // The node shows the shipped certificate again: the next start drops
+        // the question as it is sent, asks nothing, and runs.
         {
             QFile f(control);
             QVERIFY(f.open(QIODevice::WriteOnly));
@@ -776,8 +829,10 @@ private Q_SLOTS:
         }
         QTest::qWait(600);
         bridge.command("start");
-        QTRY_COMPARE_WITH_TIMEOUT(stateOf(bridge).value("stack").toObject().value("phase").toString(), QStringLiteral("running"), 10000);
-        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
+        QVERIFY(bridge.nodePins().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("running"), 10000);
+        QTest::qWait(300);
+        QVERIFY(bridge.nodePins().isEmpty());
         QVERIFY(!stateOf(bridge).contains("node_pins"));
         // Asked again, then the pilot dies: the question goes with it.
         bridge.command("stop");
@@ -797,6 +852,268 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
         track(fakePid());
         QVERIFY(bridge.nodePins().isEmpty());
+        shutDown(bridge);
+    }
+
+    // A scripted stagenet pilot for 0.2.1's questions (design 1.7, D1, D4),
+    // independent of the fake: it says hello as a 0.2.1 pilot on Linux,
+    // answers status, start, stop and accept_node_pin, and logs each command
+    // it reads to <data>/commands. Its first start asks about monerodevs-2
+    // (certificate a…) and kernal (b…) and runs, as 0.2.1's D1 lets it with
+    // observers 2 and 5 waiting; check_observers stands in for a later ask
+    // about monerodevs-2 (c…); the answer for kernal b… is followed, before
+    // its reply, by a new question about kernal (d…): a join that found yet
+    // another certificate.
+    QString writeScriptedPilot()
+    {
+        if (!QDir().mkpath(home() + "/bin"))
+            return QString();
+        const QString py = home() + "/bin/scripted-pilot.py";
+        QFile f(py);
+        if (!f.open(QIODevice::WriteOnly))
+            return QString();
+        f.write(R"PY(import json, sys
+log = open(sys.argv[1], "a")
+state = {"mode": "stagenet", "stack": {"phase": "stopped"}}
+HOSTS = {"monerodevs-2": "node2.monerodevs.org:38089", "kernal": "stagenet.xmr.kernal.eu:38089"}
+def send(o):
+    sys.stdout.write(json.dumps(o, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+def ask(node, c):
+    send({"event": "node_pin_mismatch", "mode": "stagenet", "node": node, "host": HOSTS[node],
+          "expected": None, "got": c * 64})
+def phase(p):
+    state["stack"]["phase"] = p
+    send({"event": "state", "state": state})
+send({"event": "hello", "protocol": 2, "version": "0.2.1", "package_version": "0.2.1",
+      "platform": "linux-x86_64", "resources": "bundled"})
+starts = 0
+while True:
+    raw = sys.stdin.readline()
+    if not raw:
+        break
+    cmd = json.loads(raw)
+    log.write(raw)
+    log.flush()
+    name, cid = cmd["cmd"], cmd["id"]
+    if name == "shutdown":
+        break
+    if name == "status":
+        send({"id": cid, "ok": True, "result": state})
+        continue
+    if name == "start":
+        starts += 1
+        phase("starting")
+        if starts == 1:
+            ask("monerodevs-2", "a")
+            ask("kernal", "b")
+        phase("running")
+    elif name == "stop":
+        phase("stopped")
+    elif name == "check_observers":
+        ask("monerodevs-2", "c")
+    elif name == "accept_node_pin" and cmd.get("node") == "kernal" and cmd.get("fingerprint") == "b" * 64:
+        ask("kernal", "d")
+    send({"id": cid, "ok": True, "result": {}})
+)PY");
+        f.close();
+        // /bin/sh, then python3 from PATH (the nix build's own), as the
+        // fake's patched shebang would.
+        const QString sh = home() + "/bin/scripted-pilot";
+        QFile w(sh);
+        if (!w.open(QIODevice::WriteOnly))
+            return QString();
+        w.write("#!/bin/sh\nexec python3 -I -u '" + QFile::encodeName(py) + "' '" + QFile::encodeName(data() + "/commands")
+                + "'\n");
+        w.close();
+        if (!QFile::setPermissions(sh, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner))
+            return QString();
+        return sh;
+    }
+
+    void nodePinQuestionsPerNodeKeptWhileRunning()
+    {
+        // 0.2.1 (design 1.7, D4): one question per (mode, node). Two nodes
+        // asked at one start are both kept, and kept while the stack runs; a
+        // new question about a node replaces only that node's; an ok answer
+        // drops only the question answered, and its notice says whether the
+        // waiting observers start now (stack running) or at the next start.
+        const QString pilot = writeScriptedPilot();
+        QVERIFY(!pilot.isEmpty());
+        QProcessEnvironment lookup;
+        lookup.insert("XMR_PILOT_BIN", pilot);
+        auto o = options({});
+        o.paths = resolvePilotPaths(lookup, home(), plugin());
+        PilotBridge bridge(o);
+        QSignalSpy notices(&bridge, &PilotBridge::notice);
+        bridge.start();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        QVERIFY(!bridge.isFake());
+        // D24: a real pilot's hello on Linux ("_" in the platform is kept).
+        QCOMPARE(countLog("xmr-pilot said hello: protocol 2, version 0.2.1, package 0.2.1, platform linux-x86_64, "
+                          "resources bundled"),
+                 1);
+        QCOMPARE(countLog(", fake"), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.stateJson().isEmpty(), 10000);
+        const auto phase = [&] { return stateOf(bridge).value("stack").toObject().value("phase").toString(); };
+        const auto pinsInState = [&] {
+            QStringList seen;
+            for (const QJsonValue& v : stateOf(bridge).value("node_pins").toArray())
+                seen << v.toObject().value("node").toString() + "=" + v.toObject().value("got").toString().left(1);
+            seen.sort();
+            return seen;
+        };
+        const auto pins = [&] {
+            QStringList seen;
+            for (const NodePin& p : bridge.nodePins())
+                seen << p.node + "=" + p.got.left(1);
+            seen.sort();
+            return seen;
+        };
+        const QString a(64, 'a'), b(64, 'b'), c(64, 'c'), d(64, 'd');
+
+        // Two questions at one start, kept while it runs.
+        bridge.command("start");
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("running"), 5000);
+        QTRY_COMPARE_WITH_TIMEOUT(pins(), (QStringList { "kernal=b", "monerodevs-2=a" }), 5000);
+        QCOMPARE(pinsInState(), (QStringList { "kernal=b", "monerodevs-2=a" }));
+        for (const NodePin& p : bridge.nodePins()) {
+            QCOMPARE(p.mode, QStringLiteral("stagenet"));
+            QVERIFY(p.expected.isEmpty());
+        }
+        bridge.command("status");
+        QTest::qWait(300);
+        QCOMPARE(phase(), QStringLiteral("running"));
+        QCOMPARE(pinsInState(), (QStringList { "kernal=b", "monerodevs-2=a" }));
+
+        // A new question about monerodevs-2 replaces only its own.
+        bridge.command("check_observers");
+        QTRY_COMPARE_WITH_TIMEOUT(pins(), (QStringList { "kernal=b", "monerodevs-2=c" }), 5000);
+        QCOMPARE(pinsInState(), (QStringList { "kernal=b", "monerodevs-2=c" }));
+        // The replaced certificate is no longer one the app asks about.
+        int before = int(notices.count());
+        bridge.acceptNodePin("monerodevs-2", a);
+        QCOMPARE(notices.count(), before + 1);
+        QCOMPARE(notices.last().at(0).toString(), QStringLiteral("error"));
+
+        // An ok answer while running: only that question goes; the notice
+        // says the waiting observers start now.
+        bridge.acceptNodePin("monerodevs-2", c);
+        QTRY_COMPARE_WITH_TIMEOUT(pins(), (QStringList { "kernal=b" }), 5000);
+        QCOMPARE(pinsInState(), (QStringList { "kernal=b" }));
+        QTRY_VERIFY_WITH_TIMEOUT(notices.count() > before + 1 && notices.last().at(0).toString() == "info", 5000);
+        QCOMPARE(notices.last().at(1).toString(),
+                 QStringLiteral("The new certificate of the stagenet node monerodevs-2 is trusted. "
+                                "The observers that waited only for it start now."));
+
+        // kernal b… answered; the join finds d… and asks again before the
+        // reply: the reply drops b… only, so the question about d… stays.
+        before = int(notices.count());
+        bridge.acceptNodePin("kernal", b);
+        QTRY_VERIFY_WITH_TIMEOUT(notices.count() == before + 1, 5000);
+        QCOMPARE(notices.last().at(1).toString(),
+                 QStringLiteral("The new certificate of the stagenet node kernal is trusted. "
+                                "The observers that waited only for it start now."));
+        QCOMPARE(pins(), (QStringList { "kernal=d" }));
+        QCOMPARE(pinsInState(), (QStringList { "kernal=d" }));
+
+        // Stopped, the question stays; answered, the next start uses it.
+        bridge.command("stop");
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("stopped"), 5000);
+        QTest::qWait(300);
+        QCOMPARE(pins(), (QStringList { "kernal=d" }));
+        before = int(notices.count());
+        bridge.acceptNodePin("kernal", d);
+        QTRY_VERIFY_WITH_TIMEOUT(notices.count() == before + 1, 5000);
+        QCOMPARE(notices.last().at(0).toString(), QStringLiteral("info"));
+        QCOMPARE(notices.last().at(1).toString(),
+                 QStringLiteral("The new certificate of the stagenet node kernal is trusted. The next start uses it."));
+        QVERIFY(bridge.nodePins().isEmpty());
+        QVERIFY(!stateOf(bridge).contains("node_pins"));
+
+        // What the pilot was sent: each answer names exactly the node and the
+        // certificate shown, and nothing else.
+        QFile commands(data() + "/commands");
+        QVERIFY(commands.open(QIODevice::ReadOnly));
+        QStringList accepts;
+        for (const QByteArray& raw : commands.readAll().split('\n')) {
+            const QJsonObject cmd = QJsonDocument::fromJson(raw).object();
+            if (cmd.value("cmd").toString() != "accept_node_pin")
+                continue;
+            QCOMPARE(cmd.keys(), (QStringList { "cmd", "fingerprint", "id", "node" }));
+            accepts << cmd.value("node").toString() + "=" + cmd.value("fingerprint").toString().left(1);
+        }
+        QCOMPARE(accepts, (QStringList { "monerodevs-2=c", "kernal=b", "kernal=d" }));
+        QCOMPARE(countLog("trusts the new certificate of the node"), 3);
+        shutDown(bridge);
+    }
+
+    void twoWaitingNodesJoinWhileTheFakeRuns()
+    {
+        // 0.2.1 end to end with the fake (design 1.8, 1.10, D4): monerodevs-2
+        // and kernal show new certificates, so observers 2 and 5 wait and 1,
+        // 3 and 4 run. Both questions are kept while the stack runs; each
+        // answer drops only its own question and says the observers start
+        // now; the stack keeps running throughout.
+        if (!fakeTakesSeveralNodePins())
+            QSKIP("the fake does not take a list in XMR_FAKE_NODE_PIN yet");
+        PilotBridge bridge(options({ { "XMR_FAKE_MODE", "stagenet" }, { "XMR_FAKE_NODE_PIN", "monerodevs-2,kernal" } }));
+        QSignalSpy notices(&bridge, &PilotBridge::notice);
+        bridge.start();
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
+        track(fakePid());
+        QTRY_VERIFY_WITH_TIMEOUT(!bridge.stateJson().isEmpty(), 10000);
+        const auto phase = [&] { return stateOf(bridge).value("stack").toObject().value("phase").toString(); };
+        const auto nodes = [&] {
+            QStringList seen;
+            for (const QJsonValue& v : stateOf(bridge).value("node_pins").toArray())
+                seen << v.toObject().value("node").toString();
+            seen.sort();
+            return seen;
+        };
+        bridge.command("start");
+        QTRY_COMPARE_WITH_TIMEOUT(phase(), QStringLiteral("running"), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(nodes(), (QStringList { "kernal", "monerodevs-2" }), 5000);
+        bridge.command("status");
+        QTest::qWait(300);
+        QCOMPARE(phase(), QStringLiteral("running"));
+        QCOMPARE(nodes(), (QStringList { "kernal", "monerodevs-2" }));
+        const auto answer = [&](const char* node) {
+            QString got;
+            for (const NodePin& p : bridge.nodePins())
+                got = p.node == QLatin1String(node) ? p.got : got;
+            QCOMPARE(got, renewed(node));
+            // The fake's other notices (its LEZ setup) come in between: the
+            // answer's is looked for among those after the call.
+            const int before = int(notices.count());
+            const QString text = QStringLiteral("The new certificate of the stagenet node %1 is trusted. "
+                                                "The observers that waited only for it start now.").arg(QLatin1String(node));
+            const auto heard = [&] {
+                for (int i = before; i < notices.count(); ++i) {
+                    if (notices.at(i).at(0).toString() == "info" && notices.at(i).at(1).toString() == text)
+                        return true;
+                }
+                return false;
+            };
+            bridge.acceptNodePin(QString::fromLatin1(node), got);
+            QTRY_VERIFY2_WITH_TIMEOUT(heard(), qPrintable(text), 5000);
+        };
+        // A QCOMPARE in the lambda returns from it only.
+        answer("monerodevs-2");
+        if (QTest::currentTestFailed())
+            return;
+        QTRY_COMPARE_WITH_TIMEOUT(nodes(), (QStringList { "kernal" }), 5000);
+        QCOMPARE(phase(), QStringLiteral("running"));
+        answer("kernal");
+        if (QTest::currentTestFailed())
+            return;
+        QTRY_VERIFY_WITH_TIMEOUT(bridge.nodePins().isEmpty(), 5000);
+        QVERIFY(!stateOf(bridge).contains("node_pins"));
+        QTest::qWait(300);
+        QCOMPARE(phase(), QStringLiteral("running"));
+        const QJsonObject accepted = readJson(data() + "/stagenet/node-pins-accepted.json").toObject();
+        QCOMPARE(accepted.value("monerodevs-2").toString(), renewed("monerodevs-2"));
+        QCOMPARE(accepted.value("kernal").toString(), renewed("kernal"));
         shutDown(bridge);
     }
 
@@ -869,6 +1186,9 @@ private Q_SLOTS:
         QTRY_VERIFY_WITH_TIMEOUT(bridge.isRunning(), 15000);
         QVERIFY(!bridge.isFake());
         QCOMPARE(countLog("xmr-pilot said hello: protocol 2, version <path>"), 1);
+        // A hello without the package's words (D24): each "?", and no ", fake".
+        QCOMPARE(countLog("said hello: protocol 2, version <path>, package ?, platform ?, resources ?"), 1);
+        QCOMPARE(countLog(", fake"), 0);
         QCOMPARE(countLog("secret-build"), 0);
         QTRY_VERIFY_WITH_TIMEOUT(notices.count() >= 1, 15000);
         QCOMPARE(notices.at(0).at(1).toString(), QStringLiteral("after the long line"));

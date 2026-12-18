@@ -8,6 +8,9 @@
 //! xmr-observer serve --data DIR [--ringdb-dir DIR]
 //!                                          run with DIR/observer.json
 //! xmr-observer tls-fingerprint HOST:PORT   print a daemon's TLS certificate SHA-256
+//! xmr-observer tls-verify HOST:PORT --roots kernal|boldsuck
+//!                                          check a daemon's certificate against a compiled-in
+//!                                          root set and its host name; print {valid, fingerprint, reason}
 //! ```
 //!
 //! Alpha: every observer runs on the operator's own Mac; secrets are 0600
@@ -30,15 +33,16 @@ use std::time::{Duration, Instant};
 
 use xmr_attest_protocol::{bip340, hex};
 use xmr_monero::daemon::DaemonClient;
-use xmr_monero::wallet::{WalletNetwork, WalletRpc, WalletRpcConfig};
+use xmr_monero::tls::{self, CaRefusal, Roots};
+use xmr_monero::wallet::{WalletError, WalletNetwork, WalletRpc, WalletRpcConfig};
 use zeroize::Zeroizing;
 
-use crate::backend::ManagedWallets;
+use crate::backend::{ManagedWallets, Repin, Wallets};
 use crate::config::Config;
-use crate::service::Observer;
+use crate::service::{Observer, Reverify};
 use crate::store::{private_dir, read_secret, write_private, Store};
 
-const USAGE: &str = "usage: xmr-observer (init | public-key | api-fingerprint) --data DIR | xmr-observer serve --data DIR [--ringdb-dir DIR] | xmr-observer tls-fingerprint HOST:PORT";
+const USAGE: &str = "usage: xmr-observer (init | public-key | api-fingerprint) --data DIR | xmr-observer serve --data DIR [--ringdb-dir DIR] | xmr-observer tls-fingerprint HOST:PORT | xmr-observer tls-verify HOST:PORT --roots kernal|boldsuck";
 
 fn data_dir(args: &[String]) -> Result<PathBuf, String> {
     match args {
@@ -525,15 +529,24 @@ const WALLET_RPC_PARENT: &str = "XMR_OBSERVER_WALLET_RPC_PARENT";
 #[cfg(target_os = "linux")]
 const SELF_EXE: &str = "/proc/self/exe";
 
-/// Route the wallet RPC's start through [`exec_wallet_rpc`]. Called from
-/// `serve` on its main thread before any other thread exists (setting the
-/// environment is then safe), and the child is started from that thread:
-/// Linux sends the parent-death signal when the thread that forked the
-/// child ends, and the main thread ends with the process.
+/// Prepare the wallet RPC's starts through [`exec_wallet_rpc`]: name the
+/// real binary and this observer in the environment. Called from `serve` on
+/// its main thread before any other thread exists (setting the environment
+/// is then safe). Every start is made from that thread too, the later
+/// re-pin restarts of a CA node included (`http::serve` runs the observer's
+/// work on the calling thread): Linux sends the parent-death signal when
+/// the thread that forked the child ends, and the main thread ends with the
+/// process.
+#[cfg(target_os = "linux")]
+fn parent_death_env(binary: &Path) {
+    std::env::set_var(WALLET_RPC_EXEC, binary);
+    std::env::set_var(WALLET_RPC_PARENT, std::process::id().to_string());
+}
+
+/// Route one wallet RPC start through [`exec_wallet_rpc`] (after
+/// [`parent_death_env`]).
 #[cfg(target_os = "linux")]
 fn via_parent_death_exec(wallet_cfg: &mut WalletRpcConfig) {
-    std::env::set_var(WALLET_RPC_EXEC, &wallet_cfg.binary);
-    std::env::set_var(WALLET_RPC_PARENT, std::process::id().to_string());
     wallet_cfg.binary = PathBuf::from(SELF_EXE);
 }
 
@@ -579,27 +592,21 @@ impl Drop for PidFile {
 /// `parent_death` (Linux; `serve` sets it, the tests do not): start the
 /// child through [`exec_wallet_rpc`], so that it stops when the observer
 /// dies. `ringdb` is the child's `--shared-ringdb-dir` (review RS L1; see
-/// [`serve_args`]); `None` gives `<data>/wallets/ringdb`.
-fn start_wallet_rpc(dir: &Path, cfg: &Config, ringdb: Option<&Path>, parent_death: bool) -> Result<(PidFile, WalletRpc, PathBuf), String> {
+/// [`serve_args`]); `None` gives `<data>/wallets/ringdb`. `pin` is the
+/// daemon's pin ([`wallet_rpc_config`]): the configured one, or for a CA
+/// node the fingerprint that has just passed the CA check (design 2.5 D8).
+fn start_wallet_rpc(
+    dir: &Path,
+    cfg: &Config,
+    pin: Option<[u8; 32]>,
+    ringdb: Option<&Path>,
+    parent_death: bool,
+) -> Result<(PidFile, WalletRpc, PathBuf), String> {
     let data = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let wallets_dir = data.join("wallets");
     private_dir(&wallets_dir).map_err(|e| e.to_string())?;
-    // monero-wallet-rpc logs agreement addresses, amounts and txids even at
-    // level 0, so its log lives with the secrets and is never exported.
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut wallet_cfg = WalletRpcConfig {
-        binary: cfg.wallet_rpc_binary.clone(),
-        network: match cfg.network {
-            xmr_attest_protocol::Network::Stagenet => WalletNetwork::Stagenet,
-            _ => WalletNetwork::Regtest,
-        },
-        daemon_address: cfg.daemon.host_port().to_string(),
-        daemon_tls_pin: cfg.daemon.tls_pin,
-        trusted_daemon: cfg.daemon.is_loopback(),
-        wallet_dir: wallets_dir.clone(),
-        port: cfg.wallet_rpc_port,
-        log_file: data.join("secrets").join("wallet-rpc.log"),
-    };
+    let mut wallet_cfg = wallet_rpc_config(&data, cfg, pin);
     let pid_path = data.join("wallet-rpc.pid");
     stop_stale_wallet_rpc(&pid_path, &wallet_cfg)?;
     #[cfg(target_os = "linux")]
@@ -614,6 +621,152 @@ fn start_wallet_rpc(dir: &Path, cfg: &Config, ringdb: Option<&Path>, parent_deat
     pid_file.write(&RunRecord::of_child(rpc.pid()))?;
     rpc.wait_ready().map_err(|e| format!("wallet RPC: {e:?}"))?;
     Ok((pid_file, rpc, wallets_dir))
+}
+
+/// The wallet RPC's settings in the canonical data directory `data`. Its
+/// daemon is trusted only on loopback (read from the URL), and gets TLS
+/// pinned to `pin` otherwise: wallet-rpc checks no host name with a CA file,
+/// so a CA node's wallet RPC gets a pin too (design 2.5 D8), and xmr-monero
+/// refuses a start off loopback without one.
+fn wallet_rpc_config(data: &Path, cfg: &Config, pin: Option<[u8; 32]>) -> WalletRpcConfig {
+    WalletRpcConfig {
+        binary: cfg.wallet_rpc_binary.clone(),
+        network: match cfg.network {
+            xmr_attest_protocol::Network::Stagenet => WalletNetwork::Stagenet,
+            _ => WalletNetwork::Regtest,
+        },
+        daemon_address: cfg.daemon.host_port().to_string(),
+        daemon_tls_pin: pin,
+        trusted_daemon: cfg.daemon.is_loopback(),
+        wallet_dir: data.join("wallets"),
+        port: cfg.wallet_rpc_port,
+        // monero-wallet-rpc logs agreement addresses, amounts and txids even
+        // at level 0, so its log lives with the secrets and is never exported.
+        log_file: data.join("secrets").join("wallet-rpc.log"),
+    }
+}
+
+// ---- A daemon checked by its certificate authority (design 2.5 D8, outcome B)
+
+/// How long one CA check of the daemon may take, at the start and at each
+/// re-verify (it holds the observer's thread, shown as busy "recheck").
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How soon a CA node is checked again while its wallet RPC does not run:
+/// not verified yet, or its restart failed (design 2.5).
+const UNVERIFIED_RETRY: Duration = Duration::from_secs(30);
+
+/// One CA check of the configured daemon: the SHA-256 of a leaf that has
+/// just passed it ([`tls::verified_fingerprint`]; tests script it).
+type Verify = Box<dyn FnMut() -> Result<[u8; 32], CaRefusal>>;
+
+/// One line to stderr, never a panic (as `http.rs`).
+fn log(observer_id: &str, line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "[{observer_id}] {line}");
+}
+
+/// A CA node's wallet RPC and its re-verify (design 2.5 D8, outcome B).
+/// The daemon is verified first; the wallet RPC then starts pinned to that
+/// fingerprint. A node that cannot be verified now (unreachable, or a
+/// certificate that fails the check): no wallet RPC, wallet calls fail as
+/// retryable `WalletUnavailable`, and the re-verify tries every 30 s. No
+/// unverified certificate is ever pinned. Every start, the later ones
+/// included, goes through `start`, which owns the pid file. A stale wallet
+/// RPC a crashed run left is stopped here even when none starts now.
+fn ca_wallets(
+    dir: &Path,
+    cfg: &Config,
+    ringdb: Option<&Path>,
+    parent_death: bool,
+    mut verify: Verify,
+) -> Result<(ManagedWallets, Reverify<ManagedWallets>), String> {
+    let data = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let id = cfg.observer_id.clone();
+    let mut pid_file: Option<PidFile> = None;
+    let (start_dir, start_cfg, start_ringdb) = (data.clone(), cfg.clone(), ringdb.map(Path::to_path_buf));
+    let start = Box::new(move |fp: &[u8; 32]| -> Result<WalletRpc, WalletError> {
+        // The previous wallet RPC has stopped (`Repin::start`): its record goes.
+        drop(pid_file.take());
+        let (pf, rpc, _) = start_wallet_rpc(&start_dir, &start_cfg, Some(*fp), start_ringdb.as_deref(), parent_death)
+            .map_err(WalletError::Spawn)?;
+        pid_file = Some(pf);
+        Ok(rpc)
+    });
+    let mut repin = Repin { daemon_address: cfg.daemon.host_port().to_string(), start };
+    let wallets_dir = data.join("wallets");
+    let (wallets, pinned) = match verify() {
+        Ok(fp) => {
+            log(&id, format_args!("daemon certificate verified ({}); the wallet RPC is pinned to it", hex::encode(&fp)));
+            let rpc = (repin.start)(&fp).map_err(|e| format!("wallet RPC: {e:?}"))?;
+            (ManagedWallets::new(rpc, wallets_dir).with_repin(repin), Some(fp))
+        }
+        Err(refusal) => {
+            log(&id, format_args!("{}; no wallet RPC until it passes (next try in 30 s)", refusal_line(&refusal)));
+            private_dir(&wallets_dir).map_err(|e| e.to_string())?;
+            stop_stale_wallet_rpc(&data.join("wallet-rpc.pid"), &wallet_rpc_config(&data, cfg, None))?;
+            (ManagedWallets::waiting(wallets_dir, repin), None)
+        }
+    };
+    let recheck = Duration::from_secs(cfg.recheck_seconds);
+    let mut pinned = pinned;
+    let due = Instant::now() + if pinned.is_some() { recheck } else { UNVERIFIED_RETRY };
+    let run = Box::new(move |w: &mut ManagedWallets| refresh_daemon_pin(&id, w, &mut pinned, &mut verify, recheck));
+    Ok((wallets, Reverify { due, run }))
+}
+
+/// A refusal as a log line names it.
+fn refusal_line(refusal: &CaRefusal) -> String {
+    match refusal.seen() {
+        Some(fp) => format!("daemon certificate {} refused by the CA check: {}", hex::encode(&fp), refusal.reason()),
+        None => format!("daemon certificate not verified: {}", refusal.reason()),
+    }
+}
+
+/// The idle re-verify of a CA node (design 2.5 D8; run by the observer's
+/// thread between requests, [`Reverify`]). It checks the node again, and
+/// when a CA-valid certificate is not the one the wallet RPC is pinned to (a
+/// renewal), or no wallet RPC runs, it re-pins with
+/// [`Wallets::repin_daemon`]: `set_daemon` with the new pin, a restart if
+/// that fails, a start if none runs. A certificate that fails the check
+/// changes nothing. `pinned` is the fingerprint the wallet RPC has. Returns
+/// how long until the next check: `recheck` while the wallet RPC runs, 30 s
+/// while it does not.
+fn refresh_daemon_pin<W: WalletsRunning>(
+    id: &str,
+    w: &mut W,
+    pinned: &mut Option<[u8; 32]>,
+    verify: &mut Verify,
+    recheck: Duration,
+) -> Duration {
+    match verify() {
+        Ok(fp) if *pinned == Some(fp) && w.running() => {}
+        Ok(fp) => match w.repin_daemon(fp) {
+            Ok(()) => {
+                log(id, format_args!("daemon certificate verified ({}); the wallet RPC is pinned to it", hex::encode(&fp)));
+                *pinned = Some(fp);
+            }
+            Err(e) => log(id, format_args!("re-pinning the wallet RPC to {} failed: {e:?}", hex::encode(&fp))),
+        },
+        Err(refusal) => log(id, format_args!("{}; the wallet RPC's pin is unchanged", refusal_line(&refusal))),
+    }
+    if w.running() {
+        recheck
+    } else {
+        UNVERIFIED_RETRY
+    }
+}
+
+/// [`Wallets`] that can say whether a wallet RPC runs (the re-verify's
+/// view of [`ManagedWallets`]; a test double elsewhere).
+trait WalletsRunning: Wallets {
+    fn running(&self) -> bool;
+}
+
+impl WalletsRunning for ManagedWallets {
+    fn running(&self) -> bool {
+        self.rpc.is_running()
+    }
 }
 
 #[cfg(test)]
@@ -694,7 +847,7 @@ mod wallet_rpc_start_tests {
         // crash.
         let pid = match how {
             "now" => {
-                let started = start_wallet_rpc(data, &cfg, None, false).expect("start");
+                let started = start_wallet_rpc(data, &cfg, cfg.daemon.pin(), None, false).expect("start");
                 let pid = started.1.pid();
                 std::mem::forget(started);
                 pid
@@ -772,7 +925,7 @@ mod wallet_rpc_start_tests {
         // `serve --data observer-1` from `dir`, then a crash; then a restart
         // with `--data /DIR/observer-1/.` from elsewhere.
         let orphan = crash_after_start("now", &dir, "observer-1", &binary, 47911);
-        let started = start_wallet_rpc(&dir.join("observer-1").join("."), &config(&binary, 47911), None, false);
+        let started = start_wallet_rpc(&dir.join("observer-1").join("."), &config(&binary, 47911), None, None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &dir.join("observer-1").join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -790,7 +943,7 @@ mod wallet_rpc_start_tests {
         let binary = offline_wallet_rpc(&dir);
         let data = dir.join("observer-1");
         let orphan = crash_after_start("now", &dir, &data.to_string_lossy(), &binary, 47912);
-        let started = start_wallet_rpc(&data, &config(&binary, 47912), None, false);
+        let started = start_wallet_rpc(&data, &config(&binary, 47912), None, None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &data.join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir.parent().expect("scratch"));
     }
@@ -805,7 +958,7 @@ mod wallet_rpc_start_tests {
         let orphan = crash_after_start("now", &dir, &data.to_string_lossy(), &binary, 47913);
         // As after a crash between the child's start and its pid file.
         fs::remove_file(data.join("wallet-rpc.pid")).expect("pid file");
-        let started = start_wallet_rpc(&data, &config(&binary, 47913), None, false);
+        let started = start_wallet_rpc(&data, &config(&binary, 47913), None, None, false);
         check_restarted(&orphan, started.expect("the restart stops the orphan"), &data.join("wallet-rpc.pid"));
         let _ = fs::remove_dir_all(dir);
     }
@@ -820,7 +973,7 @@ mod wallet_rpc_start_tests {
         // Left by the code before WALLET-V3, started as `--data observer-1`:
         // its arguments show no path this check can match.
         let orphan = crash_after_start("before-v3", &dir, "observer-1", &binary, 47914);
-        let err = start_wallet_rpc(&data, &config(&binary, 47914), None, false).err().expect("the start must refuse");
+        let err = start_wallet_rpc(&data, &config(&binary, 47914), None, None, false).err().expect("the start must refuse");
         println!("{err}");
         assert!(err.contains(&format!("pid {}", orphan.0)), "{err}");
         assert!(alive(orphan.0), "a process that is not provably ours was stopped");
@@ -840,7 +993,7 @@ mod wallet_rpc_start_tests {
         fs::create_dir(&data).expect("data dir");
         let pid_path = data.join("wallet-rpc.pid");
         let (data2, cfg) = (data.clone(), config(&binary, 47915));
-        let starting = thread::spawn(move || start_wallet_rpc(&data2, &cfg, None, false).map(|_| ()));
+        let starting = thread::spawn(move || start_wallet_rpc(&data2, &cfg, None, None, false).map(|_| ()));
         let deadline = Instant::now() + Duration::from_secs(5);
         let pid = loop {
             if let Some(pid) = fs::read_to_string(&pid_path).ok().and_then(|t| RunRecord::parse(&t)).map(|r| r.pid) {
@@ -1021,7 +1174,7 @@ fn lock_data_dir(dir: &Path) -> Result<fs::File, String> {
 }
 
 fn daemon_client(d: &config::DaemonEndpoint) -> Result<DaemonClient, String> {
-    DaemonClient::new(&d.url, Duration::from_secs(30), d.tls_pin)
+    DaemonClient::with_tls(&d.url, Duration::from_secs(30), d.tls_pin.as_ref())
 }
 
 fn cmd_serve(dir: &Path, ringdb: Option<&Path>) -> Result<(), String> {
@@ -1034,27 +1187,78 @@ fn cmd_serve(dir: &Path, ringdb: Option<&Path>) -> Result<(), String> {
     let store = Store::open(dir, &cfg.observer_id)?;
     // Before the wallet RPC starts: a broken API identity fails here.
     let api = api_tls::open_or_create(dir)?;
-
-    let (_pid_file, rpc, wallets_dir) = start_wallet_rpc(dir, &cfg, ringdb, true)?;
+    // Before any thread exists (see the function).
+    #[cfg(target_os = "linux")]
+    parent_death_env(&cfg.wallet_rpc_binary);
 
     let chain = daemon_client(&cfg.daemon)?;
     let cross: Option<Box<dyn backend::Chain>> = match &cfg.cross_check_daemon {
         Some(d) => Some(Box::new(daemon_client(d)?)),
         None => None,
     };
+    // Loopback or pin mode: the wallet RPC as in 0.2.0, its pid file kept
+    // here. CA mode: verified first, pinned to what passed (design 2.5 D8);
+    // the pid file is kept by its starts.
+    let mut _pid_file = None;
+    let (wallets, reverify) = match cfg.daemon.ca() {
+        None => {
+            let (pid_file, rpc, wallets_dir) = start_wallet_rpc(dir, &cfg, cfg.daemon.pin(), ringdb, true)?;
+            _pid_file = Some(pid_file);
+            (ManagedWallets::new(rpc, wallets_dir), None)
+        }
+        Some((roots, host, port)) => {
+            let host = host.to_string();
+            let verify: Verify = Box::new(move || tls::verified_fingerprint(&host, port, roots, VERIFY_TIMEOUT));
+            let (wallets, reverify) = ca_wallets(dir, &cfg, ringdb, true, verify)?;
+            (wallets, Some(reverify))
+        }
+    };
     let api_port = cfg.api_port;
-    let mut obs = Observer::new(cfg, chain, cross, ManagedWallets::new(rpc, wallets_dir), store, key)?;
+    let mut obs = Observer::new(cfg, chain, cross, wallets, store, key)?;
+    obs.reverify = reverify;
     let result = http::serve(&mut obs, api_port, &token, api.server);
     let Observer { wallets, .. } = obs;
     wallets.rpc.stop();
     result
 }
 
-fn cmd_tls_fingerprint(target: &str) -> Result<(), String> {
+fn host_and_port(target: &str) -> Result<(&str, u16), String> {
     let (host, port) = target.rsplit_once(':').ok_or("expected HOST:PORT")?;
     let port: u16 = port.parse().map_err(|_| "bad port")?;
+    Ok((host, port))
+}
+
+fn cmd_tls_fingerprint(target: &str) -> Result<(), String> {
+    let (host, port) = host_and_port(target)?;
     let fp = xmr_monero::tls::fetch_fingerprint(host, port, Duration::from_secs(20))?;
     println!("{}", hex::encode(&fp));
+    Ok(())
+}
+
+/// `tls-verify`'s one line (design 2.4 D7), in this key order:
+/// `{"valid":true|false,"fingerprint":HEX,"reason":null|"unknown_issuer"|
+/// "not_valid_for_name"|"expired"|"<text>"}`. An error when no certificate
+/// was seen (nothing to judge): the command then prints nothing and exits 1.
+fn tls_verify_line(result: &Result<[u8; 32], CaRefusal>) -> Result<String, String> {
+    let (valid, fp, reason) = match result {
+        Ok(fp) => (true, *fp, serde_json::Value::Null),
+        Err(refusal) => match refusal.seen() {
+            Some(fp) => (false, fp, serde_json::Value::String(refusal.reason())),
+            None => return Err(format!("no certificate seen: {}", refusal.reason())),
+        },
+    };
+    Ok(format!("{{\"valid\":{valid},\"fingerprint\":\"{}\",\"reason\":{reason}}}", hex::encode(&fp)))
+}
+
+/// `xmr-observer tls-verify HOST:PORT --roots NAME`: one TLS handshake that
+/// checks the chain against the compiled-in root set NAME, the validity
+/// dates and HOST (design 2.4 D7); exits 0 whenever a certificate was seen.
+fn cmd_tls_verify(target: &str, roots: &str) -> Result<(), String> {
+    let (host, port) = host_and_port(target)?;
+    let names = Roots::ALL.map(Roots::name).join(" or ");
+    let roots = Roots::from_name(roots).ok_or_else(|| format!("--roots: expected {names}"))?;
+    let line = tls_verify_line(&tls::verified_fingerprint(host, port, roots, Duration::from_secs(20)))?;
+    println!("{line}");
     Ok(())
 }
 
@@ -1083,6 +1287,10 @@ fn main() {
         Some("serve") => serve_args(&args[2..]).and_then(|(d, r)| cmd_serve(&d, r.as_deref())),
         Some("tls-fingerprint") => match args.get(2..) {
             Some([t]) => cmd_tls_fingerprint(t),
+            _ => Err(USAGE.to_string()),
+        },
+        Some("tls-verify") => match args.get(2..) {
+            Some([t, flag, roots]) if flag == "--roots" => cmd_tls_verify(t, roots),
             _ => Err(USAGE.to_string()),
         },
         _ => Err(USAGE.to_string()),
@@ -1146,7 +1354,7 @@ mod ringdb_tests {
         drop(f);
         let data = dir.join("observer-1");
         fs::create_dir_all(&data).expect("data");
-        let e = start_wallet_rpc(&data, &config(&bin, 19703), ringdb, false).err().expect("the stand-in never answers");
+        let e = start_wallet_rpc(&data, &config(&bin, 19703), None, ringdb, false).err().expect("the stand-in never answers");
         assert!(e.contains("wallet RPC"), "{e}");
         fs::read_to_string(&out).expect("the stand-in ran").lines().map(str::to_string).collect()
     }
@@ -1179,5 +1387,433 @@ mod ringdb_tests {
         let fallback = dir.join("observer-1/wallets/ringdb");
         assert_eq!(values_of(&args, "--shared-ringdb-dir"), vec![fallback.display().to_string()], "{args:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ca_tests {
+    //! A daemon checked by its certificate authority (design 2.4 D7, 2.5 D8,
+    //! 2.8): `tls-verify`'s line against C2a's test CA server, the wallet
+    //! RPC pinned to the verified fingerprint, the re-verify and its re-pin,
+    //! and a node that cannot be verified at start. The socket tests bind
+    //! ports of 127.0.0.1:19400-19499 (C2b's block; `XMR_TEST_PORTS`
+    //! chooses another) and start a python3 stand-in wallet RPC, so they are
+    //! ignored; run them outside the sandbox with
+    //! `cargo test -p xmr-observer ca_tests -- --ignored`.
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::os::unix::fs::PermissionsExt;
+    use std::rc::Rc;
+
+    use serde_json::Value;
+    use xmr_attest_protocol::{Network, Observer as RegObserver, Registry};
+    use xmr_monero::tls::testing::{serve as serve_tls, TestPki};
+    use xmr_monero::tls::DaemonTls;
+    use xmr_monero::wallet::{OwnedOutput, WalletTransfer};
+
+    use super::*;
+    use crate::config::DaemonEndpoint;
+
+    // ---- tls-verify
+
+    #[test]
+    fn tls_verify_prints_valid_fingerprint_and_reason_in_that_order() {
+        let fp = [0xab; 32];
+        let hexfp = "ab".repeat(32);
+        let line = |r: Result<[u8; 32], CaRefusal>| tls_verify_line(&r);
+        assert_eq!(line(Ok(fp)), Ok(format!("{{\"valid\":true,\"fingerprint\":\"{hexfp}\",\"reason\":null}}")));
+        for (refusal, reason) in [
+            (CaRefusal::UnknownIssuer { seen: fp }, "unknown_issuer"),
+            (CaRefusal::NotValidForName { seen: fp }, "not_valid_for_name"),
+            (CaRefusal::Expired { seen: fp }, "expired"),
+        ] {
+            assert_eq!(line(Err(refusal)), Ok(format!("{{\"valid\":false,\"fingerprint\":\"{hexfp}\",\"reason\":\"{reason}\"}}")));
+        }
+        // Another refusal's text is a JSON string, escaped.
+        let other = line(Err(CaRefusal::Other { seen: Some(fp), why: "bad \"chain\"\n".into() })).expect("a certificate was seen");
+        let v: Value = serde_json::from_str(&other).expect("one JSON line");
+        assert_eq!((v["valid"].as_bool(), v["fingerprint"].as_str(), v["reason"].as_str()), (Some(false), Some(hexfp.as_str()), Some("bad \"chain\"\n")));
+        assert!(!other.contains('\n'));
+        // No certificate seen: nothing to print, exit 1.
+        let e = line(Err(CaRefusal::Other { seen: None, why: "connection refused".into() })).expect_err("nothing seen");
+        assert!(e.contains("connection refused"), "{e}");
+    }
+
+    /// A port of the test block, or of `XMR_TEST_PORTS`, within
+    /// `offset..offset + 10` of its first port, that is free now.
+    fn free_port(offset: u16) -> u16 {
+        let range = std::env::var("XMR_TEST_PORTS").unwrap_or_else(|_| "19400-19499".into());
+        let (a, b) = range.split_once('-').expect("FIRST-LAST");
+        let (a, b): (u16, u16) = (a.parse().expect("port"), b.parse().expect("port"));
+        (a + offset..(a + offset + 10).min(b + 1))
+            .find(|&p| TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok())
+            .expect("a free test port")
+    }
+
+    /// A listener on a free port of `offset..offset + 10`.
+    fn listener(offset: u16) -> (TcpListener, u16) {
+        let port = free_port(offset);
+        (TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("bind"), port)
+    }
+
+    #[test]
+    #[ignore = "binds ports of 127.0.0.1:19400-19499 (or XMR_TEST_PORTS); run with --ignored"]
+    fn tls_verify_against_a_test_ca_server() {
+        let pki = TestPki::new("C2b");
+        let t = Duration::from_secs(10);
+        let verify = |host: &str, id, port_offset| {
+            let (l, port) = listener(port_offset);
+            let server = serve_tls(l, id, 1, "{}");
+            let r = tls::verified_fingerprint_with(host, port, pki.anchors(), t);
+            server.join().expect("server");
+            (r, port)
+        };
+        let parse = |r: &Result<[u8; 32], CaRefusal>| -> Value { serde_json::from_str(&tls_verify_line(r).expect("seen")).expect("json") };
+
+        // Valid: chain to the test root, the host in the SAN, in date.
+        let id = pki.leaf(&["localhost"], false);
+        let fp = hex::encode(&id.fingerprint);
+        let (r, _) = verify("localhost", id, 0);
+        assert_eq!(parse(&r), serde_json::json!({"valid": true, "fingerprint": fp, "reason": null}));
+
+        // Another host name than the certificate's.
+        let id = pki.leaf(&["node.example"], false);
+        let fp = hex::encode(&id.fingerprint);
+        let (r, _) = verify("localhost", id, 0);
+        assert_eq!(parse(&r), serde_json::json!({"valid": false, "fingerprint": fp, "reason": "not_valid_for_name"}));
+
+        // Expired.
+        let id = pki.leaf(&["localhost"], true);
+        let fp = hex::encode(&id.fingerprint);
+        let (r, _) = verify("localhost", id, 0);
+        assert_eq!(parse(&r), serde_json::json!({"valid": false, "fingerprint": fp, "reason": "expired"}));
+
+        // A root that is not the set's: the test CA under the compiled-in
+        // sets, as `tls-verify --roots kernal|boldsuck` runs it.
+        for roots in Roots::ALL {
+            let id = pki.leaf(&["localhost"], false);
+            let fp = hex::encode(&id.fingerprint);
+            let (l, port) = listener(0);
+            let server = serve_tls(l, id, 1, "{}");
+            let r = tls::verified_fingerprint("localhost", port, roots, t);
+            server.join().expect("server");
+            assert_eq!(parse(&r), serde_json::json!({"valid": false, "fingerprint": fp, "reason": "unknown_issuer"}), "{roots:?}");
+        }
+
+        // Nothing listening: no certificate, so tls-verify exits 1.
+        let port = free_port(0);
+        let r = tls::verified_fingerprint("localhost", port, Roots::Kernal, t);
+        assert!(tls_verify_line(&r).is_err(), "{r:?}");
+        assert!(cmd_tls_verify(&format!("localhost:{port}"), "kernal").is_err());
+        let e = cmd_tls_verify(&format!("localhost:{port}"), "mozilla").expect_err("unknown set");
+        assert!(e.contains("kernal or boldsuck"), "{e}");
+    }
+
+    // ---- the re-verify, against a wallet double
+
+    /// Results the CA check returns, in order.
+    fn scripted(results: Vec<Result<[u8; 32], CaRefusal>>) -> (Verify, Rc<RefCell<VecDeque<Result<[u8; 32], CaRefusal>>>>) {
+        let q = Rc::new(RefCell::new(VecDeque::from(results)));
+        let q2 = Rc::clone(&q);
+        (Box::new(move || q2.borrow_mut().pop_front().expect("a scripted CA check")), q)
+    }
+
+    fn unreachable_node() -> CaRefusal {
+        CaRefusal::Other { seen: None, why: "connection refused".into() }
+    }
+
+    /// A wallet double: whether its wallet RPC runs, the re-pins it got,
+    /// and whether the next one fails (a restart that failed).
+    struct Double {
+        running: bool,
+        repins: Vec<[u8; 32]>,
+        fail: bool,
+    }
+
+    impl Wallets for Double {
+        fn create(&mut self, _: &str, _: &str, _: &str, _: u64, _: &str) -> Result<(), WalletError> {
+            unimplemented!()
+        }
+        fn sync(&mut self, _: &str, _: &str) -> Result<u64, WalletError> {
+            unimplemented!()
+        }
+        fn address(&mut self) -> Result<String, WalletError> {
+            unimplemented!()
+        }
+        fn transfers_by_txid(&mut self, _: &[u8; 32]) -> Result<Option<Vec<WalletTransfer>>, WalletError> {
+            unimplemented!()
+        }
+        fn incoming(&mut self) -> Result<Vec<OwnedOutput>, WalletError> {
+            unimplemented!()
+        }
+        fn remove(&mut self, _: &str) -> Result<(), WalletError> {
+            unimplemented!()
+        }
+        fn repin_daemon(&mut self, fingerprint: [u8; 32]) -> Result<(), WalletError> {
+            self.repins.push(fingerprint);
+            if std::mem::take(&mut self.fail) {
+                self.running = false;
+                return Err(WalletError::Spawn("restart failed".into()));
+            }
+            self.running = true;
+            Ok(())
+        }
+    }
+
+    impl WalletsRunning for Double {
+        fn running(&self) -> bool {
+            self.running
+        }
+    }
+
+    #[test]
+    fn the_re_verify_re_pins_only_to_a_new_ca_valid_certificate() {
+        let (a, b, c) = ([0xa1; 32], [0xb2; 32], [0xc3; 32]);
+        let recheck = Duration::from_secs(600);
+        let (mut verify, left) = scripted(vec![
+            Ok(a),
+            Err(CaRefusal::UnknownIssuer { seen: c }),
+            Err(CaRefusal::Expired { seen: c }),
+            Err(unreachable_node()),
+            Ok(b),
+            Ok(b),
+        ]);
+        let mut w = Double { running: true, repins: vec![], fail: false };
+        let mut pinned = Some(a);
+        let mut step = |w: &mut Double| refresh_daemon_pin("observer-1", w, &mut pinned, &mut verify, recheck);
+        // The same certificate: nothing to do.
+        assert_eq!(step(&mut w), recheck);
+        // Certificates that fail the check, or none: the pin is unchanged.
+        for _ in 0..3 {
+            assert_eq!(step(&mut w), recheck);
+        }
+        assert!(w.repins.is_empty());
+        // A renewal that passes: re-pinned once.
+        assert_eq!(step(&mut w), recheck);
+        assert_eq!(step(&mut w), recheck);
+        assert_eq!(w.repins, vec![b]);
+        assert_eq!(pinned, Some(b));
+        assert!(left.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_node_not_verified_at_start_is_tried_every_30_s_and_never_pinned_unverified() {
+        let (a, x) = ([0xa1; 32], [0xee; 32]);
+        let recheck = Duration::from_secs(600);
+        let (mut verify, _) = scripted(vec![
+            Err(unreachable_node()),
+            Err(CaRefusal::UnknownIssuer { seen: x }),
+            Err(CaRefusal::NotValidForName { seen: x }),
+            Ok(a),
+            Ok(a),
+        ]);
+        let mut w = Double { running: false, repins: vec![], fail: true };
+        let mut pinned = None;
+        let mut step = |w: &mut Double| refresh_daemon_pin("observer-1", w, &mut pinned, &mut verify, recheck);
+        for _ in 0..3 {
+            assert_eq!(step(&mut w), UNVERIFIED_RETRY);
+        }
+        assert!(w.repins.is_empty(), "an unverified certificate was pinned");
+        // Verified, but the start fails: tried again in 30 s, then started.
+        assert_eq!(step(&mut w), UNVERIFIED_RETRY);
+        assert_eq!(step(&mut w), recheck);
+        assert_eq!(w.repins, vec![a, a]);
+        assert!(w.running);
+        assert_eq!(pinned, Some(a));
+        assert_eq!(UNVERIFIED_RETRY, Duration::from_secs(30));
+    }
+
+    // ---- the observer's wallet RPC for a CA node, with a stand-in
+
+    /// A stand-in `monero-wallet-rpc` (python3): it serves JSON-RPC over the
+    /// TLS pair it is given, without digest auth, records its start's
+    /// `--daemon-ssl*` and `--trusted-daemon` arguments and each call in
+    /// `calls.jsonl` in the observer's data folder, and refuses `set_daemon`
+    /// while `fail-set-daemon` exists there.
+    const STAND_IN: &str = r#"
+import json, os, ssl, sys, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+arg = lambda flag: args[args.index(flag) + 1] if flag in args else None
+base = os.path.dirname(os.path.abspath(arg("--wallet-dir")))
+def note(entry):
+    with open(os.path.join(base, "calls.jsonl"), "a") as f:
+        f.write(json.dumps(dict(entry, pid=os.getpid())) + "\n")
+note({"start": arg("--daemon-ssl-allowed-fingerprints"), "ssl": arg("--daemon-ssl"),
+      "trusted": "--trusted-daemon" in args, "daemon": arg("--daemon-address")})
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method, params = req["method"], req.get("params", {})
+        if method != "get_version":
+            note({"method": method, "params": params if method == "set_daemon" else None})
+        result = {"get_height": {"height": 201}}.get(method, {})
+        reply = {"jsonrpc": "2.0", "id": "0", "result": result}
+        if method == "set_daemon" and os.path.exists(os.path.join(base, "fail-set-daemon")):
+            reply = {"jsonrpc": "2.0", "id": "0", "error": {"code": -38, "message": "stand-in refuses"}}
+        body = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        if method == "stop_wallet":
+            threading.Thread(target=lambda: (time.sleep(0.2), os._exit(0))).start()
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(arg("--rpc-ssl-certificate"), arg("--rpc-ssl-private-key"))
+server = HTTPServer(("127.0.0.1", int(arg("--rpc-bind-port"))), H)
+server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
+"#;
+
+    fn scratch(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("xmr-observer-c2b-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("observer-1")).expect("scratch directory");
+        let dir = fs::canonicalize(&dir).expect("canonical scratch directory");
+        let py = dir.join("stand_in.py");
+        fs::write(&py, STAND_IN).expect("stand-in");
+        let bin = dir.join("monero-wallet-rpc");
+        fs::write(&bin, format!("#!/bin/sh\nexec /usr/bin/env python3 -I '{}' \"$@\"\n", py.display())).expect("stand-in");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).expect("stand-in");
+        (dir.join("observer-1"), bin)
+    }
+
+    /// An observer on stagenet whose daemon is a CA node (never contacted:
+    /// the CA check is scripted, and the stand-in reads no daemon).
+    fn ca_config(binary: &Path, port: u16) -> Config {
+        let me = RegObserver { observer_id: "observer-1".into(), public_key: bip340::public_key(&[1; 32]).expect("key") };
+        Config {
+            observer_id: "observer-1".into(),
+            network: Network::Stagenet,
+            daemon: DaemonEndpoint {
+                url: "https://node.example:38089".into(),
+                tls_pin: Some(DaemonTls::Ca { roots: Roots::Kernal, host: "node.example".into() }),
+            },
+            cross_check_daemon: None,
+            wallet_rpc_binary: binary.to_path_buf(),
+            wallet_rpc_port: port,
+            api_port: 1,
+            app_id: "xmr-pilot-test".into(),
+            min_confirmations: 10,
+            max_amount_atomic: 1,
+            max_not_after_lez_height: 1,
+            max_tip_age_seconds: 1800,
+            restore_span_blocks: 1,
+            recheck_seconds: 600,
+            registry: Registry::new(1, vec![me], 1).expect("registry"),
+        }
+    }
+
+    fn records(data: &Path) -> Vec<Value> {
+        let text = fs::read_to_string(data.join("calls.jsonl")).unwrap_or_default();
+        text.lines().map(|l| serde_json::from_str(l).expect("record")).collect()
+    }
+
+    /// The starts' pins (first 4 hex) and the calls, in order.
+    fn events(data: &Path) -> Vec<String> {
+        records(data)
+            .iter()
+            .filter(|c| !matches!(c["method"].as_str(), Some("auto_refresh" | "refresh" | "get_height")))
+            .map(|c| match (c["method"].as_str(), c["start"].as_str()) {
+                (Some("set_daemon"), _) => format!("set_daemon {}", &c["params"]["ssl_allowed_fingerprints"][0].as_str().expect("pin")[..4]),
+                (Some(m), _) => m.to_string(),
+                (None, Some(pin)) => format!("start {}", &pin[..4]),
+                (None, None) => "start without a pin".into(),
+            })
+            .collect()
+    }
+
+    /// As `serve` ends: the wallet RPC stops, then the rest (the starts'
+    /// pid file with it) is dropped.
+    fn stop(w: ManagedWallets) {
+        w.rpc.stop();
+    }
+
+    fn pid_in_file(data: &Path) -> Option<u32> {
+        RunRecord::parse(&fs::read_to_string(data.join("wallet-rpc.pid")).ok()?).map(|r| r.pid)
+    }
+
+    #[test]
+    #[ignore = "runs a python3 stand-in wallet RPC on a port of 127.0.0.1:19400-19499 (or XMR_TEST_PORTS); run with --ignored"]
+    fn a_ca_nodes_wallet_rpc_is_pinned_to_the_verified_certificate_and_re_pinned_once_at_a_renewal() {
+        let (data, bin) = scratch("pinned");
+        let cfg = ca_config(&bin, free_port(90));
+        let (a, b, c) = ([0xaa; 32], [0xbb; 32], [0xcc; 32]);
+        let (verify, left) = scripted(vec![Ok(a), Ok(a), Err(CaRefusal::UnknownIssuer { seen: c }), Ok(b), Ok(b)]);
+        let (mut w, mut reverify) = ca_wallets(&data, &cfg, None, false, verify).expect("started");
+
+        // Started with the verified fingerprint, over TLS, not trusted.
+        let start = &records(&data)[0];
+        assert_eq!(start["start"].as_str(), Some(hex::encode(&a).as_str()));
+        assert_eq!((start["ssl"].as_str(), start["trusted"].as_bool()), (Some("enabled"), Some(false)));
+        assert_eq!(start["daemon"].as_str(), Some("node.example:38089"));
+        let first = pid_in_file(&data).expect("pid file");
+        assert_eq!(start["pid"].as_u64(), Some(u64::from(first)));
+        let due = reverify.due.saturating_duration_since(Instant::now());
+        assert!(due > Duration::from_secs(590) && due <= Duration::from_secs(600), "{due:?}");
+
+        // The same certificate, then one that fails the check: nothing.
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(600));
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(600));
+        assert_eq!(events(&data), ["start aaaa"]);
+
+        // A wallet open, and a renewal whose set_daemon the stand-in
+        // refuses: the wallet RPC restarts once, pinned to the new leaf.
+        assert_eq!(w.sync("agreement-1", "pw"), Ok(201));
+        fs::write(data.join("fail-set-daemon"), "").expect("flag");
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(600));
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(600));
+        assert_eq!(events(&data), ["start aaaa", "open_wallet", "set_daemon bbbb", "stop_wallet", "start bbbb"]);
+        let second = pid_in_file(&data).expect("pid file");
+        assert_ne!(second, first);
+        assert!(!alive(first), "the first wallet RPC still runs");
+        assert!(left.borrow().is_empty());
+
+        stop(w);
+        drop(reverify);
+        assert!(!data.join("wallet-rpc.pid").exists(), "the pid file outlived the wallet RPC");
+        assert!(!alive(second));
+        let _ = fs::remove_dir_all(data.parent().expect("scratch"));
+    }
+
+    #[test]
+    #[ignore = "runs a python3 stand-in wallet RPC on a port of 127.0.0.1:19400-19499 (or XMR_TEST_PORTS); run with --ignored"]
+    fn a_ca_node_not_verified_at_start_gets_no_wallet_rpc_until_it_passes() {
+        let (data, bin) = scratch("waiting");
+        let cfg = ca_config(&bin, free_port(80));
+        let (a, x) = ([0xaa; 32], [0xee; 32]);
+        let (verify, left) = scripted(vec![Err(unreachable_node()), Err(CaRefusal::Expired { seen: x }), Ok(a)]);
+        let (mut w, mut reverify) = ca_wallets(&data, &cfg, None, false, verify).expect("serves without a wallet RPC");
+
+        // No wallet RPC: every wallet call fails, which the observer answers
+        // as retryable WalletUnavailable (service.rs `wallet_err`).
+        assert!(!w.rpc.is_running());
+        assert!(matches!(w.address(), Err(WalletError::Spawn(m)) if m.contains("not verified yet")));
+        assert!(w.sync("agreement-1", "pw").is_err());
+        assert!(records(&data).is_empty() && pid_in_file(&data).is_none());
+        let due = reverify.due.saturating_duration_since(Instant::now());
+        assert!(due > Duration::from_secs(25) && due <= Duration::from_secs(30), "{due:?}");
+
+        // A certificate that fails the check: still none, next try in 30 s.
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(30));
+        assert!(records(&data).is_empty(), "an unverified certificate was pinned");
+
+        // Verified: started with that fingerprint.
+        assert_eq!((reverify.run)(&mut w), Duration::from_secs(600));
+        assert_eq!(events(&data), ["start aaaa"]);
+        assert!(w.rpc.is_running());
+        assert_eq!(w.sync("agreement-1", "pw"), Ok(201));
+        assert!(left.borrow().is_empty());
+
+        stop(w);
+        assert!(!data.join("wallet-rpc.pid").exists());
+        let _ = fs::remove_dir_all(data.parent().expect("scratch"));
     }
 }

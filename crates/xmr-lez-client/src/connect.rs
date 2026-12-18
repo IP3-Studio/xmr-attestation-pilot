@@ -34,7 +34,10 @@ pub fn connect_with<T: Transport, P: ProcessProbe>(
     probe: &P,
 ) -> Connection<T> {
     let sequencer = match deployment.zone() {
-        None => SequencerState::Unknown { reason: "deployment.json has no zone_id yet".into() },
+        None => SequencerState::Unknown {
+            kind: crate::identity::UnknownKind::Unreadable,
+            reason: "deployment.json has no zone_id yet".into(),
+        },
         Some(zone) => check_sequencer(probe, &rpc, Path::new(&deployment.sequencer_home), deployment.port, &zone),
     };
     Connection { dir: dir.to_owned(), deployment, rpc, sequencer }

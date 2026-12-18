@@ -403,16 +403,25 @@ bool isMineCount(int blocks)
     return blocks >= 1 && blocks <= 100;
 }
 
+// Every whole-string check below is anchored with \A and \z: a "$" also
+// matches before a final newline, so "kernal\n" passed isNodeName (and a
+// fingerprint or a host with one passed theirs) until 0.2.1 (U1).
 bool isNodeName(const QString& node)
 {
-    static const QRegularExpression kNode(QStringLiteral("^[a-z0-9][a-z0-9-]{0,31}$"));
+    static const QRegularExpression kNode(QStringLiteral("\\A[a-z0-9][a-z0-9-]{0,31}\\z"));
     return kNode.match(node).hasMatch();
 }
 
 bool isFingerprint(const QString& fingerprint)
 {
-    static const QRegularExpression kHex(QStringLiteral("^[0-9a-f]{64}$"));
+    static const QRegularExpression kHex(QStringLiteral("\\A[0-9a-f]{64}\\z"));
     return kHex.match(fingerprint).hasMatch();
+}
+
+bool isHelloWord(const QString& word)
+{
+    static const QRegularExpression kWord(QStringLiteral("\\A[0-9a-z._-]{1,32}\\z"));
+    return kWord.match(word).hasMatch();
 }
 
 namespace {
@@ -421,7 +430,7 @@ namespace {
 // port 1..65535.
 bool isHostPort(const QString& hostPort)
 {
-    static const QRegularExpression kHostPort(QStringLiteral("^([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})$"));
+    static const QRegularExpression kHostPort(QStringLiteral("\\A([A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?):([0-9]{1,5})\\z"));
     const QRegularExpressionMatch m = kHostPort.match(hostPort);
     if (!m.hasMatch())
         return false;
@@ -485,6 +494,15 @@ PilotLine parsePilotLine(const QByteArray& raw)
             line.version = capped(object.value(QLatin1String("version")).toString(), 64);
             // Only a JSON true counts; a missing or other value is not fake.
             line.fake = object.value(QLatin1String("fake")).toBool(false);
+            // 0.2.1 (D24): for the hello's log line only. A missing or bad
+            // value stays "?"; it never makes the hello invalid.
+            const auto word = [&object](const char* key) {
+                const QJsonValue value = object.value(QLatin1String(key));
+                return value.isString() && isHelloWord(value.toString()) ? value.toString() : QStringLiteral("?");
+            };
+            line.packageVersion = word("package_version");
+            line.platform = word("platform");
+            line.resources = word("resources");
             return line;
         }
         if (event == QLatin1String("children")) {

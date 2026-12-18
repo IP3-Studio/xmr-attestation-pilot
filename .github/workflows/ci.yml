@@ -9,7 +9,8 @@
 #      Linux build sandbox has no /lib64 interpreter (RF M2);
 #   3. on the runner, from the extracted variant, with /nix unreadable:
 #      `--version` of each of the nine programs, then scripts/ci/e2e.sh (T6),
-#      then on Linux scripts/ci/linux-checks.sh (T7);
+#      then on Linux scripts/ci/linux-checks.sh (T7; it installs the .lgx
+#      with the lgpm that Basecamp 0.4.0 and 0.4.2 pin, 0.2.1 B42a);
 #   4. peak memory and `df -h` logged (RF M4); the release files and the logs
 #      uploaded as workflow artifacts (nothing is uploaded to a release).
 # Job `merge-check`: an unsigned `lgx merge` of the three files with the pinned
@@ -19,6 +20,8 @@
 # toolchains (devShell `tests`): `cargo test --locked --workspace`, the
 # lez/programs tests, the node tests, the fake pilot test and the e2e
 # driver's self-test (scripts/ci/e2e/test_driver.py).
+# Job `node-certificates` (informational, never failing; 0.2.1 Q6): the five
+# stagenet nodes' certificate sha256 from GitHub's runner, against EXPECTED.
 #
 # release.yml calls this workflow (workflow_call) for its build, so a release
 # is built and tested exactly as here, then attested and uploaded there.
@@ -451,6 +454,22 @@ jobs:
           import glob, json, os, sys, tarfile
           merged, out = sys.argv[1], sys.argv[2]
           MB = 10**6
+          # Size gates in MB (10^6 B), (warn, fail). The rule (0.2.1 design
+          # D20): warn above the largest measured size x 1.04, fail above
+          # x 1.15, each rounded up to 5 MB. The per-platform pair is the
+          # same as scripts/ci/check-static.sh's GATE_*; change both together.
+          # PLACEHOLDER until CI1 (outcome A, LEZ without RISC Zero's proving
+          # data): S-LEZ's darwin-arm64 build, .lgx 50,789,604 B and
+          # uncompressed 137,678,951 B, and for the merged file three
+          # platforms of that size (152.4 and 413.0 MB). CI1's sizes.json
+          # replaces them (CI2). v0.2.0: 135/150, 250/300, 400/450, 800/900.
+          GATES = {
+              "basis": "placeholder: S-LEZ darwin-arm64 (until CI1)",
+              "platform_lgx": [55, 60],
+              "platform_uncompressed": [145, 160],
+              "merged_lgx": [160, 180],
+              "merged_uncompressed": [430, 475],
+          }
           fails, warns = [], []
           def gate(what, n, warn, fail):
               if n > fail * MB: fails.append(f"{what} {n/MB:.1f} MB > {fail} MB")
@@ -465,18 +484,19 @@ jobs:
               with tarfile.open(path, "r:*") as t:
                   m = next(m for m in t.getmembers() if m.name in ("manifest.json", "./manifest.json"))
                   return json.load(t.extractfile(m))
-          sizes = {"unit": "bytes", "platforms": {}}
+          sizes = {"unit": "bytes", "platforms": {},
+                   "gates": {"unit": "MB (10^6 bytes), [warn, fail]", **GATES}}
           variant_of = {"darwin-arm64": "darwin-arm64", "linux-x86_64": "linux-amd64", "linux-aarch64": "linux-arm64"}
           for p, v in variant_of.items():
               f = f"xmr_attestation_alpha-{p}.lgx"
               n, u = os.path.getsize(f), uncompressed(f)
               sizes["platforms"][p] = {"file": f, "variant": v, "lgx_bytes": n, "uncompressed_bytes": u}
-              gate(f"{p} .lgx", n, 135, 150)
-              gate(f"{p} variant uncompressed", u, 250, 300)
+              gate(f"{p} .lgx", n, *GATES["platform_lgx"])
+              gate(f"{p} variant uncompressed", u, *GATES["platform_uncompressed"])
           n, u = os.path.getsize(merged), uncompressed(merged)
           sizes["merged"] = {"lgx_bytes": n, "uncompressed_bytes": u}
-          gate("merged .lgx", n, 400, 450)
-          gate("merged uncompressed", u, 800, 900)
+          gate("merged .lgx", n, *GATES["merged_lgx"])
+          gate("merged uncompressed", u, *GATES["merged_uncompressed"])
           man = manifest(merged)
           want = ["darwin-arm64", "linux-amd64", "linux-arm64"]
           got = sorted(man.get("main", {}).keys())
@@ -587,7 +607,7 @@ jobs:
           nix develop --no-update-lock-file .#tests --command \
             python3 -I -B basecamp/fake-pilot/test_fake_pilot.py 2>&1 | tee "$LOGS/fake-pilot.log"
 
-      - name: The e2e driver's /proc readers (scripts/ci/e2e/test_driver.py)
+      - name: The e2e driver's /proc readers and delay proxy (scripts/ci/e2e/test_driver.py)
         if: ${{ !cancelled() && steps.shell.outcome == 'success' }}
         run: |
           set -eu
@@ -596,7 +616,8 @@ jobs:
           umask 022
           # proc_cmdline, proc_ppid, processes and ancestors on a made-up
           # /proc tree. Without this step they run only inside the build
-          # job's Linux e2e (VR6-4).
+          # job's Linux e2e (VR6-4). Also the --slow-observer delay proxy
+          # (0.2.1 T6) on 127.0.0.1 ports the system picks.
           nix develop --no-update-lock-file .#tests --command \
             python3 -I -B scripts/ci/e2e/test_driver.py 2>&1 | tee "$LOGS/test-driver.log"
 
@@ -646,3 +667,68 @@ jobs:
           path: ${{ runner.temp }}/unit-logs/
           if-no-files-found: warn
           retention-days: 14
+
+  node-certificates:
+    # Informational, never failing (0.2.1 design Q6, R1-L4). The five
+    # stagenet nodes' certificates as GitHub's runner sees them, next to the
+    # shipped pins (EXPECTED in crates/xmr-pilot/src/pins.rs), so that CI1
+    # can compare the pins fetched from this Mac's network with a second
+    # network before they ship. One TLS handshake per node (openssl
+    # s_client), nothing kept open, no Monero RPC call and no wallet
+    # connection. "Verify return code" is the runner's own root store, for
+    # information only: the app checks kernal and boldsuck with its compiled-in
+    # roots and pins the monerodevs nodes.
+    name: Node certificates (informational)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: The nodes' certificate sha256 from this runner, against EXPECTED
+        run: |
+          set -u +e
+          layout=crates/xmr-pilot/src/layout.rs pins=crates/xmr-pilot/src/pins.rs
+          # NODES (name, operator, host, port) and EXPECTED (name, sha256)
+          # as the Rust sources list them.
+          nodes=$(grep -oE '\("[a-z0-9-]+", "[a-z0-9-]+", "[a-z0-9.-]+", [0-9]+\)' "$layout" | tr -d '(),"')
+          [ -n "$nodes" ] || { echo "::warning::no NODES entries found in $layout"; exit 0; }
+          tmp=$(mktemp -d)
+          same=0 differ=0 unseen=0
+          {
+            echo "### Node certificates from GitHub's runner (informational)"
+            echo
+            echo "| node | address | sha256 of the certificate (DER) | EXPECTED | runner's CA check | not after |"
+            echo "|---|---|---|---|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while read -r name _ host port; do
+            want=$(grep -oE "\(\"$name\", \"[0-9a-f]{64}\"\)" "$pins" | grep -oE '[0-9a-f]{64}')
+            timeout 20 openssl s_client -connect "$host:$port" -servername "$host" -verify_hostname "$host" \
+              < /dev/null > "$tmp/s_client.txt" 2> /dev/null
+            if ! openssl x509 -in "$tmp/s_client.txt" -out "$tmp/leaf.pem" 2> /dev/null; then
+              echo "$name $host:$port: no certificate seen from this runner"
+              echo "| $name | $host:$port | not seen | ${want:-none} | | |" >> "$GITHUB_STEP_SUMMARY"
+              unseen=$((unseen + 1))
+              continue
+            fi
+            fp=$(openssl x509 -in "$tmp/leaf.pem" -outform DER | sha256sum | cut -d' ' -f1)
+            verify=$(grep -m1 'Verify return code' "$tmp/s_client.txt" | sed 's/^ *Verify return code: //')
+            end=$(openssl x509 -in "$tmp/leaf.pem" -noout -enddate | sed 's/^notAfter=//')
+            if [ -z "$want" ]; then verdict="no EXPECTED entry"
+            elif [ "$fp" = "$want" ]; then verdict="same"; same=$((same + 1))
+            else verdict="DIFFERS"; differ=$((differ + 1)); fi
+            echo "$name $host:$port: sha256 $fp; EXPECTED ${want:-none}: $verdict"
+            openssl x509 -in "$tmp/leaf.pem" -noout -subject -issuer -startdate -enddate | sed 's/^/    /'
+            echo "    runner's CA check: $verify"
+            echo "| $name | $host:$port | \`$fp\` | $verdict | $verify | $end |" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$nodes"
+          rm -rf "$tmp"
+          echo "node certificates: $same same as EXPECTED, $differ differ, $unseen not seen (informational; this step never fails)" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$differ" = 0 ] || echo "::warning::$differ node certificate(s) differ from EXPECTED as seen from GitHub's runner (informational, Q6)"
+          exit 0

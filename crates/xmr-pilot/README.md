@@ -6,7 +6,7 @@
 - **Stagenet:** the funder's wallet RPC, five observers on pinned public nodes, and the stagenet LEZ sequencer, started only when it is not running already.
 - **The CLIs:** `xmr-coordinator`, `xmr-lez-admin` and `xmr-lez-relayer`, one process per command.
 
-The design is `../../spec/APP-v1-alpha.md` (draft 3), which binds:
+The design is `../../spec/APP-v1-alpha.md` (draft 3, with draft 4's 0.2.0 and draft 5's 0.2.1 changes), which binds:
 - section 2 covers the process model, lifetime and the 6 s stop;
 - section 3, the data layout and ports;
 - section 4, the protocol;
@@ -44,7 +44,7 @@ The protocol is spec section 4. That section lists every command, its fields and
 
 - **Lines:** every line, in either direction, is one JSON object.
 - **The first stdout line** is always the hello line:
-  `{"event":"hello","protocol":2,"version":"0.2.0","fake":false}`
+  `{"event":"hello","protocol":2,"version":"0.2.1","fake":false,"package_version":"0.2.1","platform":"darwin-arm64","resources":"bundled"}`
 - **Commands** come on stdin as `{"id":"<string>","cmd":"<name>",...}`. Each one gets exactly one reply on stdout, either `{"id":"<same>","ok":true,"result":{...}}` or `{"id":"<same>","ok":false,"error":"<short sentence>"}`. A command that starts long work replies once the work is accepted. Its progress shows in the `state` events, at most four a second.
 - **A line that is not a valid command** still gets one error reply:
   - The id is the line's own `id` when that could be read: an unknown command, a missing or wrong field, a bad agreement id.
@@ -52,6 +52,14 @@ The protocol is spec section 4. That section lists every command, its fields and
   - A backend should log an `id: null` reply as a protocol error. No command waits for it.
 - **Blank lines** are ignored. A trailing `\r` is removed.
 - **Errors and stderr:** error sentences, notices and the diagnostics on stderr are scrubbed. `<data>`, `<alpha>` and `~` replace those folders. Any other absolute path becomes `<path>`, and an address becomes `<address>`. No tool's text is passed on.
+
+## 0.2.1 in short
+
+Spec draft 5 has the details; in short:
+- **Stagenet nodes, one by one.** At each stagenet start every node's certificate is checked on its own (`pins.rs`): kernal and boldsuck by their certificate authority with `xmr-observer tls-verify`, the monerodevs nodes by their pins with `tls-fingerprint`. An observer runs when both its nodes pass, and the stack starts when at least 3 can. The coordinator's and the funder's nodes fall back to other passing nodes. Each prefers a node reached at this start. `accept_node_pin` while the stack runs starts the observers that waited only for that node.
+- **Agreements** remember the observers that took their bootstrap (`observers_in`) and are set up, gated on LEZ and closed with them. A refusal in the first bootstrap pass (every pass before the agreement is `bootstrapped`) fails the agreement; one in a later pass (from `bootstrapped` until the candidate is posted) leaves that observer out (`refused_later`) with a red alert.
+- **Busy observers** show `busy` with what they are doing and since when; the health timeout is 20 s on stagenet and 10 s in dev. "Attested" comes before the observers' view is read, and that read skips busy observers. The LEZ gate waits up to 95 s in dev and 155 s on stagenet.
+- **Older chains.** A LEZ chain made by a pre-release version is recognised before anything starts on the LEZ side (`lez_setup::chain_compat`), and `lez.sequencer_reason` says why a sequencer is not running.
 
 ## Lifetime and exit
 
@@ -92,6 +100,7 @@ There are two test binaries:
 | `engine.rs` | The model, the command handlers, the stack worker, a running stack's threads and the LEZ controller |
 | `stack.rs` | First-use setup, start, the 6 s stop, the stale sweep, `reset_dev` and the data lock |
 | `layout.rs` | The data layout, the programs, the port base and blocks, and the stagenet nodes |
+| `pins.rs` | The stagenet nodes' shipped and accepted certificates, and the per-node check before each stagenet start |
 | `agreement.rs` | One agreement as tracked, and `pilot-state.json` |
 | `state.rs` | The state's values and their JSON |
 | `coordinator.rs` | Running `xmr-coordinator` |

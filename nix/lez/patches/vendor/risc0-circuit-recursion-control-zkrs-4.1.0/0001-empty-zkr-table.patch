@@ -1,0 +1,50 @@
+XMR attestation pilot 0.2.1, change 5 (design D15-A; S-LEZ, N2): no RISC Zero
+recursion programs in LEZ's sequencer_service and wallet.
+
+Applied by nix/lez.nix to the vendored crates.io crate risc0-circuit-recursion-control-zkrs-4.1.0 (LEZ 3478211's
+Cargo.lock), with `patch -p1` inside the crate folder (crane's
+overrideVendorCargoPackage).
+
+- build.rs writes an empty ZKRS table (phf::Map::new()) instead of
+  decompressing src/zkrs.tar.xz, recompressing each .zkr with xz and
+  include_bytes!-ing them (~41-43 MB of __TEXT,__const per binary, with the
+  other zkrs crate).
+- risc0_circuit_recursion::prove::zkr::get_zkr then returns
+  "given zkr not found: <name>" for every recursion program, and
+  risc0-zkvm's patched get_prover_server refuses to prove before any of them
+  is needed.
+
+diff -u a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -23,9 +23,21 @@
+ fn main() {
+     check_lfs_pointer();
+     check_zkr_size();
+-    build_zkr_table();
++    // XMR attestation pilot (nix/lez.nix): no recursion programs in the
++    // binary. The table is empty, so every zkr lookup returns "given zkr not
++    // found", and nothing is decompressed, recompressed or include_bytes!'d.
++    write_empty_zkr_table();
+ }
+ 
++fn write_empty_zkr_table() {
++    let out_dir_str = std::env::var_os("OUT_DIR").unwrap();
++    std::fs::write(
++        Path::new(&out_dir_str).join("zkr_table.rs"),
++        "pub static ZKRS: phf::Map<&'static str, (&'static [u8], usize)> = phf::Map::new();\n",
++    )
++    .unwrap();
++}
++
+ /// The crates.io upload limit is 10mb. Give ourselves 20k of overhead for other files cargo adds.
+ const UPLOAD_LIMIT: u64 = (10 * 1024 * 1024) - 20 * 1024;
+ 
+@@ -59,6 +71,7 @@
+     }
+ }
+ 
++#[allow(dead_code)]
+ fn build_zkr_table() {
+     let mut tar = tar::Archive::new(liblzma::read::XzDecoder::new_parallel(
+         std::fs::File::open(TAR_XZ_PATH).unwrap(),

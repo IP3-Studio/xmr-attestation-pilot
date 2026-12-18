@@ -52,6 +52,8 @@ LogosFrame {
     readonly property bool canRetrySetup: live && Alpha.canRetrySetup(st)
     readonly property bool canResetDev: live && Alpha.canResetDev(st)
     readonly property bool paused: hasLez && lez.consumer.paused
+    // 0.2.1 (design 5.2 D17): a chain an earlier version of the app made.
+    readonly property var olderChain: Alpha.olderChain(st)
     // The ids of the LEZ part, each shortened with a copy button.
     readonly property var lezIds: hasLez ? [
         { key: "zone", label: qsTr("Zone"), value: lez.zone_id },
@@ -136,6 +138,17 @@ LogosFrame {
     // terminal for the installed app (the install's absolute paths, shell-
     // quoted); none without lez.admin, and none in dev.
     readonly property var pauseGroups: card.paused && card.stagenet ? Alpha.operatorCommandGroups(card.st, card.pauseCause) : []
+
+    // Unix seconds now, for the observer rows' "(as of …)" (design 3.6): a
+    // clock that ticks while the card shows observers.
+    property real now: Date.now() / 1000
+    Timer {
+        interval: 15000
+        repeat: true
+        running: card.visible && card.st.stack.observers.length > 0
+        triggeredOnStart: true
+        onTriggered: card.now = Date.now() / 1000
+    }
 
     // Reads and writes the clipboard for clearCopiedAddress().
     TextEdit {
@@ -447,6 +460,26 @@ LogosFrame {
                 borderColor: color
             }
         }
+        // 0.2.1 (design 1.7): how many observers run and which node
+        // certificates the others wait for; and (stagenet, design 1.3 D2)
+        // the nodes the coordinator and the funder use at this start.
+        LogosText {
+            objectName: "xmrAlpha.observerSummary"
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: Alpha.observerSummary(card.st)
+            font.pixelSize: Theme.typography.secondaryText
+            wrapMode: Text.Wrap
+        }
+        LogosText {
+            objectName: "xmrAlpha.nodesLine"
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: Alpha.nodesLine(card.st)
+            color: Theme.palette.textSecondary
+            font.pixelSize: Theme.typography.secondaryText
+            wrapMode: Text.Wrap
+        }
         LogosText {
             objectName: "xmrAlpha.noObservers"
             Layout.fillWidth: true
@@ -466,6 +499,7 @@ LogosFrame {
                 number: index + 1
                 observer: index < card.st.stack.observers.length ? card.st.stack.observers[index] : null
                 showCrossCheck: card.stagenet
+                now: card.now
             }
         }
 
@@ -504,20 +538,13 @@ LogosFrame {
             objectName: "xmrAlpha.lez.sequencer"
             Layout.fillWidth: true
             visible: card.hasLez
-            text: {
-                if (!card.hasLez)
-                    return ""
-                var words = card.lez.sequencer === "ok" ? qsTr("ok")
-                          : card.lez.sequencer === "down" ? qsTr("stopped") : qsTr("unknown (failed its identity check)")
-                var parts = [qsTr("Sequencer: %1").arg(words)]
-                if (card.lez.height.length > 0)
-                    parts.push(qsTr("height %1").arg(card.lez.height))
-                if (card.lez.block_interval.length > 0)
-                    parts.push(qsTr("a block every %1").arg(card.lez.block_interval))
-                return parts.join(" · ")
-            }
-            color: !card.hasLez || card.lez.sequencer === "ok" ? Theme.palette.text
-                 : card.lez.sequencer === "unknown" ? Theme.palette.error : Theme.palette.textSecondary
+            // 0.2.1 (design 5.3 D18): the sequencer's reason in words;
+            // "failed its identity check" only for the identity reasons.
+            readonly property var line: Alpha.sequencerLine(card.hasLez ? card.lez : null)
+            text: line.text
+            color: line.tone === "ok" ? Theme.palette.text
+                 : line.tone === "bad" ? Theme.palette.error
+                 : line.tone === "warn" ? Theme.palette.warning : Theme.palette.textSecondary
             wrapMode: Text.Wrap
         }
         LogosText {
@@ -580,6 +607,7 @@ LogosFrame {
                       .arg(card.hasLez && card.lez.setup.phase === "done" ? qsTr("done")
                          : card.hasLez && card.lez.setup.phase === "running" ? qsTr("running")
                          : card.hasLez && card.lez.setup.phase === "failed" ? qsTr("failed")
+                         : card.hasLez && card.lez.setup.phase === "older_version" ? qsTr("not run (a chain from an earlier version)")
                          : qsTr("runs at the first start"))
                 font.weight: Theme.typography.weightBold
                 wrapMode: Text.Wrap
@@ -593,8 +621,37 @@ LogosFrame {
                 font.pixelSize: Theme.typography.secondaryText
                 wrapMode: Text.Wrap
             }
+            // 0.2.1 (design 5.2 D17): a chain an earlier version made. The
+            // pilot sets nothing up and starts no sequencer on it; the Monero
+            // side runs. Dev offers Start dev over beside the message (the
+            // same confirmation as below); stagenet chains are never deleted.
+            LogosNotice {
+                objectName: "xmrAlpha.lez.olderChain"
+                Layout.fillWidth: true
+                visible: card.olderChain.visible
+                severity: LogosNotice.Warning
+                title: card.stagenet ? qsTr("A stagenet chain from an earlier version")
+                                     : qsTr("A Dev chain from an earlier version")
+                message: card.olderChain.text
+                shown: true
+                closable: false
+            }
+            Flow {
+                Layout.fillWidth: true
+                visible: card.olderChain.visible && card.olderChain.offerReset && card.dev
+                spacing: Theme.spacing.small
+
+                LogosButton {
+                    objectName: "xmrAlpha.lez.olderChain.resetDev"
+                    text: qsTr("Start dev over")
+                    variant: LogosButton.Variant.Primary
+                    visible: !card.confirmingReset
+                    enabled: card.canResetDev
+                    onClicked: card.confirmingReset = true
+                }
+            }
             Repeater {
-                model: card.setupSteps.length
+                model: card.olderChain.visible ? 0 : card.setupSteps.length
 
                 delegate: RowLayout {
                     id: stepRow
@@ -650,7 +707,8 @@ LogosFrame {
                 LogosButton {
                     objectName: "xmrAlpha.lez.resetDev"
                     text: qsTr("Start dev over")
-                    visible: card.dev && !card.confirmingReset
+                    // The older-chain card above offers it instead (design 5.2).
+                    visible: card.dev && !card.confirmingReset && !card.olderChain.offerReset
                     enabled: card.canResetDev
                     onClicked: card.confirmingReset = true
                 }

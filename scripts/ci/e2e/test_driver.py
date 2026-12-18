@@ -1,5 +1,6 @@
 """Self-test of driver.py's Linux process readers (R5-D3, L1), on a made-up
-/proc tree, so it runs on any system:
+/proc tree, so it runs on any system, and of its --slow-observer delay proxy
+(0.2.1 design 3, T6) on 127.0.0.1 with ports the system picks (port 0):
 
     /usr/bin/python3 -I -B scripts/ci/e2e/test_driver.py
 
@@ -14,8 +15,12 @@ it removes.
 import importlib.util
 import os
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -96,8 +101,164 @@ def main():
         check(left == [], "a green run in the container leaves no leftovers, its own PID 1 included: %r" % (left,))
     finally:
         shutil.rmtree(root, ignore_errors=True)
+    slow_observer_checks(d, check)
     print("test_driver: %d failed" % len(fails))
     return 1 if fails else 0
+
+
+class LineEcho:
+    """A stand-in daemon on 127.0.0.1 (a port the system picks): every
+    complete line it receives is sent back, on kept-alive connections."""
+
+    def __init__(self):
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(16)
+        self.srv.settimeout(0.2)
+        self.port = self.srv.getsockname()[1]
+        self.stop = threading.Event()
+        self.conns = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.stop.is_set():
+            try:
+                c, _ = self.srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            c.settimeout(None)
+            self.conns.append(c)
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        buf = b""
+        while True:
+            try:
+                data = c.recv(65536)
+            except OSError:
+                return
+            if not data:
+                c.close()
+                return
+            buf += data
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                try:
+                    c.sendall(line + b"\n")
+                except OSError:
+                    return
+
+    def close(self):
+        self.stop.set()
+        self.srv.close()
+        for c in self.conns:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def ask(sock, payload):
+    """Sends payload (one line) and reads its echo; (reply, seconds)."""
+    t = time.monotonic()
+    sock.sendall(payload)
+    got = b""
+    while len(got) < len(payload):
+        data = sock.recv(65536)
+        if not data:
+            break
+        got += data
+    return got, time.monotonic() - t
+
+
+def slow_observer_checks(d, check):
+    """--slow-observer: the override's form, the argument rules, and the
+    delay proxy (once per request on a kept-alive connection, data intact,
+    a closed daemon, close() ending held requests and the listener)."""
+    check(d.observer_daemon_override(4, 19850) == "4=http://127.0.0.1:19850",
+          "observer_daemon_override(): N=http://127.0.0.1:P, the shared input E2E's form")
+    check(d.SLOW_PROXY_OFFSET == 50, "the proxy's port is B+50, outside both modes' ports")
+
+    drv = os.path.join(HERE, "driver.py")
+    common = ["--pilot", "/nonexistent", "--data", "/nonexistent", "--home", "/nonexistent", "--tmp", "/nonexistent"]
+    for args, what in ((["--port-base", "19850", "--slow-observer", "6"], "--slow-observer 6"),
+                       (["--port-base", "19850", "--slow-observer", "4", "--delay-ms", "-1"], "--delay-ms -1"),
+                       (["--port-base", "18000", "--slow-observer", "4"], "--slow-observer outside a test base")):
+        r = subprocess.run([sys.executable, "-I", "-B", drv] + common + args,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        check(r.returncode == 2 and b"E2E RESULT" not in r.stdout, "driver.py refuses %s (exit 2, no run): exit %s" % (what, r.returncode))
+
+    delay = 0.4
+    up = proxy = None
+    socks = []
+    try:
+        up = LineEcho()
+        proxy = d.DelayProxy(0, up.port, delay)
+        c = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+        socks.append(c)
+        times = []
+        for i in range(3):
+            reply, took = ask(c, b"ping %d\n" % i)
+            times.append(took)
+            check(reply == b"ping %d\n" % i, "proxy: request %d's reply intact on a kept-alive connection" % i)
+        check(all(delay <= t < delay + 1.5 for t in times),
+              "proxy: each of 3 requests on one connection held about %.1f s: %s" % (delay, ["%.2f" % t for t in times]))
+        blob = b"x" * 300000 + b"\n"
+        reply, took = ask(c, blob)
+        check(reply == blob and delay <= took < 2 * delay, "proxy: a 300 kB request (many chunks) is held once, not per chunk, and arrives intact (%.2f s)" % took)
+        n = proxy.counts()
+        check(n == {"connections": 1, "requests": 4, "refused": 0}, "proxy: 4 requests on 1 connection counted: %s" % n)
+
+        c2 = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+        socks.append(c2)
+        reply, took = ask(c2, b"second\n")
+        check(reply == b"second\n" and took >= delay and proxy.counts()["connections"] == 2,
+              "proxy: a second connection is held as well (%.2f s)" % took)
+
+        # A request held when close() comes: the client sees its connection
+        # end at once, not after the delay, and nothing listens any more.
+        slow = d.DelayProxy(0, up.port, 30)
+        c3 = socket.create_connection(("127.0.0.1", slow.port), timeout=10)
+        socks.append(c3)
+        c3.sendall(b"held\n")
+        time.sleep(0.3)
+        t = time.monotonic()
+        slow.close()
+        try:
+            end = c3.recv(100)
+        except OSError:
+            end = b""
+        took = time.monotonic() - t
+        check(end == b"" and took < 3, "proxy: close() ends a held request's connection (EOF in %.2f s, not 30 s)" % took)
+        time.sleep(0.4)
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.settimeout(2)
+        refused = probe.connect_ex(("127.0.0.1", slow.port)) != 0
+        probe.close()
+        check(refused, "proxy: after close() nothing listens on its port")
+        slow.close()  # idempotent
+
+        # The daemon gone (the stack stopped): a new client is closed.
+        up.close()
+        time.sleep(0.3)
+        c4 = socket.create_connection(("127.0.0.1", proxy.port), timeout=10)
+        socks.append(c4)
+        try:
+            end = c4.recv(100)
+        except OSError:
+            end = b""
+        check(end == b"" and proxy.counts()["refused"] >= 1, "proxy: with the daemon gone a client's connection is closed: %s" % proxy.counts())
+    except Exception as e:  # a broken proxy fails the test, never hangs or passes it
+        check(False, "proxy: unexpected %r" % (e,))
+    finally:
+        if proxy:
+            proxy.close()
+        if up:
+            up.close()
+        for s in socks:
+            s.close()
 
 
 if __name__ == "__main__":

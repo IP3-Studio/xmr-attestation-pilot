@@ -144,9 +144,9 @@ test("Main.qml: the override badge and the package's error card", () => {
   assert.match(qml, /Reinstall XMR Attestation \(Alpha\) from the catalogue in Basecamp/);
 });
 
-// The fake pilot, run as the UI tests run it: its 0.2.0 hello, its
+// The fake pilot, run as the UI tests run it: its 0.2.1 hello, its
 // funder_details and its state's image ids, through the view's parsers.
-test("the fake pilot's 0.2.0 hello, funder_details and image ids parse in the view", { timeout: 30000 }, async () => {
+test("the fake pilot's 0.2.1 hello, funder_details and image ids parse in the view", { timeout: 30000 }, async () => {
   const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "xmr-b02-node-"));
   const data = join(root, "data");
   const plugin = join(root, "plugin");
@@ -172,7 +172,7 @@ test("the fake pilot's 0.2.0 hello, funder_details and image ids parse in the vi
   const send = (id, cmd) => child.stdin.write(JSON.stringify({ id, cmd }) + "\n");
   try {
     const hello = await until((l) => l.event === "hello", "hello");
-    assert.equal(hello.package_version, "0.2.0");
+    assert.equal(hello.package_version, "0.2.1");
     assert.equal(hello.resources, "bundled");
     assert.match(hello.platform, /^(darwin|linux)-(arm64|aarch64|x86_64)$/);
     send("f1", "funder_details");

@@ -42,6 +42,17 @@ QString seconds(int ms)
     return (ms % 1000 == 0) ? QString::number(ms / 1000) : QString::number(ms / 1000.0, 'f', 1);
 }
 
+// What the hello's one log line says (0.2.1, design D24): "protocol 2,
+// version 0.2.1, package 0.2.1, platform darwin-arm64, resources bundled",
+// then ", fake" for the fake pilot. The version is redacted as before; the
+// other three are isHelloWord or "?" (parsePilotLine).
+QString helloWords(const PilotLine& line, const QString& homeDir)
+{
+    return QStringLiteral("protocol %1, version %2, package %3, platform %4, resources %5%6")
+        .arg(QString::number(line.protocol), redactPaths(line.version, homeDir), line.packageVersion,
+             line.platform, line.resources, line.fake ? QStringLiteral(", fake") : QString());
+}
+
 } // namespace
 
 PilotBridge::PilotBridge(Options options, QObject* parent)
@@ -262,9 +273,8 @@ void PilotBridge::handleLine(const QByteArray& bytes)
         // Only the children event still matters: it names what is left.
         if (line.kind == PilotLine::Kind::Hello && !m_helloSeen) {
             m_helloSeen = true;
-            qInfo("xmr_attestation_alpha: xmr-pilot said hello: protocol %d, version %s%s (while unloading)",
-                  line.protocol, qPrintable(redactPaths(line.version, m_options.homeDir)),
-                  line.fake ? ", fake" : "");
+            qInfo("xmr_attestation_alpha: xmr-pilot said hello: %s (while unloading)",
+                  qPrintable(helloWords(line, m_options.homeDir)));
         } else if (line.kind == PilotLine::Kind::Children) {
             m_childGroups = line.pgids;
         }
@@ -286,10 +296,9 @@ void PilotBridge::handleLine(const QByteArray& bytes)
             return;
         }
         // The one log line of the hello: the standalone run checks the
-        // protocol number here (spec section 8).
-        qInfo("xmr_attestation_alpha: xmr-pilot said hello: protocol %d, version %s%s",
-              line.protocol, qPrintable(redactPaths(line.version, m_options.homeDir)),
-              line.fake ? ", fake" : "");
+        // protocol number here (spec section 8), and a catalogue install its
+        // package version and "resources bundled" (0.2.1, design D24).
+        qInfo("xmr_attestation_alpha: xmr-pilot said hello: %s", qPrintable(helloWords(line, m_options.homeDir)));
         if (line.protocol != kProtocol) {
             block(QStringLiteral("xmr-pilot speaks protocol %1 and this app speaks protocol %2. "
                                  "Reinstall XMR Attestation (Alpha); in a developer checkout, rebuild xmr-pilot and this app together.")
@@ -324,13 +333,15 @@ void PilotBridge::handleLine(const QByteArray& bytes)
         Q_EMIT notice(line.level, redactPaths(line.text, m_options.homeDir));
         return;
     case PilotLine::Kind::NodePinMismatch: {
-        // R3-D3: kept for the view until the user answers. One question per
-        // mode, the newest (VR2-1): the pilot stops a start at its first
-        // mismatch and answers only what its latest start asked, so an older
-        // question (another node, an earlier start) is stale.
+        // R3-D3: kept for the view until the user answers. 0.2.1 (design
+        // 1.7): one question per (mode, node). A start checks each node on
+        // its own and asks about every node that waits, and a join after an
+        // answer asks again about a node that still waits; so a new question
+        // replaces only the same node's older one (VR2-1's staleness, per
+        // node). The other nodes' questions stay: their observers still wait.
         qInfo("xmr_attestation_alpha: xmr-pilot refused the certificate of the %s node %s (%s); asking the user",
               qPrintable(line.pin.mode), qPrintable(line.pin.node), qPrintable(line.pin.host));
-        dropModeNodePins(line.pin.mode);
+        removeNodePins(line.pin.mode, line.pin.node);
         // Five nodes; a misbehaving pilot cannot grow the list without end.
         if (m_nodePins.size() >= 16)
             m_nodePins.removeFirst();
@@ -365,7 +376,7 @@ void PilotBridge::handleReply(const PilotLine& line)
             qWarning("xmr_attestation_alpha: xmr-pilot refused status: %s",
                      qPrintable(redactPaths(line.error, m_options.homeDir)));
         else
-            refuse(pending.cmd, pending.agreementId, redactPaths(line.error, m_options.homeDir));
+            refuse(pending, redactPaths(line.error, m_options.homeDir));
         return;
     }
     // A reply's result is never logged (spec section 5): reveal_payment's and
@@ -374,12 +385,21 @@ void PilotBridge::handleReply(const PilotLine& line)
         if (!line.result.isEmpty())
             takeState(line.result);
     } else if (pending.cmd == QLatin1String("accept_node_pin")) {
-        // R3-D3: recorded by the pilot; its next start pins it. The node
-        // travels in the pending entry's agreementId (acceptNodePin).
-        dropNodePin(pending.agreementId);
+        // R3-D3: recorded by the pilot. 0.2.1 (design 1.7, D4): with the
+        // stack of that mode running (or starting), the pilot starts the
+        // observers that waited for the node now; otherwise its next start
+        // uses it. The node travels in the pending entry's agreementId, the
+        // mode and the certificate in their own fields (acceptNodePin). Only
+        // the question answered goes: a newer one about the same node (the
+        // join found yet another certificate) and every other node's stay.
+        const bool runs = stackRuns(pending.mode);
+        if (removeNodePins(pending.mode, pending.agreementId, pending.fingerprint))
+            publishState();
         Q_EMIT notice(QStringLiteral("info"),
-                      QStringLiteral("The new certificate of the stagenet node %1 is trusted now. "
-                                     "Start the stack again: the next start pins it.").arg(pending.agreementId));
+                      QStringLiteral("The new certificate of the %1 node %2 is trusted. %3")
+                          .arg(pending.mode, pending.agreementId,
+                               runs ? QStringLiteral("The observers that waited only for it start now.")
+                                    : QStringLiteral("The next start uses it.")));
     } else if (pending.cmd == QLatin1String("reveal_payment")
                || pending.cmd == QLatin1String("funder_details")) {
         // Straight to the view's open panel: never stored here, never logged.
@@ -392,13 +412,20 @@ void PilotBridge::handleReply(const PilotLine& line)
 
 void PilotBridge::command(const QString& cmd, const QJsonObject& fields, const QString& agreementId)
 {
+    send(fields, Pending { cmd, agreementId, QString(), QString() });
+}
+
+void PilotBridge::send(const QJsonObject& fields, const Pending& pending)
+{
+    const QString& cmd = pending.cmd;
     if (m_phase != Phase::Running || !m_process || m_stdinClosed) {
-        refuse(cmd, agreementId, QStringLiteral("xmr-pilot is not running, so nothing was sent."));
+        refuse(pending, QStringLiteral("xmr-pilot is not running, so nothing was sent."));
         return;
     }
     // VR2-1: a start asks every node again, so the questions of the mode it
     // starts are moot; a mismatch of this start comes back as a new one. The
     // mode is the pilot's, or the one a set_mode sent before it asks for.
+    // (0.2.1, design 1.7: unchanged. A running stack no longer drops them.)
     if (cmd == QLatin1String("set_mode")) {
         m_requestedMode = fields.value(QLatin1String("mode")).toString();
     } else if (cmd == QLatin1String("start")) {
@@ -409,7 +436,7 @@ void PilotBridge::command(const QString& cmd, const QJsonObject& fields, const Q
             publishState();
     }
     const QString id = nextId();
-    m_pending.insert(id, Pending { cmd, agreementId });
+    m_pending.insert(id, pending);
     m_process->write(encodeCommand(id, cmd, fields));
     QTimer::singleShot(m_options.replyTimeoutMs, this, [this, id] {
         const auto it = m_pending.find(id);
@@ -417,9 +444,8 @@ void PilotBridge::command(const QString& cmd, const QJsonObject& fields, const Q
             return;
         const Pending pending = it.value();
         m_pending.erase(it);
-        refuse(pending.cmd, pending.agreementId,
-               QStringLiteral("xmr-pilot did not answer %1 within %2 s.")
-                   .arg(pending.cmd, seconds(m_options.replyTimeoutMs)));
+        refuse(pending, QStringLiteral("xmr-pilot did not answer %1 within %2 s.")
+                            .arg(pending.cmd, seconds(m_options.replyTimeoutMs)));
     });
 }
 
@@ -427,29 +453,43 @@ void PilotBridge::acceptNodePin(const QString& node, const QString& fingerprint)
 {
     // Only exactly a certificate the pilot showed (R3-D3); the pilot checks
     // the same again (pins.rs accept).
-    bool shown = false;
+    QString mode;
     for (const NodePin& pin : m_nodePins) {
         if (pin.node == node && pin.got == fingerprint)
-            shown = true;
+            mode = pin.mode;
     }
-    if (!isNodeName(node) || !isFingerprint(fingerprint) || !shown) {
+    if (!isNodeName(node) || !isFingerprint(fingerprint) || mode.isEmpty()) {
         Q_EMIT notice(QStringLiteral("error"),
                       QStringLiteral("That is not a node certificate the app is asking about, so nothing was sent. "
                                      "Start the stack again to see the node's certificate."));
         return;
     }
     qInfo("xmr_attestation_alpha: the user trusts the new certificate of the node %s", qPrintable(node));
-    command(QStringLiteral("accept_node_pin"),
-            { { QStringLiteral("node"), node }, { QStringLiteral("fingerprint"), fingerprint } }, node);
+    // The pilot's command names the node and the certificate; the mode and
+    // the certificate stay here for the reply (handleReply, refuse).
+    send({ { QStringLiteral("node"), node }, { QStringLiteral("fingerprint"), fingerprint } },
+         Pending { QStringLiteral("accept_node_pin"), node, mode, fingerprint });
 }
 
-void PilotBridge::refuse(const QString& cmd, const QString& agreementId, const QString& text)
+bool PilotBridge::stackRuns(const QString& mode) const
 {
+    // The pilot's last state: its mode, and that mode's stack.
+    if (!m_havePilotState || mode.isEmpty() || m_pilotState.value(QLatin1String("mode")).toString() != mode)
+        return false;
+    const QString phase = m_pilotState.value(QLatin1String("stack")).toObject().value(QLatin1String("phase")).toString();
+    return phase == QLatin1String("running") || phase == QLatin1String("starting");
+}
+
+void PilotBridge::refuse(const Pending& pending, const QString& text)
+{
+    const QString& cmd = pending.cmd;
+    const QString& agreementId = pending.agreementId;
     // An unanswered or refused accept_node_pin (the pilot stopped, forgot
-    // the certificate, or saw another): the question goes; the next start
-    // shows the certificate again if it still differs.
-    if (cmd == QLatin1String("accept_node_pin"))
-        dropNodePin(agreementId);
+    // the certificate, or saw another): the question answered goes; the
+    // next start (or a newer question) shows the certificate again if it
+    // still differs.
+    if (cmd == QLatin1String("accept_node_pin") && removeNodePins(pending.mode, agreementId, pending.fingerprint))
+        publishState();
     if (cmd == QLatin1String("status") || cmd == QLatin1String("shutdown"))
         return;
     if (cmd == QLatin1String("reveal_payment") || cmd == QLatin1String("funder_details")) {
@@ -464,7 +504,7 @@ void PilotBridge::failPending(const QString& why)
     const QHash<QString, Pending> pending = m_pending;
     m_pending.clear();
     for (const Pending& p : pending)
-        refuse(p.cmd, p.agreementId, why);
+        refuse(p, why);
 }
 
 void PilotBridge::onFinished(int exitCode, QProcess::ExitStatus status)
@@ -781,12 +821,10 @@ void PilotBridge::takeState(const QJsonObject& state)
 {
     m_pilotState = state;
     m_havePilotState = true;
-    // A running stack of a mode passed every node's check at its start: its
-    // mode's questions are moot (the pilot pins before any node is used).
+    // 0.2.1 (design 1.7): a running stack no longer drops its mode's
+    // questions. It may run with some observers waiting for a node, and
+    // those wait for the user's answer while it runs (D1, D4).
     const QString mode = state.value(QLatin1String("mode")).toString();
-    const QString phase = state.value(QLatin1String("stack")).toObject().value(QLatin1String("phase")).toString();
-    if (phase == QLatin1String("running"))
-        dropModeNodePins(mode);
     // The pilot's state now names the mode a set_mode asked for.
     if (mode == m_requestedMode)
         m_requestedMode.clear();
@@ -812,17 +850,17 @@ void PilotBridge::publishState()
     setState(withNodePins(withFake(m_pilotState), m_nodePins));
 }
 
-void PilotBridge::dropNodePin(const QString& node)
+bool PilotBridge::removeNodePins(const QString& mode, const QString& node, const QString& got)
 {
     bool dropped = false;
     for (int i = m_nodePins.size() - 1; i >= 0; --i) {
-        if (m_nodePins.at(i).node == node) {
+        const NodePin& pin = m_nodePins.at(i);
+        if (pin.mode == mode && pin.node == node && (got.isEmpty() || pin.got == got)) {
             m_nodePins.removeAt(i);
             dropped = true;
         }
     }
-    if (dropped)
-        publishState();
+    return dropped;
 }
 
 void PilotBridge::clearNodePins()

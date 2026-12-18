@@ -342,7 +342,10 @@ mod tests {
     #[test]
     fn unknown_transitional_impossible_and_a_bad_app_id() {
         let mut w = World::new("st-unknown");
-        w.conn.sequencer = SequencerState::Unknown { reason: "another process owns the port".into() };
+        w.conn.sequencer = SequencerState::Unknown {
+            kind: xmr_lez_client::identity::UnknownKind::PortHeld,
+            reason: "another process owns the port".into(),
+        };
         let r = run(&w);
         assert_eq!((r.exit, r.json["sequencer"].as_str()), (1, Some("unknown")));
         assert_eq!(r.json["publish"]["stage"], "unknown");

@@ -16,9 +16,11 @@
 //!   consume ("pause first"): it is held.
 //! - **The gate at execution** ([`check_gate`]): every publish or consume
 //!   run is checked again just before it starts, whether the operator asked
-//!   for it, it is an exit-3 rerun or a `dropped` resend. All five observers
-//!   must answer `GET /v1/agreements/{id}` and none may mark the agreement
-//!   SUSPECT_REORG or report `Equivocation`; for a consume, `CFG.paused`
+//!   for it, it is an exit-3 rerun or a `dropped` resend. Every observer of
+//!   the agreement's `observers_in` (all five for a 0.2.0 record; design
+//!   section 17, N1) must answer `GET /v1/agreements/{id}` and none may mark
+//!   the agreement SUSPECT_REORG or report `Equivocation`; a busy one is
+//!   waited for, not skipped. For a consume, `CFG.paused`
 //!   must read false. An exit-3 rerun that only follows an already logged
 //!   hash (the step is `submitted` or `included` with its `tx`; the tools'
 //!   R9 and K6) sends nothing and is not held.
@@ -45,8 +47,8 @@ use crate::lez::{self, BusyRetry, PauseWhy, ReplyKind, ToolCommand, ToolReply};
 use crate::observer_api::{AgreementView, ObserverMiss};
 use crate::state::{LezStage, LezStep};
 
-/// The observers the gate needs: all five.
-pub const OBSERVERS: usize = 5;
+/// Fewer observers than this cannot have the agreement attested.
+const THRESHOLD: usize = crate::layout::THRESHOLD as usize;
 
 /// Which lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,10 +317,14 @@ pub fn follows_logged_hash(step: &LezStep) -> bool {
 
 /// What the lanes ask the engine.
 pub trait LaneHost: Send + Sync {
-    /// Every observer's view of the agreement, from `GET
+    /// The observers the gate asks (design section 17, N1): those of the
+    /// agreement's `observers_in`; all five for a record without it (0.2.0
+    /// data).
+    fn gate_observers(&self, agreement_id: &str) -> BTreeSet<String>;
+    /// The views of the agreement of the observers in `only`, from `GET
     /// /v1/agreements/{id}` (`observer_api::ask_all`), one entry per
-    /// configured observer.
-    fn observers(&self, agreement_id: &str) -> Vec<(String, Result<AgreementView, ObserverMiss>)>;
+    /// configured observer of `only`.
+    fn observers(&self, agreement_id: &str, only: &BTreeSet<String>) -> Vec<(String, Result<AgreementView, ObserverMiss>)>;
     /// `CFG.paused`, re-read in process now (bracketed by the identity
     /// check). `None` when the read failed.
     fn cfg_paused(&self) -> Option<bool>;
@@ -356,7 +362,8 @@ impl MarkFound {
 /// The gate's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateVerdict {
-    /// All five answered, no mark, and (consume) `CFG` not paused.
+    /// Every observer of the agreement answered, no mark, and (consume)
+    /// `CFG` not paused.
     Pass,
     /// A rerun that only follows a logged hash: not gated.
     FollowOnly,
@@ -371,7 +378,13 @@ pub fn check_gate(host: &dyn LaneHost, agreement_id: &str, op: Op, run: RunKind)
     if run == RunKind::Rerun && host.follows_logged_hash(agreement_id, op) {
         return GateVerdict::FollowOnly;
     }
-    let answers = host.observers(agreement_id);
+    // N1 (section 17): the agreement's own observers, each of them waited
+    // for (a busy one too); an observer outside it is not asked.
+    let want = host.gate_observers(agreement_id);
+    if want.len() < THRESHOLD {
+        return GateVerdict::Held(format!("held: only {} observers have the agreement", want.len()));
+    }
+    let answers: Vec<_> = host.observers(agreement_id, &want).into_iter().filter(|(id, _)| want.contains(id)).collect();
     let mut found = MarkFound::default();
     let mut missing = Vec::new();
     for (id, a) in &answers {
@@ -394,8 +407,8 @@ pub fn check_gate(host: &dyn LaneHost, agreement_id: &str, op: Op, run: RunKind)
     if !missing.is_empty() {
         return GateVerdict::Held(format!("held: {}", missing.join("; ")));
     }
-    if answers.len() < OBSERVERS {
-        return GateVerdict::Held(format!("held: only {} of {OBSERVERS} observers are configured", answers.len()));
+    if answers.len() < want.len() {
+        return GateVerdict::Held(format!("held: only {} of {} observers are configured", answers.len(), want.len()));
     }
     if op == Op::Consume {
         match host.cfg_paused() {
@@ -763,6 +776,10 @@ mod tests {
     struct Host {
         /// observer index → its answer for every agreement.
         observers: Mutex<Vec<Result<AgreementView, ObserverMiss>>>,
+        /// The agreement's observers (`observers_in`, N1); all five by
+        /// default; and the ones the gate asked last.
+        gate_set: Mutex<BTreeSet<String>>,
+        gate_asked: Mutex<BTreeSet<String>>,
         cfg_paused: Mutex<Option<bool>>,
         follows: Mutex<bool>,
         asked: Mutex<u32>,
@@ -784,6 +801,8 @@ mod tests {
         fn healthy() -> Arc<Host> {
             Arc::new(Host {
                 observers: Mutex::new((0..5).map(|_| view(false, false)).collect()),
+                gate_set: Mutex::new(ids(&[1, 2, 3, 4, 5])),
+                gate_asked: Mutex::new(BTreeSet::new()),
                 cfg_paused: Mutex::new(Some(false)),
                 follows: Mutex::new(false),
                 asked: Mutex::new(0),
@@ -793,13 +812,28 @@ mod tests {
         }
     }
 
+    fn ids(l: &[usize]) -> BTreeSet<String> {
+        l.iter().map(|i| format!("observer-{i}")).collect()
+    }
+
     impl LaneHost for Host {
-        fn observers(&self, _id: &str) -> Vec<(String, Result<AgreementView, ObserverMiss>)> {
+        fn gate_observers(&self, _id: &str) -> BTreeSet<String> {
+            self.gate_set.lock().unwrap().clone()
+        }
+        fn observers(&self, _id: &str, only: &BTreeSet<String>) -> Vec<(String, Result<AgreementView, ObserverMiss>)> {
             *self.asked.lock().unwrap() += 1;
+            *self.gate_asked.lock().unwrap() = only.clone();
             if let Some(set) = self.stop_on_ask.lock().unwrap().as_ref() {
                 set.shutdown();
             }
-            self.observers.lock().unwrap().iter().enumerate().map(|(i, a)| (format!("observer-{}", i + 1), a.clone())).collect()
+            self.observers
+                .lock()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (format!("observer-{}", i + 1), a.clone()))
+                .filter(|(id, _)| only.contains(id))
+                .collect()
         }
         fn cfg_paused(&self) -> Option<bool> {
             *self.cfg_paused.lock().unwrap()
@@ -1075,6 +1109,66 @@ mod tests {
         *r.host.observers.lock().unwrap() = (0..5).map(|_| view(false, false)).collect();
         r.set.push(relayer(B, Op::Publish, RunKind::Operator)).unwrap();
         until(&r.events, |e| finished(e, "Publish:b"));
+        r.workers.stop();
+    }
+
+    /// N1 (design section 17): the gate asks the agreement's own observers.
+    /// With 3 or 4 of them running and the others silent, publish and
+    /// consume run; one of them silent (busy too) holds; a mark by one of
+    /// them stops it; an observer outside the agreement is never asked.
+    #[test]
+    fn the_gate_asks_the_agreements_observers_only() {
+        let r = rig();
+        for (set, silent) in [(&[1, 3, 4][..], &[2, 5][..]), (&[1, 2, 3, 4][..], &[5][..]), (&[2, 3, 5][..], &[1, 4][..])] {
+            *r.host.gate_set.lock().unwrap() = ids(set);
+            *r.host.observers.lock().unwrap() = (1..=5)
+                .map(|i| if silent.contains(&i) { Err(ObserverMiss::NoAnswer) } else { view(false, false) })
+                .collect();
+            for op in [Op::Publish, Op::Consume] {
+                assert_eq!(check_gate(r.host.as_ref(), A, op, RunKind::Operator), GateVerdict::Pass, "{set:?} {op:?}");
+                assert_eq!(*r.host.gate_asked.lock().unwrap(), ids(set), "only the agreement's observers are asked");
+            }
+            // A mark from outside the agreement is never seen (not asked).
+            r.host.observers.lock().unwrap()[silent[0] - 1] = view(true, true);
+            assert_eq!(check_gate(r.host.as_ref(), A, Op::Publish, RunKind::Operator), GateVerdict::Pass, "{set:?}");
+        }
+        // Through the lanes: three observers of the agreement, publish then
+        // consume are sent.
+        *r.host.gate_set.lock().unwrap() = ids(&[1, 3, 4]);
+        *r.host.observers.lock().unwrap() =
+            (1..=5).map(|i| if [2, 5].contains(&i) { Err(ObserverMiss::NoAnswer) } else { view(false, false) }).collect();
+        r.set.push(relayer(A, Op::Publish, RunKind::Operator)).unwrap();
+        until(&r.events, |e| finished(e, "Publish:a"));
+        r.set.push(relayer(A, Op::Consume, RunKind::Operator)).unwrap();
+        until(&r.events, |e| finished(e, "Consume:a"));
+        assert_eq!((r.fake.sends("Publish:a"), r.fake.sends("Consume:a")), (1, 1));
+        // One of the agreement's observers silent (busy or not answering):
+        // held, not skipped.
+        r.host.observers.lock().unwrap()[3] = Err(ObserverMiss::NoAnswer);
+        assert_eq!(
+            check_gate(r.host.as_ref(), A, Op::Publish, RunKind::Operator),
+            GateVerdict::Held("held: observer-4 did not answer".into())
+        );
+        // A mark by one of them stops it.
+        r.host.observers.lock().unwrap()[3] = view(true, false);
+        assert_eq!(
+            check_gate(r.host.as_ref(), A, Op::Publish, RunKind::Operator),
+            GateVerdict::Marked(MarkFound { suspect_reorg: vec!["observer-4".into()], equivocation: vec![] })
+        );
+        // One of them not configured: held.
+        r.host.observers.lock().unwrap()[3] = view(false, false);
+        *r.host.gate_set.lock().unwrap() = ids(&[1, 3, 4, 6]);
+        assert_eq!(
+            check_gate(r.host.as_ref(), A, Op::Publish, RunKind::Operator),
+            GateVerdict::Held("held: only 3 of 4 observers are configured".into())
+        );
+        // Fewer than three observers have it: held (never reached in use:
+        // the bootstrap is done at three).
+        *r.host.gate_set.lock().unwrap() = ids(&[1, 3]);
+        assert_eq!(
+            check_gate(r.host.as_ref(), A, Op::Publish, RunKind::Operator),
+            GateVerdict::Held("held: only 2 observers have the agreement".into())
+        );
         r.workers.stop();
     }
 

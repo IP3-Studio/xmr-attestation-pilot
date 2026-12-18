@@ -1,51 +1,62 @@
 //! The five public stagenet nodes' expected certificates (X05, review RS
-//! L5, design draft 2 section 1.2 "Node certificates").
+//! L5, design draft 2 section 1.2 "Node certificates"), and from 0.2.1 the
+//! check of each node on its own (P1a, 0.2.1 design D1, D4, D9, D10).
 //!
 //! Before phase G the pilot pinned whatever certificate each node showed at
 //! the first stagenet start (trust on first use). On hostile Wi-Fi or behind
 //! a TLS-inspecting proxy that pins the attacker's certificates for all five
 //! nodes, and with them everything the five observers see. Now:
 //!
-//! - The fingerprints from the 9 December check ship in [`EXPECTED`].
-//! - A fetched certificate that matches is pinned silently ([`pin_node`]).
-//! - One that does not is never pinned silently: the pilot shows it (a
-//!   `node_pin_mismatch` event and a warning notice), the setup stops with
-//!   an error, and nothing is written to `setup.json`. The user is asked:
-//!   the view answers with
+//! - The fingerprints ship in [`EXPECTED`] (9 December; monerodevs-2's
+//!   from its 15 December certificate, fetched on 17 December, Q6).
+//! - kernal and boldsuck are also checked by their certificate authority
+//!   and host name (`xmr-observer tls-verify --roots NAME`, change 2): a
+//!   valid certificate passes in CA mode ([`Trust::Ca`]).
+//! - At every stagenet start each node is checked on its own ([`check_nodes`],
+//!   D1). A node **passes** when it shows its shipped certificate, one the
+//!   user accepted (`<data>/stagenet/node-pins-accepted.json`), or (CA
+//!   nodes) a certificate its CA vouches for. The pin recorded in
+//!   `setup.json` alone never passes (R1-H1, as 0.2.0): it is context for a
+//!   question. A pinned node that cannot be reached passes when its
+//!   recorded pin is shipped or accepted; so does a CA node (VR V7, pin
+//!   mode), and one without such a pin passes in CA mode, since every
+//!   program verifies it before use (D8). The coordinator and the funder
+//!   prefer the nodes reached at this start (`NodeCheck::reached`, VR V2).
+//! - Any other node **waits**: the certificate it showed is shown (a
+//!   `node_pin_mismatch` event and a warning notice) and never pinned
+//!   silently. The user may answer with
 //!   `{"id":…,"cmd":"accept_node_pin","node":N,"fingerprint":HEX}`
 //!   ([`parse_command`], answered by the serve loop), which is taken only
 //!   when it names exactly the certificate the pilot showed for that node
-//!   in this session. It is recorded in
-//!   `<data>/stagenet/node-pins-accepted.json`, and the next start pins it.
+//!   in this session ([`accept`]). Several questions can be open at once,
+//!   one per node.
+//! - Each start's check forgets the questions of the checks before it, so
+//!   only a question the latest start asked can be answered. The check of
+//!   some nodes while the stack runs ([`check_some`], D4's join) forgets
+//!   nothing: the other waiting nodes' questions stay answerable (R1-M2).
 //!
-//! - At every later stagenet start the certificates are fetched again and
-//!   compared with the recorded pins ([`recheck`]): an unchanged one goes
-//!   on; a change to the shipped or an accepted value is pinned silently
-//!   and `setup.json` is rewritten; any other change is shown and asked as
-//!   above, with the recorded pin as the expected value, and the start
-//!   stops. A node that cannot be reached keeps its recorded pin.
-//! - Each check forgets the questions of the checks before it, so only a
-//!   question the latest start asked can be answered.
-//!
-//! The setup that fetches the certificates is `stack::ensure_setup_at`: it
-//! calls [`pin_node`] in place of taking the fetched value as it is, and
-//! [`recheck`] on a loaded `setup.json`.
+//! Which observers run, and the coordinator's and funder's nodes, follow
+//! from the outcome (`stack::StartPlan`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use xmr_attest_protocol::hex;
-use xmr_pilot_json::strict_json;
+use xmr_pilot_json::{strict_json, TlsRoots};
 
-use crate::layout::{ModeDir, NODES};
+use crate::layout::{self, ModeDir, NODES, THRESHOLD};
 use crate::protocol::Mode;
 
 /// Each node's certificate (SHA-256 of the DER, as `xmr-observer
-/// tls-fingerprint` prints it) from the 9 December check.
+/// tls-fingerprint` prints it). The 9 December check, except monerodevs-2:
+/// its certificate of 15 December 06:43 GMT, fetched on 17 December from
+/// this Mac with `tls-fingerprint` and OpenSSL (Q6, design D9). kernal's
+/// and boldsuck's stay beside their CA check (D9, R1-H2): an exact pin is
+/// never weaker, and the upgrade does not depend on the CA check.
 pub const EXPECTED: [(&str, &str); 5] = [
     ("monerodevs-1", "1490714500eb04ffc91fd7b7e6844f85c2771583868cddfbafebca469522d65b"),
-    ("monerodevs-2", "bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5"),
+    ("monerodevs-2", "f7dfea72ead737fb295563b5ad268152528cc7f73ab3a0d0151948c3d9730817"),
     ("monerodevs-3", "0889b1a1d4b68dd7febf1af056af4e5b6026b06b967557fb312340f107138244"),
     ("boldsuck", "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a"),
     ("kernal", "4e2e2b4dca36a1839788bb9efaf7c9816439be8cc4781541f30862cb48224e63"),
@@ -61,14 +72,16 @@ pub fn expected(name: &str) -> Option<[u8; 32]> {
     EXPECTED.iter().find(|e| e.0 == name).and_then(|e| hex::decode32(e.1).ok())
 }
 
-/// How a fetched certificate compares.
+/// How a fetched certificate compares with the shipped and accepted ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// The shipped one.
     Match,
     /// Not the shipped one, but the user accepted exactly this one earlier.
     Accepted,
-    /// Neither: show it and ask.
+    /// A CA node's certificate that its CA vouches for, for its host.
+    CaValid { fingerprint: [u8; 32] },
+    /// None of these: show it and ask.
     Mismatch { expected: Option<[u8; 32]> },
 }
 
@@ -86,6 +99,8 @@ fn accepted(md: &ModeDir) -> BTreeMap<String, [u8; 32]> {
     out
 }
 
+/// A certificate `got` of node `name` against the shipped and the accepted
+/// pins (never the recorded one).
 pub fn verdict(md: &ModeDir, name: &str, got: &[u8; 32]) -> Verdict {
     let want = expected(name);
     if want.as_ref() == Some(got) {
@@ -97,6 +112,157 @@ pub fn verdict(md: &ModeDir, name: &str, got: &[u8; 32]) -> Verdict {
     }
 }
 
+/// What a node showed at a check (design 1.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeSeen {
+    /// `xmr-observer tls-fingerprint HOST:PORT` (the pinned nodes): the
+    /// certificate's SHA-256.
+    Pinless { fingerprint: [u8; 32] },
+    /// `xmr-observer tls-verify HOST:PORT --roots NAME` (the CA nodes):
+    /// whether the certificate is valid for the host under the node's
+    /// roots, its SHA-256, and the refusal's reason when it is not
+    /// (`unknown_issuer`, `not_valid_for_name`, `expired` or a text).
+    Checked { valid: bool, fingerprint: [u8; 32], reason: Option<String> },
+    /// Not reached; the text says why (for the diagnostics log only).
+    Unreachable(String),
+}
+
+/// How a node that passed is used at this start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trust {
+    /// Exactly this certificate: the shipped or an accepted one.
+    Pin([u8; 32]),
+    /// The node's CA check under `roots`: the certificate seen at this
+    /// start was valid for its host (`seen`), or the node could not be
+    /// reached (`None`). Every program checks it again before use (D8).
+    Ca { roots: TlsRoots, seen: Option<[u8; 32]> },
+}
+
+impl Trust {
+    /// The certificate a wallet RPC can be pinned to at this start (D8):
+    /// the pin, or the CA-valid certificate just seen. `None` for a CA node
+    /// not reached at this start.
+    pub fn wallet_pin(&self) -> Option<[u8; 32]> {
+        match *self {
+            Trust::Pin(p) => Some(p),
+            Trust::Ca { seen, .. } => seen,
+        }
+    }
+
+    /// The certificate seen or pinned, which `setup.json` records (D10).
+    fn recorded(&self) -> Option<[u8; 32]> {
+        self.wallet_pin()
+    }
+}
+
+/// A node that waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// `true`: it showed a certificate, which was shown and asked about
+    /// (`node_pin_mismatch`). `false`: it could not be reached and has no
+    /// usable pin.
+    pub asked: bool,
+    /// The warning shown for it.
+    pub text: String,
+}
+
+/// The outcome of a check (design D1): every node passes or waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeCheck {
+    pub pass: BTreeMap<String, Trust>,
+    pub wait: BTreeMap<String, Waiting>,
+    /// The passing nodes that showed a certificate at this check (VR V2):
+    /// the coordinator and the funder prefer them. A node that passed
+    /// without being reached (by its pin, or a CA node in CA mode) is not
+    /// in it.
+    pub reached: BTreeSet<String>,
+}
+
+impl NodeCheck {
+    /// Every node passes with `trust`'s answer (tests, and the 0.2.0 entry
+    /// points).
+    #[cfg(test)]
+    pub fn passing(trust: impl Fn(&str) -> Option<Trust>) -> NodeCheck {
+        let mut c = NodeCheck::default();
+        for (name, ..) in NODES {
+            match trust(name) {
+                Some(t) => {
+                    c.pass.insert(name.to_string(), t);
+                }
+                None => {
+                    c.wait.insert(name.to_string(), Waiting { asked: false, text: format!("nothing is pinned for the stagenet node {name}") });
+                }
+            }
+        }
+        c
+    }
+
+    /// The observers (1 to 5) whose two nodes pass (D1).
+    pub fn runnable(&self) -> std::collections::BTreeSet<usize> {
+        layout::runnable_with(&|n| self.pass.contains_key(n))
+    }
+}
+
+/// Why a shown certificate was refused, for the question: `None` for a
+/// pinned node; for a CA node, its CA check's reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Shown {
+    got: [u8; 32],
+    expected: Option<[u8; 32]>,
+    /// The recorded pin, when the node showed another certificate.
+    pinned: Option<[u8; 32]>,
+    reason: Option<String>,
+}
+
+/// What node `name` showed against the shipped and accepted pins and, for
+/// a CA node, its CA check (design D9). Never the recorded pin.
+pub fn verdict_seen(md: &ModeDir, name: &str, seen: &NodeSeen) -> Verdict {
+    match seen {
+        NodeSeen::Checked { valid: true, fingerprint, .. } if layout::ca_roots(name).is_some() => Verdict::CaValid { fingerprint: *fingerprint },
+        NodeSeen::Checked { fingerprint, .. } | NodeSeen::Pinless { fingerprint } => verdict(md, name, fingerprint),
+        NodeSeen::Unreachable(_) => Verdict::Mismatch { expected: expected(name) },
+    }
+}
+
+/// One node's outcome: `Ok` passes; `Err(Ok)` showed a certificate to ask
+/// about; `Err(Err(why))` not reached with no usable pin.
+fn judge(md: &ModeDir, name: &str, recorded: Option<[u8; 32]>, seen: &NodeSeen) -> Result<Trust, Result<Shown, String>> {
+    let (got, reason) = match seen {
+        NodeSeen::Checked { fingerprint, reason, .. } => (*fingerprint, reason.clone()),
+        NodeSeen::Pinless { fingerprint } => (*fingerprint, None),
+        NodeSeen::Unreachable(why) => {
+            crate::diag!("the certificate of the stagenet node {name} could not be fetched: {why}");
+            // D1 (draft 2): a pinned node passes by a recorded pin that is
+            // shipped or accepted, as 0.2.0. A CA node does too when it has
+            // such a pin (VR V7: pin mode, as for the monerodevs nodes, so
+            // the run never depends on the CA check of a node it did not
+            // reach); without one it passes in CA mode, since nothing uses
+            // it before verifying it (D8).
+            let usable = recorded.filter(|p| !matches!(verdict(md, name, p), Verdict::Mismatch { .. }));
+            if let Some(roots) = layout::ca_roots(name) {
+                return Ok(usable.map_or(Trust::Ca { roots, seen: None }, Trust::Pin));
+            }
+            return match recorded {
+                Some(p) if !matches!(verdict(md, name, &p), Verdict::Mismatch { .. }) => Ok(Trust::Pin(p)),
+                Some(_) => Err(Err("its recorded pin is neither the one shipped with the app nor one you accepted".into())),
+                None => Err(Err("nothing is pinned for it".into())),
+            };
+        }
+    };
+    match verdict_seen(md, name, seen) {
+        Verdict::CaValid { fingerprint } => Ok(Trust::Ca { roots: layout::ca_roots(name).expect("a CA node"), seen: Some(fingerprint) }),
+        Verdict::Match | Verdict::Accepted => Ok(Trust::Pin(got)),
+        Verdict::Mismatch { expected } => Err(Ok(match recorded {
+            // The node shows another certificate than the recorded one:
+            // asked against the recorded pin, as 0.2.0.
+            Some(p) if p != got => Shown { got, expected: Some(p), pinned: Some(p), reason },
+            // It shows the recorded one, neither shipped nor accepted
+            // (R1-H1): asked against the shipped value.
+            _ => Shown { got, expected, pinned: None, reason },
+        })),
+    }
+}
+
 /// A mismatch shown in this session and not yet answered: (mode folder,
 /// the certificate shown), by node.
 static PENDING: Mutex<BTreeMap<String, (ModeDir, [u8; 32])>> = Mutex::new(BTreeMap::new());
@@ -105,11 +271,18 @@ fn pending() -> std::sync::MutexGuard<'static, BTreeMap<String, (ModeDir, [u8; 3
     PENDING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Forget the unanswered questions of `mode` (VR2-1): called as each of
-/// its certificate checks begins, so an answer to a question that the
-/// latest start no longer asks is refused.
+/// Forget the unanswered questions of `mode` (VR2-1): called as each
+/// start's check begins ([`check_nodes`]), so an answer to a question that
+/// the latest start no longer asks is refused. Never called by
+/// [`check_some`] (D4's join, R1-M2).
 pub fn clear_pending(mode: Mode) {
     pending().retain(|_, (md, _)| md.mode != mode);
+}
+
+/// The nodes with an open question.
+#[cfg(test)]
+pub(crate) fn pending_nodes(mode: Mode) -> Vec<String> {
+    pending().iter().filter(|(_, (md, _))| md.mode == mode).map(|(k, _)| k.clone()).collect()
 }
 
 /// Tests that use the process-wide list of questions hold this.
@@ -130,7 +303,8 @@ pub fn set_sink(sink: impl Fn(&Value) + Send + Sync + 'static) {
     let _ = SINK.set(Box::new(sink));
 }
 
-fn emit(v: &Value) {
+/// The serve loop's outbox (the default `out` of the checks).
+pub fn emit(v: &Value) {
     if let Some(s) = SINK.get() {
         s(v);
     }
@@ -150,103 +324,140 @@ pub fn mismatch_event(mode: Mode, name: &str, host: &str, port: u16, expected: O
 }
 
 fn short(p: &[u8; 32]) -> String {
-    hex::encode(&p[..8])
+    hex::encode(&p[..6])
 }
 
-/// The certificate `got` that node `name` at `host:port` showed, checked
-/// before it is pinned: the shipped one or one the user accepted is
-/// returned and pinned silently; any other is shown (event and notice),
-/// remembered for [`accept`], and refused, so the setup stops and pins
-/// nothing.
-pub fn pin_node(md: &ModeDir, name: &str, host: &str, port: u16, got: [u8; 32]) -> Result<[u8; 32], String> {
-    pin_node_with(md, name, host, port, got, &emit)
-}
-
-pub fn pin_node_with(md: &ModeDir, name: &str, host: &str, port: u16, got: [u8; 32], out: &dyn Fn(&Value)) -> Result<[u8; 32], String> {
-    match verdict(md, name, &got) {
-        Verdict::Match | Verdict::Accepted => {
-            // A question about this node is answered by the node itself.
-            pending().remove(name);
-            Ok(got)
-        }
-        Verdict::Mismatch { expected } => Err(ask(md, name, host, port, expected, got, None, out)),
+/// "a", "a and b", "a, b and c".
+pub fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     }
 }
 
-/// Show `got` (event and notice), remember it for [`accept`], and return
-/// the text that stops the start. `pinned` is the recorded pin when the
-/// node's certificate changed after the setup.
-#[allow(clippy::too_many_arguments)]
-fn ask(md: &ModeDir, name: &str, host: &str, port: u16, expected: Option<[u8; 32]>, got: [u8; 32], pinned: Option<[u8; 32]>, out: &dyn Fn(&Value)) -> String {
-    pending().insert(name.to_string(), (md.clone(), got));
-    let text = match pinned {
-        Some(p) => format!(
-            "The certificate of the stagenet node {name} ({host}:{port}) changed since it was pinned (sha256 {}…, pinned {}…), and it is not the one shipped with the app. Nothing was pinned. Accept it only if you trust this network, then start again.",
-            short(&got),
-            short(&p),
-        ),
-        None => format!(
-            "The certificate of the stagenet node {name} ({host}:{port}) is not the one shipped with the app (sha256 {}…, expected {}). Nothing was pinned. Accept it only if you trust this network, then start again.",
-            short(&got),
-            expected.as_ref().map(|e| format!("{}…", short(e))).unwrap_or_else(|| "none".into()),
-        ),
-    };
-    out(&mismatch_event(md.mode, name, host, port, expected.as_ref(), &got));
-    out(&crate::protocol::notice(crate::protocol::Level::Warning, &text));
-    text
+/// "observer-2 and observer-5".
+fn observer_names(users: &[usize]) -> String {
+    and_list(&users.iter().map(|i| format!("observer-{i}")).collect::<Vec<_>>())
 }
 
-/// A loaded `setup.json`'s node pins against the certificates the nodes
-/// show now (`now`: by node, `None` when the node could not be reached),
-/// at every stagenet start (VB2-1):
-///
-/// - the recorded pin shown again: go on;
-/// - the shipped or an accepted certificate: pinned silently (`pins` is
-///   updated and `true` returned, so the caller rewrites `setup.json`);
-/// - any other: shown and asked as in [`pin_node`], with the recorded pin
-///   as `expected`, and the start stops with `pins` unchanged;
-/// - a node that cannot be reached keeps its recorded pin. Only a recorded
-///   pin that is neither shipped nor accepted (made outside this version's
-///   setup) stops the start then, as before, without a question: what the
-///   node shows is unknown.
-pub fn recheck(md: &ModeDir, pins: &mut BTreeMap<String, [u8; 32]>, now: &BTreeMap<String, Option<[u8; 32]>>) -> Result<bool, String> {
-    recheck_with(md, pins, now, &emit)
+/// A CA check's reason in words: "not valid for HOST", "expired", "unknown
+/// issuer", or the text itself (printable, at most 30 characters).
+fn reason_words(reason: &str, host: &str) -> String {
+    match reason {
+        "not_valid_for_name" => format!("not valid for {host}"),
+        "unknown_issuer" => "unknown issuer".into(),
+        "expired" => "expired".into(),
+        other => other.chars().filter(|c| !c.is_control()).take(30).collect(),
+    }
 }
 
-pub fn recheck_with(md: &ModeDir, pins: &mut BTreeMap<String, [u8; 32]>, now: &BTreeMap<String, Option<[u8; 32]>>, out: &dyn Fn(&Value)) -> Result<bool, String> {
-    clear_pending(md.mode);
-    let mut next = pins.clone();
-    for (name, _, host, port) in NODES {
-        let recorded = pins.get(name).copied();
-        match now.get(name).copied().flatten() {
-            Some(got) => match verdict(md, name, &got) {
-                Verdict::Match | Verdict::Accepted => {
-                    next.insert(name.to_string(), got);
-                }
-                // The node shows the recorded pin, which is neither shipped
-                // nor accepted: asked against the shipped value.
-                Verdict::Mismatch { expected } if recorded == Some(got) => return Err(ask(md, name, host, port, expected, got, None, out)),
-                Verdict::Mismatch { expected } => {
-                    return Err(match recorded {
-                        Some(p) => ask(md, name, host, port, Some(p), got, Some(p), out),
-                        None => ask(md, name, host, port, expected, got, None, out),
-                    });
-                }
-            },
-            None => {
-                if let Some(p) = recorded {
-                    if matches!(verdict(md, name, &p), Verdict::Mismatch { .. }) {
-                        return Err(format!(
-                            "The certificate of the stagenet node {name} ({host}:{port}) could not be fetched, and its recorded pin is neither the one shipped with the app nor one you accepted. Start again when the node can be reached."
-                        ));
-                    }
-                }
+/// The warning for a node that waits (design 1.9). `runs`: whether the
+/// stack runs (at least [`THRESHOLD`] observers can), so its observers
+/// wait while the others run; otherwise the start stops. Notices are cut at
+/// `util::SCRUB_CHARS` (240): every text fits, and the `node_pin_mismatch`
+/// event carries the host and the full certificates.
+fn wait_text(name: &str, host: &str, port: u16, shown: &Result<Shown, String>, runs: bool) -> String {
+    let users = observer_names(&layout::users_of(name));
+    match shown {
+        Ok(s) => {
+            let detail = match (&s.reason, s.pinned) {
+                (Some(r), _) => format!("its certificate authority refuses it ({})", reason_words(r, host)),
+                (None, Some(p)) => format!("it is not the pinned one (sha256 {}…, pinned {}…)", short(&s.got), short(&p)),
+                (None, None) => format!(
+                    "it is not the shipped one (sha256 {}…, shipped {})",
+                    short(&s.got),
+                    s.expected.as_ref().map(|e| format!("{}…", short(e))).unwrap_or_else(|| "none".into()),
+                ),
+            };
+            if runs {
+                format!("The stagenet node {name} shows a new certificate, so {users} wait: {detail}. Nothing was pinned. Accept it only if you trust this network.")
+            } else {
+                format!("The stagenet node {name} shows a new certificate: {detail}. Nothing was pinned. Accept it only if you trust this network, then start again.")
+            }
+        }
+        Err(why) => {
+            if runs {
+                format!("The stagenet node {name} ({host}:{port}) could not be reached, so {users} wait: {why}.")
+            } else {
+                format!("The stagenet node {name} ({host}:{port}) could not be reached, and {why}. Start again when the node can be reached.")
             }
         }
     }
-    let changed = next != *pins;
-    *pins = next;
-    Ok(changed)
+}
+
+/// Judge the nodes in `seen` (each against its recorded pin in `pins`),
+/// starting from `base`, and record each passing node's certificate in
+/// `pins` (D10). Returns the outcome and the waiting nodes' details.
+fn judge_all(md: &ModeDir, pins: &mut BTreeMap<String, [u8; 32]>, seen: &BTreeMap<String, NodeSeen>, base: NodeCheck) -> (NodeCheck, BTreeMap<String, Result<Shown, String>>) {
+    let mut check = base;
+    let mut why = BTreeMap::new();
+    for (name, ..) in NODES {
+        let Some(s) = seen.get(name) else { continue };
+        check.pass.remove(name);
+        check.wait.remove(name);
+        check.reached.remove(name);
+        match judge(md, name, pins.get(name).copied(), s) {
+            Ok(t) => {
+                if let Some(p) = t.recorded() {
+                    pins.insert(name.to_string(), p);
+                }
+                if !matches!(s, NodeSeen::Unreachable(_)) {
+                    check.reached.insert(name.to_string());
+                }
+                // A question about this node is answered by the node itself.
+                pending().remove(name);
+                check.pass.insert(name.to_string(), t);
+            }
+            Err(w) => {
+                why.insert(name.to_string(), w);
+            }
+        }
+    }
+    (check, why)
+}
+
+/// Show each node in `why` (event, notice) and remember the shown
+/// certificate for [`accept`], with the text for whether the stack runs.
+fn ask_all(md: &ModeDir, mut check: NodeCheck, why: BTreeMap<String, Result<Shown, String>>, out: &dyn Fn(&Value)) -> NodeCheck {
+    // Whether the stack runs follows from every node's outcome, so the
+    // questions are asked once all are judged.
+    let runs = layout::runnable_with(&|n| check.pass.contains_key(n)).len() >= usize::from(THRESHOLD);
+    for (name, w) in why {
+        let Some((_, _, host, port)) = layout::node(&name) else { continue };
+        let text = wait_text(&name, host, port, &w, runs);
+        if let Ok(s) = &w {
+            pending().insert(name.clone(), (md.clone(), s.got));
+            out(&mismatch_event(md.mode, &name, host, port, s.expected.as_ref(), &s.got));
+        }
+        out(&crate::protocol::notice(crate::protocol::Level::Warning, &text));
+        check.wait.insert(name, Waiting { asked: w.is_ok(), text });
+    }
+    check
+}
+
+/// A start's check of the five nodes (design D1): `seen` is what each node
+/// showed (a node missing from it counts as not reached), `pins` the
+/// recorded pins, updated for every node that passes (D10). Each waiting
+/// node with a certificate is shown and asked; the questions of earlier
+/// checks of the mode are forgotten first (VR2-1).
+pub fn check_nodes(md: &ModeDir, pins: &mut BTreeMap<String, [u8; 32]>, seen: &BTreeMap<String, NodeSeen>, out: &dyn Fn(&Value)) -> NodeCheck {
+    clear_pending(md.mode);
+    let all: BTreeMap<String, NodeSeen> = NODES
+        .iter()
+        .map(|n| (n.0.to_string(), seen.get(n.0).cloned().unwrap_or_else(|| NodeSeen::Unreachable("not checked".into()))))
+        .collect();
+    let (check, why) = judge_all(md, pins, &all, NodeCheck::default());
+    ask_all(md, check, why, out)
+}
+
+/// D4's join while the stack runs: only the nodes in `seen` are judged
+/// again, on top of the start's outcome `current`. It never forgets a
+/// question (no [`clear_pending`], R1-M2): a node that still waits is asked
+/// again, which replaces only that node's question.
+pub fn check_some(md: &ModeDir, pins: &mut BTreeMap<String, [u8; 32]>, seen: &BTreeMap<String, NodeSeen>, current: &NodeCheck, out: &dyn Fn(&Value)) -> NodeCheck {
+    let (check, why) = judge_all(md, pins, seen, current.clone());
+    ask_all(md, check, why, out)
 }
 
 /// The answer to a shown mismatch: record `fingerprint` for `node` when it
@@ -318,8 +529,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(md.root.parent().unwrap());
     }
 
+    /// What a node shows: its shipped certificate (CA nodes: valid).
+    fn shipped_seen(name: &str) -> NodeSeen {
+        let fingerprint = expected(name).unwrap();
+        match layout::ca_roots(name) {
+            Some(_) => NodeSeen::Checked { valid: true, fingerprint, reason: None },
+            None => NodeSeen::Pinless { fingerprint },
+        }
+    }
+
+    fn all_seen(f: &dyn Fn(&str) -> NodeSeen) -> BTreeMap<String, NodeSeen> {
+        NODES.iter().map(|n| (n.0.to_string(), f(n.0))).collect()
+    }
+
+    fn shipped_pins() -> BTreeMap<String, [u8; 32]> {
+        EXPECTED.iter().map(|e| (e.0.to_string(), expected(e.0).unwrap())).collect()
+    }
+
     #[test]
-    fn the_five_nodes_ship_the_9_december_fingerprints() {
+    fn the_five_nodes_ship_their_fingerprints() {
         // One expected value per node of the list, and nothing else.
         let names: Vec<&str> = NODES.iter().map(|n| n.0).collect();
         let shipped: Vec<&str> = EXPECTED.iter().map(|e| e.0).collect();
@@ -327,136 +555,302 @@ mod tests {
         for (name, h) in EXPECTED {
             assert_eq!(expected(name).map(|p| hex::encode(&p)), Some(h.to_string()), "{name}");
         }
-        // The 9 December values.
+        // The 9 December values, monerodevs-2's of 15 December (fetched
+        // 17 December, Q6), and kernal's and boldsuck's kept (D9).
+        assert_eq!(EXPECTED[0].1, "1490714500eb04ffc91fd7b7e6844f85c2771583868cddfbafebca469522d65b");
+        assert_eq!(EXPECTED[1].1, "f7dfea72ead737fb295563b5ad268152528cc7f73ab3a0d0151948c3d9730817");
+        assert_eq!(EXPECTED[2].1, "0889b1a1d4b68dd7febf1af056af4e5b6026b06b967557fb312340f107138244");
+        assert_eq!(EXPECTED[3].1, "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a");
         assert_eq!(EXPECTED[4].1, "4e2e2b4dca36a1839788bb9efaf7c9816439be8cc4781541f30862cb48224e63");
         assert_eq!(expected("nobody"), None);
     }
 
+    /// T14 (design D1, D9): each node passes or waits on its own. A pin
+    /// recorded only in `setup.json` never passes (R1-H1).
     #[test]
-    fn a_match_pins_silently_and_a_mismatch_is_shown_asked_and_never_pinned() {
+    fn each_node_passes_or_waits_on_its_own() {
         let _l = test_lock();
-        let md = scratch("flow");
+        let md = scratch("judge");
         let seen: M<Vec<Value>> = M::new(Vec::new());
         let out = |v: &Value| seen.lock().unwrap().push(v.clone());
-        let (name, host, port) = ("boldsuck", "xmr-lux.boldsuck.org", 38081);
-        let good = expected(name).unwrap();
-        // Match: returned as is, nothing shown, nothing waiting.
-        assert_eq!(pin_node_with(&md, name, host, port, good, &out), Ok(good));
-        assert!(seen.lock().unwrap().is_empty());
-        assert!(accept(name, &good).is_err());
-        // Mismatch: refused, shown as an event and a warning, not pinned.
-        let bad = [7u8; 32];
-        let e = pin_node_with(&md, name, host, port, bad, &out).unwrap_err();
-        assert!(e.contains("not the one shipped") && e.contains("Nothing was pinned"), "{e}");
+        let (odd, other, acc) = ([0x0d; 32], [0x0e; 32], [0x0a; 32]);
+        // Accepted earlier: monerodevs-3 and boldsuck.
+        crate::util::private_dir(&md.root).unwrap();
+        crate::util::write_json_atomic(&md.node_pins_accepted_file(), &json!({"monerodevs-3": hex::encode(&acc), "boldsuck": hex::encode(&acc)})).unwrap();
+        // Recorded: shipped for all, except monerodevs-2 (a pin recorded
+        // only in setup.json).
+        let mut pins = shipped_pins();
+        pins.insert("monerodevs-2".into(), odd);
+        let now = all_seen(&|n| match n {
+            "monerodevs-1" => shipped_seen(n),
+            // Shows its recorded pin, which is neither shipped nor accepted.
+            "monerodevs-2" => NodeSeen::Pinless { fingerprint: odd },
+            "monerodevs-3" => NodeSeen::Pinless { fingerprint: acc },
+            // CA-invalid, but the accepted certificate.
+            "boldsuck" => NodeSeen::Checked { valid: false, fingerprint: acc, reason: Some("expired".into()) },
+            // CA-valid with a renewed certificate.
+            _ => NodeSeen::Checked { valid: true, fingerprint: other, reason: None },
+        });
+        let c = check_nodes(&md, &mut pins, &now, &out);
+        assert_eq!(c.pass.get("monerodevs-1"), Some(&Trust::Pin(expected("monerodevs-1").unwrap())));
+        assert_eq!(c.pass.get("monerodevs-3"), Some(&Trust::Pin(acc)));
+        assert_eq!(c.pass.get("boldsuck"), Some(&Trust::Pin(acc)), "an invalid CA certificate passes by its accepted pin");
+        assert_eq!(c.pass.get("kernal"), Some(&Trust::Ca { roots: TlsRoots::Kernal, seen: Some(other) }));
+        assert_eq!(c.wait.keys().collect::<Vec<_>>(), ["monerodevs-2"]);
+        assert!(c.wait["monerodevs-2"].asked);
+        // Asked against the shipped value; the recorded pin is kept.
         {
             let s = seen.lock().unwrap();
-            assert_eq!(s.len(), 2);
-            assert_eq!(s[0], mismatch_event(Mode::Stagenet, name, host, port, Some(&good), &bad));
-            assert_eq!(s[0]["event"], MISMATCH_EVENT);
-            assert_eq!(s[0]["got"], hex::encode(&bad));
-            assert_eq!(s[0]["expected"], hex::encode(&good));
-            assert_eq!(s[1]["event"], "notice");
+            assert_eq!(s.len(), 2, "{s:?}");
+            assert_eq!(s[0], mismatch_event(Mode::Stagenet, "monerodevs-2", "node2.monerodevs.org", 38089, expected("monerodevs-2").as_ref(), &odd));
             assert_eq!(s[1]["level"], "warning");
         }
+        // The certificates that passed are recorded (D10), kernal's the
+        // last one seen; the waiting node's recorded pin stays.
+        assert_eq!(pins.get("kernal"), Some(&other));
+        assert_eq!(pins.get("monerodevs-3"), Some(&acc));
+        assert_eq!(pins.get("monerodevs-2"), Some(&odd));
+        // 2 and 5 wait; 1, 3 and 4 run, so the text says the stack runs.
+        assert_eq!(c.runnable(), std::collections::BTreeSet::from([1, 3, 4]));
+        let t = &c.wait["monerodevs-2"].text;
+        assert_eq!(t, "The stagenet node monerodevs-2 shows a new certificate, so observer-2 and observer-5 wait: it is not the shipped one (sha256 0d0d0d0d0d0d…, shipped f7dfea72ead7…). Nothing was pinned. Accept it only if you trust this network.");
+
+        // Invalid CA certificates that are neither shipped nor accepted,
+        // and a pinned node showing another certificate than its recorded
+        // one: all wait, asked with the CA's reason or the recorded pin.
+        seen.lock().unwrap().clear();
+        let mut pins = shipped_pins();
+        let now = all_seen(&|n| match n {
+            "kernal" => NodeSeen::Checked { valid: false, fingerprint: other, reason: Some("not_valid_for_name".into()) },
+            "boldsuck" => NodeSeen::Checked { valid: false, fingerprint: other, reason: Some("unknown_issuer".into()) },
+            "monerodevs-1" => NodeSeen::Pinless { fingerprint: other },
+            n => shipped_seen(n),
+        });
+        let c = check_nodes(&md, &mut pins, &now, &out);
+        assert_eq!(c.wait.keys().collect::<Vec<_>>(), ["boldsuck", "kernal", "monerodevs-1"]);
+        assert_eq!(c.runnable().len(), 0);
+        let k = &c.wait["kernal"].text;
+        assert_eq!(k, "The stagenet node kernal shows a new certificate: its certificate authority refuses it (not valid for stagenet.xmr.kernal.eu). Nothing was pinned. Accept it only if you trust this network, then start again.");
+        assert!(c.wait["boldsuck"].text.contains("(unknown issuer)"));
+        assert!(c.wait["monerodevs-1"].text.contains("it is not the pinned one (sha256"));
+        assert_eq!(pins, shipped_pins(), "nothing that waits is recorded");
+        assert_eq!(seen.lock().unwrap().len(), 6);
+        let ev: Vec<Value> = seen.lock().unwrap().iter().filter(|v| v["event"] == MISMATCH_EVENT).cloned().collect();
+        assert_eq!(ev[2]["expected"], EXPECTED[0].1, "asked against the recorded pin");
+        // The shipped pins of the CA nodes pass when their CA check refuses.
+        let now = all_seen(&|n| match layout::ca_roots(n) {
+            Some(_) => NodeSeen::Checked { valid: false, fingerprint: expected(n).unwrap(), reason: Some("expired".into()) },
+            None => shipped_seen(n),
+        });
+        let c = check_nodes(&md, &mut pins, &now, &out);
+        assert!(c.wait.is_empty());
+        assert_eq!(c.pass.get("kernal"), Some(&Trust::Pin(expected("kernal").unwrap())));
+        assert_eq!(verdict_seen(&md, "kernal", &now["kernal"]), Verdict::Match);
+        assert_eq!(verdict_seen(&md, "kernal", &shipped_seen("kernal")), Verdict::CaValid { fingerprint: expected("kernal").unwrap() });
+        // A pinned node never passes by a CA answer.
+        assert!(matches!(verdict_seen(&md, "monerodevs-1", &NodeSeen::Checked { valid: true, fingerprint: other, reason: None }), Verdict::Mismatch { .. }));
+        clear_pending(Mode::Stagenet);
+        rm(&md);
+    }
+
+    /// D1: unreachable nodes. A pinned node passes by a recorded pin that
+    /// is shipped or accepted, and waits (no question) otherwise; a CA node
+    /// passes by such a pin too (VR V7: pin mode), and in CA mode with
+    /// nothing seen only without one. None of them counts as reached (V2).
+    #[test]
+    fn unreachable_nodes_pass_only_by_a_usable_pin_or_in_ca_mode() {
+        let _l = test_lock();
+        let md = scratch("unreachable");
+        let seen: M<Vec<Value>> = M::new(Vec::new());
+        let out = |v: &Value| seen.lock().unwrap().push(v.clone());
+        let down = |_: &str| NodeSeen::Unreachable("connection refused".into());
+        let mut pins = shipped_pins();
+        let c = check_nodes(&md, &mut pins, &all_seen(&down), &out);
+        assert!(c.wait.is_empty());
+        assert!(c.reached.is_empty(), "nothing was reached: {:?}", c.reached);
+        assert_eq!(c.pass.get("monerodevs-2"), Some(&Trust::Pin(expected("monerodevs-2").unwrap())));
+        // V7: an unreached CA node with its shipped pin runs in pin mode.
+        assert_eq!(c.pass.get("boldsuck"), Some(&Trust::Pin(expected("boldsuck").unwrap())));
+        assert_eq!(c.pass.get("kernal"), Some(&Trust::Pin(expected("kernal").unwrap())));
+        assert_eq!(pins, shipped_pins(), "nothing changes");
+        // V7: with an accepted pin too.
+        let mut accepted_pins = pins.clone();
+        accepted_pins.insert("kernal".into(), [0x4c; 32]);
+        std::fs::create_dir_all(&md.root).unwrap();
+        std::fs::write(md.node_pins_accepted_file(), json!({"kernal": hex::encode(&[0x4c; 32])}).to_string()).unwrap();
+        let c = check_nodes(&md, &mut accepted_pins, &all_seen(&down), &out);
+        assert_eq!(c.pass.get("kernal"), Some(&Trust::Pin([0x4c; 32])));
+        std::fs::remove_file(md.node_pins_accepted_file()).unwrap();
+        // Without a usable pin (recorded neither shipped nor accepted, or
+        // none): CA mode with nothing seen.
+        let mut ca_pins = pins.clone();
+        ca_pins.insert("boldsuck".into(), [0xb5; 32]);
+        ca_pins.remove("kernal");
+        let c = check_nodes(&md, &mut ca_pins, &all_seen(&down), &out);
+        assert_eq!(c.pass.get("boldsuck"), Some(&Trust::Ca { roots: TlsRoots::Boldsuck, seen: None }));
+        assert_eq!(c.pass.get("kernal"), Some(&Trust::Ca { roots: TlsRoots::Kernal, seen: None }));
+        assert_eq!(c.pass["boldsuck"].wallet_pin(), None, "nothing to pin a wallet RPC to");
+        assert!(seen.lock().unwrap().is_empty());
+        // A recorded pin neither shipped nor accepted, and no pin at all:
+        // both wait, without a question (nothing was shown).
+        pins.insert("monerodevs-1".into(), [0x66; 32]);
+        pins.remove("monerodevs-3");
+        let c = check_nodes(&md, &mut pins, &all_seen(&down), &out);
+        assert_eq!(c.wait.keys().collect::<Vec<_>>(), ["monerodevs-1", "monerodevs-3"]);
+        assert!(c.wait.values().all(|w| !w.asked));
+        assert_eq!(c.wait["monerodevs-1"].text, "The stagenet node monerodevs-1 (node.monerodevs.org:38089) could not be reached, and its recorded pin is neither the one shipped with the app nor one you accepted. Start again when the node can be reached.");
+        assert!(c.wait["monerodevs-3"].text.contains("nothing is pinned for it"));
+        // Observers 1, 3 and 4 wait; 2 and 5 cannot carry the stack.
+        assert_eq!(c.runnable(), std::collections::BTreeSet::from([2, 5]));
+        assert!(c.wait["monerodevs-3"].text.contains("Start again when the node can be reached"));
+        let s = seen.lock().unwrap();
+        assert!(s.iter().all(|v| v["event"] == "notice"), "no node_pin_mismatch: {s:?}");
+        assert!(pending_nodes(Mode::Stagenet).is_empty());
+        drop(s);
+        rm(&md);
+    }
+
+    /// VR V2: the nodes that showed a certificate count as reached; the
+    /// join's re-check of a node updates it.
+    #[test]
+    fn nodes_that_showed_a_certificate_count_as_reached() {
+        let _l = test_lock();
+        let md = scratch("reached");
+        let out = |_: &Value| {};
+        let mut pins = shipped_pins();
+        let down = ["kernal", "monerodevs-3"];
+        let seen = all_seen(&|n| if down.contains(&n) { NodeSeen::Unreachable("refused".into()) } else { shipped_seen(n) });
+        let c = check_nodes(&md, &mut pins, &seen, &out);
+        assert!(c.wait.is_empty());
+        assert_eq!(c.reached, ["boldsuck", "monerodevs-1", "monerodevs-2"].map(String::from).into());
+        let c2 = check_some(&md, &mut pins, &BTreeMap::from([("kernal".to_string(), shipped_seen("kernal"))]), &c, &out);
+        assert!(c2.reached.contains("kernal") && !c2.reached.contains("monerodevs-3"), "{:?}", c2.reached);
+        clear_pending(Mode::Stagenet);
+        rm(&md);
+    }
+
+    /// Several questions at once; each answerable; the join (D4) never
+    /// forgets the others (R1-M2); a stale question is refused after a
+    /// later start's check (VR2-1).
+    #[test]
+    fn several_questions_and_a_join_that_forgets_none() {
+        let _l = test_lock();
+        let md = scratch("join");
+        let out = |_: &Value| {};
+        let (new2, newk) = ([0x22; 32], [0x4b; 32]);
+        let mut pins = shipped_pins();
+        // monerodevs-2 and kernal show new certificates: observers 2 and 5
+        // wait, 1, 3 and 4 run.
+        let now = all_seen(&|n| match n {
+            "monerodevs-2" => NodeSeen::Pinless { fingerprint: new2 },
+            "kernal" => NodeSeen::Checked { valid: false, fingerprint: newk, reason: Some("expired".into()) },
+            n => shipped_seen(n),
+        });
+        let start = check_nodes(&md, &mut pins, &now, &out);
+        assert_eq!(start.wait.len(), 2);
+        assert_eq!(start.runnable(), std::collections::BTreeSet::from([1, 3, 4]));
+        assert_eq!(pending_nodes(Mode::Stagenet), ["kernal", "monerodevs-2"]);
+        // She trusts monerodevs-2's; the join checks only that node.
+        accept("monerodevs-2", &new2).unwrap();
+        let only2: BTreeMap<String, NodeSeen> = [("monerodevs-2".to_string(), NodeSeen::Pinless { fingerprint: new2 })].into();
+        let joined = check_some(&md, &mut pins, &only2, &start, &out);
+        assert_eq!(joined.pass.get("monerodevs-2"), Some(&Trust::Pin(new2)));
+        assert_eq!(joined.wait.keys().collect::<Vec<_>>(), ["kernal"]);
+        assert_eq!(pins.get("monerodevs-2"), Some(&new2));
+        // kernal's question is still open: her later answer is taken.
+        assert_eq!(pending_nodes(Mode::Stagenet), ["kernal"]);
+        // A join of a node that still waits asks again, replacing only its
+        // own question.
+        let newer = [0x4c; 32];
+        let onlyk: BTreeMap<String, NodeSeen> = [("kernal".to_string(), NodeSeen::Checked { valid: false, fingerprint: newer, reason: Some("expired".into()) })].into();
+        let again = check_some(&md, &mut pins, &onlyk, &joined, &out);
+        assert_eq!(again.wait.keys().collect::<Vec<_>>(), ["kernal"]);
+        assert!(again.wait["kernal"].text.contains("observer-2 and observer-5"), "{}", again.wait["kernal"].text);
+        assert!(accept("kernal", &newk).unwrap_err().contains("not the certificate shown"));
+        accept("kernal", &newer).unwrap();
+        let onlyk: BTreeMap<String, NodeSeen> = [("kernal".to_string(), NodeSeen::Checked { valid: false, fingerprint: newer, reason: Some("expired".into()) })].into();
+        let all = check_some(&md, &mut pins, &onlyk, &again, &out);
+        assert!(all.wait.is_empty());
+        assert_eq!(all.runnable().len(), 5);
+        // A later start forgets the questions of the earlier one.
+        let bad = [0x44; 32];
+        let now = all_seen(&|n| if n == "monerodevs-1" { NodeSeen::Pinless { fingerprint: bad } } else { shipped_seen(n) });
+        check_nodes(&md, &mut pins, &now, &out);
+        assert_eq!(pending_nodes(Mode::Stagenet), ["monerodevs-1"]);
+        check_nodes(&md, &mut pins, &all_seen(&shipped_seen), &out);
+        assert!(accept("monerodevs-1", &bad).unwrap_err().contains("waiting"));
+        // A dev clear does not forget a stagenet question.
+        check_nodes(&md, &mut pins, &now, &out);
+        clear_pending(Mode::Dev);
+        assert!(accept("monerodevs-1", &bad).is_ok());
+        clear_pending(Mode::Stagenet);
+        rm(&md);
+    }
+
+    /// X05: only the certificate shown is taken, once, for that node; the
+    /// accepted file is private.
+    #[test]
+    fn an_answer_takes_only_the_certificate_shown() {
+        let _l = test_lock();
+        let md = scratch("flow");
+        let out = |_: &Value| {};
+        let name = "boldsuck";
+        let bad = [7u8; 32];
+        let mut pins = shipped_pins();
+        assert!(accept(name, &expected(name).unwrap()).is_err());
+        let now = all_seen(&|n| if n == name { NodeSeen::Checked { valid: false, fingerprint: bad, reason: Some("expired".into()) } } else { shipped_seen(n) });
+        let c = check_nodes(&md, &mut pins, &now, &out);
+        assert!(c.wait[name].asked);
         assert!(!md.node_pins_accepted_file().exists());
-        // Asked again on the next try while unanswered.
-        assert!(pin_node_with(&md, name, host, port, bad, &out).is_err());
-        assert_eq!(seen.lock().unwrap().len(), 4);
-        // Only the certificate shown is taken, and only for that node.
         assert!(accept(name, &[8u8; 32]).unwrap_err().contains("not the certificate shown"));
         assert!(accept("kernal", &bad).unwrap_err().contains("waiting"));
         let r = accept(name, &bad).unwrap();
         assert_eq!(r["fingerprint"], hex::encode(&bad));
         assert!(accept(name, &bad).is_err(), "answered once");
-        // The accepted file is private and the next start pins it silently.
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(md.node_pins_accepted_file()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(verdict(&md, name, &bad), Verdict::Accepted);
-        assert_eq!(pin_node_with(&md, name, host, port, bad, &out), Ok(bad));
-        assert_eq!(seen.lock().unwrap().len(), 4);
-        // The shipped one still matches; a third one is asked again.
-        assert_eq!(verdict(&md, name, &good), Verdict::Match);
+        assert!(check_nodes(&md, &mut pins, &now, &out).wait.is_empty());
+        assert_eq!(pins.get(name), Some(&bad));
+        assert_eq!(verdict(&md, name, &expected(name).unwrap()), Verdict::Match);
         assert!(matches!(verdict(&md, name, &[9u8; 32]), Verdict::Mismatch { .. }));
         rm(&md);
     }
 
-    /// VB2-1: a loaded setup's pins against what the nodes show now.
+    /// Every waiting text fits a notice (`util::SCRUB_CHARS`), for every
+    /// node, with the longest values.
     #[test]
-    fn recorded_pins_are_checked_against_what_the_nodes_show_now() {
-        let _l = test_lock();
-        let md = scratch("recorded");
-        let seen: M<Vec<Value>> = M::new(Vec::new());
-        let out = |v: &Value| seen.lock().unwrap().push(v.clone());
-        let shipped: BTreeMap<String, [u8; 32]> = EXPECTED.iter().map(|e| (e.0.to_string(), expected(e.0).unwrap())).collect();
-        let all = |f: &dyn Fn(&str) -> Option<[u8; 32]>| -> BTreeMap<String, Option<[u8; 32]>> { NODES.iter().map(|n| (n.0.to_string(), f(n.0))).collect() };
-        // Unchanged: nothing to write, nothing shown.
-        let mut pins = shipped.clone();
-        assert_eq!(recheck_with(&md, &mut pins, &all(&|n| expected(n)), &out), Ok(false));
-        assert_eq!(pins, shipped);
-        // Unreachable nodes keep their recorded pins.
-        assert_eq!(recheck_with(&md, &mut pins, &all(&|_| None), &out), Ok(false));
-        assert_eq!(pins, shipped);
-        assert!(seen.lock().unwrap().is_empty());
-        // monerodevs-2 renews its certificate: shown with the recorded pin
-        // as expected, the start stops, the pins stay.
-        let new = [3u8; 32];
-        let now = all(&|n| if n == "monerodevs-2" { Some(new) } else { expected(n) });
-        let e = recheck_with(&md, &mut pins, &now, &out).unwrap_err();
-        assert!(e.contains("monerodevs-2") && e.contains("node2.monerodevs.org:38089") && e.contains("changed since it was pinned"), "{e}");
-        assert_eq!(pins, shipped);
-        {
-            let s = seen.lock().unwrap();
-            assert_eq!(s.len(), 2);
-            assert_eq!(s[0], mismatch_event(Mode::Stagenet, "monerodevs-2", "node2.monerodevs.org", 38089, shipped.get("monerodevs-2"), &new));
-            assert_eq!(s[1]["level"], "warning");
+    fn every_waiting_text_fits_a_notice() {
+        let long_reason = "x".repeat(200);
+        for (name, _, host, port) in NODES {
+            let shown = [
+                Ok(Shown { got: [1; 32], expected: Some([2; 32]), pinned: None, reason: None }),
+                Ok(Shown { got: [1; 32], expected: Some([2; 32]), pinned: Some([2; 32]), reason: None }),
+                Ok(Shown { got: [1; 32], expected: None, pinned: None, reason: Some("not_valid_for_name".into()) }),
+                Ok(Shown { got: [1; 32], expected: None, pinned: None, reason: Some(long_reason.clone()) }),
+                Err("its recorded pin is neither the one shipped with the app nor one you accepted".into()),
+                Err("nothing is pinned for it".into()),
+            ];
+            for w in &shown {
+                for runs in [true, false] {
+                    let t = wait_text(name, host, port, w, runs);
+                    assert!(t.chars().count() <= crate::util::SCRUB_CHARS, "{} chars: {t}", t.chars().count());
+                    assert_eq!(crate::util::scrub(&t), t, "nothing scrubbed");
+                }
+            }
         }
-        // Accepted: the next check pins it silently and says to save.
-        accept("monerodevs-2", &new).unwrap();
-        assert_eq!(recheck_with(&md, &mut pins, &now, &out), Ok(true));
-        assert_eq!(pins.get("monerodevs-2"), Some(&new));
-        assert_eq!(seen.lock().unwrap().len(), 2);
-        // The node goes back to the shipped one: pinned silently.
-        assert_eq!(recheck_with(&md, &mut pins, &all(&|n| expected(n)), &out), Ok(true));
-        assert_eq!(pins, shipped);
-        // A recorded pin that is neither shipped nor accepted is never
-        // shown as the node's new certificate: unreachable, the start stops
-        // without a question; shown again, it is asked against the shipped.
-        let mut odd = shipped.clone();
-        odd.insert("kernal".into(), [6u8; 32]);
-        let e = recheck_with(&md, &mut odd.clone(), &all(&|_| None), &out).unwrap_err();
-        assert!(e.contains("kernal") && e.contains("could not be fetched"), "{e}");
-        assert_eq!(seen.lock().unwrap().len(), 2);
-        let now = all(&|n| if n == "kernal" { Some([6u8; 32]) } else { expected(n) });
-        assert!(recheck_with(&md, &mut odd, &now, &out).is_err());
-        assert_eq!(seen.lock().unwrap()[2]["expected"], EXPECTED[4].1);
-        clear_pending(Mode::Stagenet);
-        rm(&md);
     }
 
-    /// VR2-1: only a question the latest check asked can be answered.
     #[test]
-    fn a_stale_question_is_refused_after_a_later_check() {
-        let _l = test_lock();
-        let md = scratch("stale");
-        let out = |_: &Value| {};
-        let (name, host, port) = ("monerodevs-1", "node.monerodevs.org", 38089);
-        let bad = [0x44u8; 32];
-        // Asked; then the node shows the shipped one again: answered by it.
-        assert!(pin_node_with(&md, name, host, port, bad, &out).is_err());
-        assert_eq!(pin_node_with(&md, name, host, port, expected(name).unwrap(), &out), Ok(expected(name).unwrap()));
-        assert!(accept(name, &bad).unwrap_err().contains("waiting"));
-        // Asked; then a later check of the mode begins: forgotten.
-        assert!(pin_node_with(&md, name, host, port, bad, &out).is_err());
-        let mut pins: BTreeMap<String, [u8; 32]> = EXPECTED.iter().map(|e| (e.0.to_string(), expected(e.0).unwrap())).collect();
-        let now: BTreeMap<String, Option<[u8; 32]>> = NODES.iter().map(|n| (n.0.to_string(), None)).collect();
-        assert_eq!(recheck_with(&md, &mut pins, &now, &out), Ok(false));
-        assert!(accept(name, &bad).unwrap_err().contains("waiting"));
-        // A dev check would not forget a stagenet question.
-        assert!(pin_node_with(&md, name, host, port, bad, &out).is_err());
-        clear_pending(Mode::Dev);
-        assert!(accept(name, &bad).is_ok());
-        rm(&md);
+    fn lists_read_as_words() {
+        assert_eq!(and_list(&[]), "");
+        assert_eq!(and_list(&["a".into()]), "a");
+        assert_eq!(and_list(&["a".into(), "b".into()]), "a and b");
+        assert_eq!(and_list(&["a".into(), "b".into(), "c".into()]), "a, b and c");
+        assert_eq!(observer_names(&[1, 3, 4]), "observer-1, observer-3 and observer-4");
+        assert_eq!(reason_words("expired", "h"), "expired");
+        assert_eq!(reason_words("bad\nthing", "h"), "badthing");
     }
 
     #[test]

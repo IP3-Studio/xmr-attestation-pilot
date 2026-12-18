@@ -32,7 +32,7 @@ use xmr_monero::wallet::{WalletNetwork, WalletRpc, WalletRpcConfig};
 use zeroize::Zeroizing;
 
 use super::{Fault, PayWallet};
-use crate::layout::{self, Layout, Ports, FUNDER_NODE};
+use crate::layout::{self, Layout, Ports};
 use crate::protocol::{format_xmr, Mode};
 use crate::qr;
 use crate::stack::{self, Run, Setup};
@@ -100,16 +100,20 @@ pub fn open_or_create(w: &mut dyn PayWallet, wallet_dir: &Path, password: &str) 
 }
 
 /// The wallet RPC that creates the funder: the funder's own configuration
-/// (the pinned stagenet node, the funder's port and folder, its log in
-/// `<data>/stagenet/secrets/funder-rpc`), as `stack.rs` opens it later.
-fn creating_config(run: &Run, setup: &Setup) -> Result<WalletRpcConfig, String> {
-    let (_, _, host, port) = layout::node(FUNDER_NODE).ok_or("unknown node")?;
+/// (this start's funder node, the funder's port and folder, its log in
+/// `<data>/stagenet/secrets/funder-rpc`), as `stack::start_wallet` opens it
+/// next. The node and its certificate come from this start's plan (design
+/// D2, D8: the shipped or accepted pin, or the CA-valid certificate checked
+/// at this start), never from the pin recorded in `setup.json` alone (D1).
+pub(crate) fn creating_config(run: &Run, setup: &Setup) -> Result<WalletRpcConfig, String> {
+    let (name, pin) = stack::funder_node(&run.plan.lock().unwrap_or_else(|e| e.into_inner()))?;
+    let (_, _, host, port) = layout::node(name).ok_or("unknown node")?;
     let runtime = stack::wallet_runtime_dir(&run.md).ok_or("no runtime folder")?;
     Ok(WalletRpcConfig {
         binary: run.layout.programs.wallet_rpc.clone(),
         network: WalletNetwork::Stagenet,
         daemon_address: format!("{host}:{port}"),
-        daemon_tls_pin: Some(*setup.node_pins.get(FUNDER_NODE).ok_or("no pin for the funder's node")?),
+        daemon_tls_pin: Some(pin),
         trusted_daemon: false,
         wallet_dir: run.layout.funder_wallet_dir(),
         port: Ports::at(Mode::Stagenet, setup.base()).wallet,

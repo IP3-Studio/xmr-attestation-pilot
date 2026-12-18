@@ -2,7 +2,15 @@
 //! TLS 1.3 with the observer's API identity (`api_tls`), a bearer token
 //! checked in constant time before any body byte is read, bodies of at most
 //! 16 KiB, one request at a time. Between requests it re-checks signed
-//! deposits every `recheck_seconds`.
+//! deposits every `recheck_seconds`, pre-scans the wallets of agreements
+//! waiting for their payment (design 3.4 D14) and re-verifies a CA node
+//! (design 2.5).
+//!
+//! `GET /v1/health` is answered from the last health result while the
+//! observer's thread is busy (design 3.4 D13): with what it is doing and
+//! since when, and the time of that result (`as_of`). When it is idle, a
+//! health is computed as before, but waited for at most `health_wait`.
+//! A queued request whose client has left is skipped, not run.
 //!
 //! A small std-only HTTP/1.1 server with rustls for TLS, because those
 //! guarantees rest on details a general-purpose server decides for itself:
@@ -20,7 +28,10 @@
 //!   framing (400), a missing or wrong token (401) and a body over
 //!   `MAX_BODY` (413) without reading a body byte, hands complete authorized
 //!   requests to the observer's thread, writes the reply and closes (after
-//!   at most `LINGER`, see `linger`);
+//!   at most `LINGER`, see `linger`). While it waits for the reply it
+//!   looks at its socket every `CLIENT_CHECK`, and gives up when the client
+//!   has left. It answers `GET /v1/health` from `Shared` when the observer
+//!   is busy, and never calls the observer, a wallet or a daemon;
 //! - the thread that called [`serve`], which owns the observer and handles
 //!   those requests one at a time. It never touches a socket, so no client
 //!   can make it wait.
@@ -34,18 +45,18 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustls::{ServerConfig, ServerConnection};
 use serde_json::{json, Value};
-use xmr_attest_protocol::hex;
+use xmr_attest_protocol::{hex, Network};
 use zeroize::Zeroizing;
 
 use crate::backend::{Chain, Wallets};
-use crate::service::Observer;
+use crate::service::{unix_now, Observer};
 
 pub const MAX_BODY: usize = 16 * 1024;
 /// Request line and headers, up to and including the blank line.
@@ -70,6 +81,32 @@ const LOG_METHOD: usize = 16;
 const LOG_PATH: usize = 96;
 /// A TLS record header: content type, version, payload length.
 const RECORD_HEADER: usize = 5;
+/// How often a connection waiting for its reply checks that its client is
+/// still there.
+const CLIENT_CHECK: Duration = Duration::from_secs(1);
+/// How often a connection waiting for a health checks whether the
+/// observer's thread became busy meanwhile.
+const HEALTH_CHECK: Duration = Duration::from_millis(200);
+
+/// The busy label of the idle tick (a health computed into the cache, with
+/// its recheck) and of the re-verify of a CA node.
+const RECHECK: &str = "recheck";
+
+/// The most an idle observer's health is waited for before the last one is
+/// answered: below the pilot's health timeout, 20 s on stagenet and 10 s in
+/// dev (design 3.5), as a health on a slow node makes several daemon calls.
+fn health_wait(network: Network) -> Duration {
+    Duration::from_secs(if network == Network::Stagenet { 15 } else { 5 })
+}
+
+/// How long a computed health is answered as it is, without the observer's
+/// thread (K2 of 0.2.1): the recheck tick, at most 60 s. On a slow node a
+/// health takes several daemon calls (13 s at 3.3 s a call), and the
+/// pilot asks every 10 s in dev and 60 s on stagenet; computing each of
+/// them kept a slow observer's thread from its requests.
+fn health_fresh(recheck_seconds: u64) -> Duration {
+    Duration::from_secs(recheck_seconds.min(60))
+}
 
 /// Constant-time byte comparison (length is not secret).
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
@@ -190,6 +227,13 @@ trait Socket: Read + Write {
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()>;
     fn shutdown(&self, how: Shutdown) -> io::Result<()>;
+    /// Whether the client has left, read without waiting and without
+    /// taking a byte: its end of stream, a reset, or any byte after its one
+    /// request (a close_notify; it sends nothing else before its reply).
+    /// Socketpairs never tell.
+    fn client_left(&self) -> bool {
+        false
+    }
 }
 
 impl Socket for TcpStream {
@@ -201,6 +245,17 @@ impl Socket for TcpStream {
     }
     fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         TcpStream::shutdown(self, how)
+    }
+    fn client_left(&self) -> bool {
+        if self.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let left = match self.peek(&mut [0u8; 1]) {
+            // 0: end of stream; 1: a byte after the request.
+            Ok(_) => true,
+            Err(e) => !matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted),
+        };
+        left || self.set_nonblocking(false).is_err()
     }
 }
 
@@ -464,16 +519,48 @@ fn request_line(method: &str, target: &str) -> String {
     format!("{} {}", capped(method, LOG_METHOD), capped(&short_path(target), LOG_PATH))
 }
 
-/// The worker's line for a request it handled.
-fn log_reply(observer_id: &str, line: &str, code: u16, value: &Value) {
-    let summary = match value.get("status").and_then(Value::as_str) {
+/// Days since 1970-01-01 as a proleptic Gregorian (year, month, day), by
+/// Howard Hinnant's `civil_from_days`.
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(month <= 2), month, day)
+}
+
+/// A unix time as an ISO 8601 UTC time to the second.
+fn utc(unix: u64) -> String {
+    let (y, m, d) = civil_from_days(unix / 86_400);
+    let s = unix % 86_400;
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", s / 3600, s / 60 % 60, s % 60)
+}
+
+/// A reply's status and reason, as a log line shows them.
+fn summary(value: &Value) -> String {
+    match value.get("status").and_then(Value::as_str) {
         Some(s) => match value.get("reason").and_then(Value::as_str) {
             Some(r) => format!("{s} {r}"),
             None => s.to_string(),
         },
         None => String::new(),
-    };
-    log_line(format_args!("[{observer_id}] {line} -> {code} {summary}"));
+    }
+}
+
+/// The worker's line for work it did: when it started (UTC), what, the
+/// outcome and how long it took. The durations are the evidence for the
+/// per-request timeouts (design 3.4 D13).
+fn work_line(observer_id: &str, started: u64, what: &str, outcome: &str, took: Duration) -> String {
+    format!("[{observer_id}] {} {what} -> {outcome} ({:.1} s)", utc(started), took.as_secs_f64())
+}
+
+/// The worker's line for a request it handled.
+fn log_reply(observer_id: &str, started: u64, line: &str, code: u16, value: &Value, took: Duration) {
+    log_line(format_args!("{}", work_line(observer_id, started, line, &format!("{code} {}", summary(value)), took)));
 }
 
 /// Logs a recurring condition at most once per `LOG_EVERY`, with how often
@@ -558,12 +645,91 @@ struct Shared {
     /// Set when `serve` returns; the accept thread then stops.
     closing: AtomicBool,
     unserved: Mutex<Unserved>,
+    /// What the observer's thread is doing, and since when (unix seconds):
+    /// a request (as its log line shows it; never `GET /v1/health`),
+    /// "recheck" or "prescan <8 hex>". Set by that thread only.
+    busy: Mutex<Option<(String, u64)>>,
+    /// The last health body the observer's thread computed, with its
+    /// `as_of`; none before the first.
+    health: Mutex<Option<Value>>,
+    /// When the observer's thread last computed it.
+    health_at: Mutex<Option<Instant>>,
+    /// How long a connection waits for an idle observer's health.
+    health_wait: Duration,
+    /// How long a computed health is answered from the cache, without the
+    /// observer's thread (zero: never).
+    health_fresh: Duration,
+}
+
+/// A mutex's value even if a thread panicked while holding it: each value
+/// here is replaced whole, so it is never half-written.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Shared {
+    fn new(observer_id: String, token: &str, tls: Arc<ServerConfig>, health_wait: Duration) -> Shared {
+        Shared {
+            observer_id,
+            expected: Zeroizing::new(format!("Bearer {token}").into_bytes()),
+            tls,
+            open: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            unserved: Mutex::default(),
+            busy: Mutex::default(),
+            health: Mutex::default(),
+            health_at: Mutex::default(),
+            health_wait,
+            health_fresh: Duration::ZERO,
+        }
+    }
+
+    /// The last health is younger than `health_fresh`: a health is
+    /// answered from it at once, and the observer's thread is not asked.
+    fn health_is_fresh(&self) -> bool {
+        locked(&self.health_at).is_some_and(|at| at.elapsed() < self.health_fresh)
+    }
+
+    /// When the observer's thread last computed a health.
+    fn health_at(&self) -> Option<Instant> {
+        *locked(&self.health_at)
+    }
+
     fn unserved(&self) -> MutexGuard<'_, Unserved> {
         // Poisoned only if a thread panicked while counting; the counts hold.
-        self.unserved.lock().unwrap_or_else(PoisonError::into_inner)
+        locked(&self.unserved)
+    }
+
+    fn set_busy(&self, what: Option<(String, u64)>) {
+        *locked(&self.busy) = what;
+    }
+
+    /// Busy with a request or a pre-scan, which may take minutes: a health
+    /// is then answered from the cache at once. The idle tick and the
+    /// re-verify ("recheck") take seconds and end with a health computed,
+    /// so a health waits them out (up to `health_wait`) rather than get an
+    /// older answer.
+    fn busy_with_work(&self) -> bool {
+        locked(&self.busy).as_ref().is_some_and(|(what, _)| what != RECHECK)
+    }
+
+    /// The health a connection answers without the observer's thread: the
+    /// last one it computed (`{"status":"starting","as_of":null}` before
+    /// the first), with `busy` while that thread is busy.
+    fn cached_health(&self) -> Value {
+        let mut body = locked(&self.health).clone().unwrap_or_else(|| json!({"status": "starting", "as_of": null}));
+        if let Some((request, since)) = locked(&self.busy).clone() {
+            body["busy"] = json!({"request": request, "since": since.to_string()});
+        }
+        body
+    }
+
+    /// Keeps a health the observer's thread computed, stamped `as_of` now.
+    fn store_health(&self, mut body: Value) -> Value {
+        body["as_of"] = json!(unix_now().to_string());
+        *locked(&self.health) = Some(body.clone());
+        *locked(&self.health_at) = Some(Instant::now());
+        body
     }
 
     /// Logs the unserved counts if a report is due. Each connection calls it
@@ -586,8 +752,18 @@ struct Job {
     /// The reply, which the connection's thread writes.
     reply: mpsc::Sender<(u16, Value)>,
     /// Disconnects once the connection's thread has written the reply and
-    /// closed the connection.
+    /// closed the connection, or has given up on it: its client left, or
+    /// it answered a health from the cache. The observer's thread then
+    /// skips a job it has not started.
     done: mpsc::Receiver<()>,
+    queued: Instant,
+}
+
+impl Job {
+    /// Whether nobody waits for this job's reply any more.
+    fn abandoned(&self) -> bool {
+        matches!(self.done.try_recv(), Err(TryRecvError::Disconnected))
+    }
 }
 
 /// One of the `MAX_CONNECTIONS`, given back when its thread ends however it
@@ -698,10 +874,50 @@ fn answer<S: Socket>(tls: &mut Tls<S>, shared: &Shared, jobs: &mpsc::Sender<Job>
         Ok(body) => body,
         Err(refusal) => return refuse(refusal),
     };
+    let health = is_health(head.method, head.target);
+    if health && (shared.busy_with_work() || shared.health_is_fresh()) {
+        return Some((200, shared.cached_health()));
+    }
     let (reply, replies) = mpsc::channel();
-    jobs.send(Job { method: head.method.to_string(), target: head.target.to_string(), body, reply, done }).ok()?;
-    // No reply comes only when the observer stopped first.
-    replies.recv().ok()
+    let job = Job { method: head.method.to_string(), target: head.target.to_string(), body, reply, done, queued: Instant::now() };
+    jobs.send(job).ok()?;
+    if health {
+        wait_for_health(shared, &replies)
+    } else {
+        wait_for_reply(tls, &replies)
+    }
+}
+
+/// Waits for the observer's reply while the client is there. `None`: the
+/// client left, or the observer stopped first; returning drops the job's
+/// `done`, so a job not yet started is skipped (design 3.4 D13, R1-M1).
+fn wait_for_reply<S: Socket>(tls: &Tls<S>, replies: &mpsc::Receiver<(u16, Value)>) -> Option<(u16, Value)> {
+    loop {
+        match replies.recv_timeout(CLIENT_CHECK) {
+            Ok(reply) => return Some(reply),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) if tls.wire.sock.client_left() => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Waits at most `health_wait` for an idle observer's health, then answers
+/// the last one (with `busy` if set); at once if the observer's thread took
+/// up a request or a pre-scan meanwhile.
+fn wait_for_health(shared: &Shared, replies: &mpsc::Receiver<(u16, Value)>) -> Option<(u16, Value)> {
+    let deadline = Instant::now() + shared.health_wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || shared.busy_with_work() {
+            return Some((200, shared.cached_health()));
+        }
+        match replies.recv_timeout(left.min(HEALTH_CHECK)) {
+            Ok(reply) => return Some(reply),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// Half-closes after the reply and its close_notify, and gives the client up
@@ -744,11 +960,20 @@ enum Outcome {
     Shutdown,
 }
 
+/// A target's path segments, as `route` reads them; `None` for a query.
+fn segments(target: &str) -> Option<Vec<&str>> {
+    (!target.contains('?')).then(|| target.trim_start_matches('/').split('/').collect())
+}
+
+/// Whether `route` would answer this request with the health.
+fn is_health(method: &str, target: &str) -> bool {
+    method == "GET" && segments(target).is_some_and(|s| s == ["v1", "health"])
+}
+
 fn route<C: Chain, W: Wallets>(obs: &mut Observer<C, W>, method: &str, target: &str, body: &[u8]) -> Outcome {
-    if target.contains('?') {
+    let Some(segs) = segments(target) else {
         return Outcome::Reply(404, json!({"status": "rejected", "reason": "NoSuchRoute"}));
-    }
-    let segs: Vec<&str> = target.trim_start_matches('/').split('/').collect();
+    };
     let reply = match (method, segs.as_slice()) {
         ("GET", ["v1", "health"]) => obs.health(),
         ("POST", ["v1", "agreements"]) => obs.bootstrap(body),
@@ -782,12 +1007,8 @@ where
 {
     let addr = listener.local_addr().map_err(|e| format!("API listener: {e}"))?;
     let shared = Arc::new(Shared {
-        observer_id: obs.cfg.observer_id.clone(),
-        expected: Zeroizing::new(format!("Bearer {token}").into_bytes()),
-        tls,
-        open: AtomicUsize::new(0),
-        closing: AtomicBool::new(false),
-        unserved: Mutex::default(),
+        health_fresh: health_fresh(obs.cfg.recheck_seconds),
+        ..Shared::new(obs.cfg.observer_id.clone(), token, tls, health_wait(obs.cfg.network))
     });
     let (jobs, queue) = mpsc::channel();
     let accept_shared = Arc::clone(&shared);
@@ -795,39 +1016,150 @@ where
         .name("api-accept".into())
         .spawn(move || accept_loop(listener, accept, accept_shared, jobs))
         .map_err(|e| format!("cannot start the API accept thread: {e}"))?;
-    let _stop = StopAccepting { shared, addr };
+    let _stop = StopAccepting { shared: Arc::clone(&shared), addr };
     let ready = json!({"event": "ready", "observer_id": obs.cfg.observer_id, "api": format!("https://{addr}"),
                        "public_key": hex::encode(&obs.public_key)});
     writeln!(io::stdout().lock(), "{ready}").map_err(|e| format!("cannot print the ready line: {e}"))?;
     let tick = Duration::from_secs(obs.cfg.recheck_seconds);
     let mut next_recheck = Instant::now() + tick;
+    let mut next_prescan = Instant::now() + obs.prescan_every;
     loop {
-        if Instant::now() >= next_recheck {
-            obs.recheck(None);
-            next_recheck = Instant::now() + tick;
-        }
-        let job = match queue.recv_timeout(next_recheck.saturating_duration_since(Instant::now())) {
-            Ok(job) => job,
-            Err(RecvTimeoutError::Timeout) => continue,
+        // A request that waits goes before the health tick, which on a slow
+        // node costs several daemon calls (K2 of 0.2.1); the tick waits at
+        // most one more tick for it, so the cache never goes stale for long.
+        let waiting = match queue.try_recv() {
+            Ok(job) => Some(job),
             // The accept thread never returns while serving, so it died.
-            Err(RecvTimeoutError::Disconnected) => return Err("the API accept thread stopped".into()),
+            Err(TryRecvError::Disconnected) => return Err("the API accept thread stopped".into()),
+            Err(TryRecvError::Empty) => None,
         };
-        let line = request_line(&job.method, &job.target);
-        match route(obs, &job.method, &job.target, &job.body) {
-            Outcome::Reply(code, value) => {
-                log_reply(&obs.cfg.observer_id, &line, code, &value);
-                let _ = job.reply.send((code, value));
+        let now = Instant::now();
+        if now >= next_recheck && (waiting.is_none() || now >= next_recheck + tick) {
+            // A health computed for a request since (it ran the same
+            // recheck) moves the tick instead.
+            match shared.health_at().filter(|at| at.elapsed() < tick) {
+                Some(at) => next_recheck = at + tick,
+                None => {
+                    refresh_health(obs, &shared);
+                    next_recheck = Instant::now() + tick;
+                }
             }
-            Outcome::Shutdown => {
-                log_line(format_args!("[{}] {line} -> shutting down", obs.cfg.observer_id));
-                let _ = job.reply.send((200, json!({"status": "ok", "detail": "shutting down"})));
-                // Let the connection's thread send this reply before the
-                // caller stops the wallet RPC and the process exits.
-                let _ = job.done.recv_timeout(WRITE_TIMEOUT);
-                return Ok(());
-            }
+        }
+        if obs.reverify.as_ref().is_some_and(|r| Instant::now() >= r.due) {
+            run_reverify(obs, &shared);
+        }
+        let job = match waiting {
+            Some(job) => job,
+            None => match queue.try_recv() {
+                Ok(job) => job,
+                Err(TryRecvError::Disconnected) => return Err("the API accept thread stopped".into()),
+                // The pre-scan, only while no request waits.
+                Err(TryRecvError::Empty) if Instant::now() >= next_prescan => {
+                    prescan_one(obs, &shared);
+                    next_prescan = Instant::now() + obs.prescan_every;
+                    continue;
+                }
+                Err(TryRecvError::Empty) => {
+                    let due = [Some(next_recheck), Some(next_prescan), obs.reverify.as_ref().map(|r| r.due)];
+                    let next = due.into_iter().flatten().min().unwrap_or(next_recheck);
+                    match queue.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                        Ok(job) => job,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return Err("the API accept thread stopped".into()),
+                    }
+                }
+            },
+        };
+        if handle(obs, &shared, job) {
+            return Ok(());
+        }
+        if obs.prescan_soon() {
+            next_prescan = Instant::now();
         }
     }
+}
+
+/// One job on the observer's thread. Returns whether to stop serving.
+fn handle<C: Chain, W: Wallets>(obs: &mut Observer<C, W>, shared: &Shared, job: Job) -> bool {
+    let id = obs.cfg.observer_id.clone();
+    let line = request_line(&job.method, &job.target);
+    let (started, start) = (unix_now(), Instant::now());
+    let shutdown = job.method == "POST" && segments(&job.target).is_some_and(|s| s == ["v1", "shutdown"]);
+    // A shutdown runs even when its caller stopped waiting.
+    if job.abandoned() && !shutdown {
+        let outcome = format!("not run: its client left after {:.1} s in the queue", job.queued.elapsed().as_secs_f64());
+        log_line(format_args!("{}", work_line(&id, started, &line, &outcome, start.elapsed())));
+        return false;
+    }
+    let health = is_health(&job.method, &job.target);
+    // A health queued while one was being computed (the idle tick) gets
+    // that one (K2 of 0.2.1): on a slow node each costs several daemon
+    // calls, which the requests behind it would wait out.
+    if health && shared.health_is_fresh() {
+        let value = shared.cached_health();
+        log_reply(&id, started, &line, 200, &value, start.elapsed());
+        let _ = job.reply.send((200, value));
+        return false;
+    }
+    // Computing health is not "busy" for the user.
+    if !health {
+        shared.set_busy(Some((line.clone(), started)));
+    }
+    let outcome = route(obs, &job.method, &job.target, &job.body);
+    shared.set_busy(None);
+    match outcome {
+        Outcome::Reply(code, value) => {
+            let value = if health { shared.store_health(value) } else { value };
+            log_reply(&id, started, &line, code, &value, start.elapsed());
+            let _ = job.reply.send((code, value));
+            false
+        }
+        Outcome::Shutdown => {
+            log_line(format_args!("{}", work_line(&id, started, &line, "shutting down", start.elapsed())));
+            let _ = job.reply.send((200, json!({"status": "ok", "detail": "shutting down"})));
+            // Let the connection's thread send this reply before the
+            // caller stops the wallet RPC and the process exits.
+            let _ = job.done.recv_timeout(WRITE_TIMEOUT);
+            true
+        }
+    }
+}
+
+/// The idle tick: a health computed into the cache, which also re-checks
+/// signed deposits (`Observer::health` runs `recheck`), shown as busy with
+/// "recheck" (design 3.4 D13, R1-L2).
+fn refresh_health<C: Chain, W: Wallets>(obs: &mut Observer<C, W>, shared: &Shared) {
+    shared.set_busy(Some((RECHECK.into(), unix_now())));
+    let (_, value) = obs.health().to_http(&obs.cfg.observer_id);
+    shared.set_busy(None);
+    shared.store_health(value);
+}
+
+/// The re-verify of a CA node (design 2.5), shown as busy with "recheck".
+fn run_reverify<C: Chain, W: Wallets>(obs: &mut Observer<C, W>, shared: &Shared) {
+    let Some(mut reverify) = obs.reverify.take() else { return };
+    shared.set_busy(Some((RECHECK.into(), unix_now())));
+    let next = (reverify.run)(&mut obs.wallets);
+    shared.set_busy(None);
+    // At most once a second, whatever it asks.
+    reverify.due = Instant::now() + next.max(Duration::from_secs(1));
+    obs.reverify = Some(reverify);
+}
+
+/// One agreement's pre-scan (design 3.4 D14), shown as busy with
+/// "prescan <8 hex>", with a log line like a request's.
+fn prescan_one<C: Chain, W: Wallets>(obs: &mut Observer<C, W>, shared: &Shared) {
+    let Some(agreement) = obs.next_prescan() else { return };
+    let what = format!("prescan {}", &agreement[..8.min(agreement.len())]);
+    let (started, start) = (unix_now(), Instant::now());
+    shared.set_busy(Some((what.clone(), started)));
+    let result = obs.prescan(&agreement);
+    shared.set_busy(None);
+    let outcome = match result {
+        Ok(height) => format!("scanned to {height}"),
+        Err(reply) => summary(&reply.to_http(&obs.cfg.observer_id).1),
+    };
+    log_line(format_args!("{}", work_line(&obs.cfg.observer_id, started, &what, &outcome, start.elapsed())));
 }
 
 #[cfg(test)]
@@ -863,6 +1195,51 @@ mod tests {
         // Never half a character.
         assert_eq!(capped("aé", 2), "a…");
         assert_eq!(capped("abc", 3), "abc");
+    }
+
+    #[test]
+    fn log_lines_carry_the_utc_start_and_the_duration() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(1_797_447_484), "2026-12-16T18:58:04Z");
+        assert_eq!(utc(1_709_208_000), "2024-02-29T12:00:00Z");
+        assert_eq!(utc(951_868_800), "2000-03-01T00:00:00Z");
+        assert_eq!(utc(4_133_980_799), "2100-12-31T23:59:59Z");
+        let line = request_line("POST", &format!("/v1/agreements/66b1bdb1{}/attest", "0".repeat(56)));
+        let signed = json!({"status": "signed", "signature": "00"});
+        assert_eq!(
+            work_line("observer-4", 1_797_447_484, &line, &format!("200 {}", summary(&signed)), Duration::from_millis(742_349)),
+            "[observer-4] 2026-12-16T18:58:04Z POST /v1/agreements/66b1bdb1…/attest -> 200 signed (742.3 s)"
+        );
+        let refused = json!({"status": "retryable", "reason": "WalletUnavailable", "detail": "x"});
+        assert_eq!(summary(&refused), "retryable WalletUnavailable");
+    }
+
+    #[test]
+    fn health_routes_as_route_reads_them() {
+        assert!(is_health("GET", "/v1/health") && is_health("GET", "//v1/health"));
+        for (method, target) in [("POST", "/v1/health"), ("GET", "/v1/health/"), ("GET", "/v1/health?x"), ("GET", "/v1/healthz")] {
+            assert!(!is_health(method, target), "{method} {target}");
+        }
+    }
+
+    #[test]
+    fn the_cached_health_says_starting_busy_and_as_of() {
+        let shared = test_shared();
+        assert_eq!(shared.cached_health(), json!({"status": "starting", "as_of": null}));
+        shared.set_busy(Some(("POST /v1/agreements/66b1bdb1…/attest".into(), 1_797_447_484)));
+        assert_eq!(
+            shared.cached_health(),
+            json!({"status": "starting", "as_of": null,
+                   "busy": {"request": "POST /v1/agreements/66b1bdb1…/attest", "since": "1797447484"}})
+        );
+        shared.set_busy(None);
+        let stored = shared.store_health(json!({"status": "ok", "observer_id": "observer-1"}));
+        let as_of: u64 = stored["as_of"].as_str().and_then(|t| t.parse().ok()).expect("as_of, unix seconds as text");
+        assert!(as_of.abs_diff(unix_now()) <= 1);
+        assert_eq!(shared.cached_health(), stored, "idle: the last health as it was");
+        shared.set_busy(Some(("recheck".into(), 5)));
+        assert_eq!(shared.cached_health()["busy"], json!({"request": "recheck", "since": "5"}));
+        assert_eq!(shared.cached_health()["status"], "ok");
     }
 
     #[test]
@@ -1029,14 +1406,7 @@ mod tests {
     }
 
     fn test_shared() -> Shared {
-        Shared {
-            observer_id: "observer-1".into(),
-            expected: Zeroizing::new(format!("Bearer {TOKEN}").into_bytes()),
-            tls: Arc::clone(&identity().server),
-            open: AtomicUsize::new(0),
-            closing: AtomicBool::new(false),
-            unserved: Mutex::default(),
-        }
+        Shared::new("observer-1".into(), TOKEN, Arc::clone(&identity().server), Duration::from_secs(5))
     }
 
     /// `test_shared` with a report just made, so that none is due while the
@@ -1119,6 +1489,89 @@ mod tests {
         conn.join().expect("connection thread");
         assert!(job.done.recv().is_err(), "`done` disconnects once the connection is closed");
         assert!(shared.unserved().refused.is_empty());
+    }
+
+    /// A health over a socketpair: its reply, and whether it reached the
+    /// observer's thread (here: the test, which then answers `fresh`).
+    fn health_over_pair(shared: &Arc<Shared>, fresh: Value) -> ((u16, Value), bool) {
+        let (c, s) = pair();
+        let (conn, jobs) = spawn_connection(shared, s);
+        let mut tls = connect_tls(c, identity().fingerprint).expect("handshake");
+        tls.write_all(&request("GET", "/v1/health", Some(TOKEN), b"")).unwrap();
+        let queued = match jobs.recv_timeout(Duration::from_millis(500)) {
+            Ok(job) => {
+                job.reply.send((200, fresh)).unwrap();
+                true
+            }
+            Err(_) => false,
+        };
+        let reply = reply_of(&mut tls).expect("a reply");
+        drop(tls);
+        conn.join().expect("connection thread");
+        (reply, queued)
+    }
+
+    #[test]
+    fn health_waits_out_a_recheck_but_not_a_request() {
+        let shared = counting_shared();
+        let fresh = json!({"status": "ok", "observer_id": "observer-1", "as_of": "2"});
+        shared.store_health(json!({"status": "retryable", "reason": "DaemonUnreachable"}));
+        // The idle tick runs: the health is queued and its fresh answer returned.
+        shared.set_busy(Some((RECHECK.into(), 1)));
+        assert_eq!(health_over_pair(&shared, fresh.clone()), ((200, fresh.clone()), true));
+        // A request runs: the last health at once, with what is running.
+        shared.set_busy(Some(("POST /v1/agreements/66b1bdb1…/attest".into(), 1)));
+        let ((code, cached), queued) = health_over_pair(&shared, fresh.clone());
+        assert!(!queued, "a health reached the observer's thread while it was busy");
+        assert_eq!((code, cached["reason"].as_str()), (200, Some("DaemonUnreachable")));
+        assert_eq!(cached["busy"], json!({"request": "POST /v1/agreements/66b1bdb1…/attest", "since": "1"}));
+    }
+
+    /// K2 (0.2.1): a health queued while one was computed gets that one;
+    /// the observer's thread does not compute it again.
+    #[test]
+    fn a_queued_health_gets_a_fresh_one_without_computing_again() {
+        use crate::service_tests::{probed_observer, Probe};
+        let probe = Arc::new(Probe::default());
+        probe.info_ms.store(300, std::sync::atomic::Ordering::SeqCst);
+        let mut obs = probed_observer(Arc::clone(&probe), 60);
+        let mut shared = test_shared();
+        shared.health_fresh = Duration::from_secs(60);
+        let (j, replies, _done) = job("GET", "/v1/health", b"");
+        let t = Instant::now();
+        assert!(!handle(&mut obs, &shared, j));
+        let (_, first) = replies.recv().expect("a reply");
+        assert!(t.elapsed() >= Duration::from_millis(300), "computed: {:?}", t.elapsed());
+        let (j, replies, _done) = job("GET", "/v1/health", b"");
+        let t = Instant::now();
+        assert!(!handle(&mut obs, &shared, j));
+        let (code, again) = replies.recv().expect("a reply");
+        assert!(t.elapsed() < Duration::from_millis(250), "computed again: {:?}", t.elapsed());
+        assert_eq!((code, again), (200, first));
+    }
+
+    /// K2 (0.2.1): a health younger than `health_fresh` is answered from
+    /// the cache at once, without the observer's thread; an older one is
+    /// computed as before. The freshness is the recheck tick, at most 60 s.
+    #[test]
+    fn a_fresh_health_is_answered_without_the_observers_thread() {
+        let mut s = test_shared();
+        s.health_fresh = Duration::from_millis(600);
+        s.unserved().throttle.last = Some(Instant::now());
+        let shared = Arc::new(s);
+        let fresh = json!({"status": "ok", "observer_id": "observer-1", "as_of": "9"});
+        // Nothing computed yet: queued.
+        assert!(health_over_pair(&shared, fresh.clone()).1, "the first health is computed");
+        let kept = shared.store_health(json!({"status": "ok", "observer_id": "observer-1"}));
+        let ((code, cached), queued) = health_over_pair(&shared, fresh.clone());
+        assert!(!queued, "a fresh health reached the observer's thread");
+        assert_eq!((code, cached), (200, kept));
+        // Older than health_fresh: computed again.
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(health_over_pair(&shared, fresh.clone()), ((200, fresh), true));
+        assert_eq!(health_fresh(30), Duration::from_secs(30));
+        assert_eq!(health_fresh(600), Duration::from_secs(60));
+        assert!(!counting_shared().health_is_fresh(), "zero by default: never fresh");
     }
 
     #[test]
@@ -1245,7 +1698,7 @@ mod tests {
     #[ignore = "run in a child process by log_writes_survive_a_broken_stderr"]
     fn child_logs_to_stderr() {
         // The worker's lines, the accept thread's and a connection thread's report.
-        log_reply("observer-1", &request_line("GET", "/v1/health"), 200, &json!({"status": "ok"}));
+        log_reply("observer-1", 0, &request_line("GET", "/v1/health"), 200, &json!({"status": "ok"}), Duration::ZERO);
         log_line(format_args!("[observer-1] POST /v1/shutdown -> shutting down"));
         Throttle::default().log("observer-1", format_args!("accept failed: test"));
         let shared = test_shared();
@@ -1262,6 +1715,82 @@ mod tests {
         let out = run_child("http::tests::child_logs_to_stderr", writer.into());
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}");
+    }
+
+    /// A job as a connection hands it over, and what the connection keeps:
+    /// the reply's receiver and `done`'s sender.
+    fn job(method: &str, target: &str, body: &[u8]) -> (Job, mpsc::Receiver<(u16, Value)>, mpsc::Sender<()>) {
+        let (reply, replies) = mpsc::channel();
+        let (done_tx, done) = mpsc::channel();
+        let job = Job { method: method.into(), target: target.into(), body: body.to_vec(), reply, done, queued: Instant::now() };
+        (job, replies, done_tx)
+    }
+
+    #[test]
+    #[ignore = "run in a child process by the_observers_thread_skips_abandoned_jobs_and_logs_times"]
+    fn child_handles_jobs() {
+        use crate::service_tests::{probed_attests, probed_observer, Probe};
+        let probe = Arc::new(Probe::default());
+        let mut obs = probed_observer(Arc::clone(&probe), 60);
+        let shared = test_shared();
+        let [(a, a_body), (b, b_body)] = probed_attests();
+        // A health: computed, kept, not busy.
+        let (j, replies, _done) = job("GET", "/v1/health", b"");
+        assert!(!handle(&mut obs, &shared, j));
+        let (code, health) = replies.recv().expect("a reply");
+        assert_eq!((code, health["status"].as_str()), (200, Some("ok")));
+        assert_eq!(shared.cached_health(), health);
+        // An attest whose client left (its connection dropped `done`): no work.
+        let (j, replies, done) = job("POST", &format!("/v1/agreements/{b}/attest"), &b_body);
+        drop(done);
+        assert!(!handle(&mut obs, &shared, j));
+        assert!(replies.recv().is_err(), "a skipped job sends no reply");
+        assert!(probe.synced_agreements().is_empty(), "{:?}", probe.synced_agreements());
+        // An attest whose client waits: it runs.
+        let (j, replies, _done) = job("POST", &format!("/v1/agreements/{a}/attest"), &a_body);
+        assert!(!handle(&mut obs, &shared, j));
+        assert_eq!(replies.recv().expect("a reply").1["status"], "signed");
+        assert_eq!(probe.synced_agreements(), ["11111111"]);
+        assert!(locked(&shared.busy).is_none());
+        // A shutdown runs even when its caller stopped waiting.
+        let (j, _replies, done) = job("POST", "/v1/shutdown", b"");
+        drop(done);
+        assert!(handle(&mut obs, &shared, j));
+    }
+
+    /// One line as `work_line` writes it: the observer, a UTC time, the
+    /// work and its outcome, and a duration in seconds with one decimal.
+    fn parse_work_line(line: &str) -> Option<(&str, &str)> {
+        let rest = line.strip_prefix("[observer-1] ")?;
+        let (time, rest) = rest.split_at_checked(20)?;
+        let t = time.as_bytes();
+        let shape = t.iter().enumerate().all(|(i, &c)| match i {
+            4 | 7 => c == b'-',
+            10 => c == b'T',
+            13 | 16 => c == b':',
+            19 => c == b'Z',
+            _ => c.is_ascii_digit(),
+        });
+        let (work, took) = rest.strip_prefix(' ')?.rsplit_once(" (")?;
+        let secs = took.strip_suffix(" s)")?;
+        let (whole, tenth) = secs.split_once('.')?;
+        let number = !whole.is_empty() && whole.bytes().all(|c| c.is_ascii_digit()) && tenth.len() == 1;
+        (shape && number).then(|| work.split_once(" -> ")).flatten()
+    }
+
+    #[test]
+    fn the_observers_thread_skips_abandoned_jobs_and_logs_times() {
+        let out = run_child("http::tests::child_handles_jobs", Stdio::piped());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&out.stderr));
+        let log = String::from_utf8_lossy(&out.stderr);
+        let lines: Vec<(&str, &str)> = log.lines().map(|l| parse_work_line(l).unwrap_or_else(|| panic!("{l:?}"))).collect();
+        assert_eq!(lines.len(), 4, "{log}");
+        assert_eq!(lines[0], ("GET /v1/health", "200 ok"));
+        assert_eq!(lines[1].0, "POST /v1/agreements/22222222…/attest");
+        assert!(lines[1].1.starts_with("not run: its client left after "), "{log}");
+        assert_eq!(lines[2], ("POST /v1/agreements/11111111…/attest", "200 signed"));
+        assert_eq!(lines[3], ("POST /v1/shutdown", "shutting down"));
     }
 
     // ----- the whole server, over real sockets ---------------------------------------
@@ -1281,22 +1810,33 @@ mod tests {
         handle: thread::JoinHandle<Result<(), String>>,
     }
 
-    /// `serve_on` with a scripted observer (built on its serving thread: it
+    /// `serve_on` with the observer `build` makes (on its serving thread: it
     /// is not `Send`) on the first free test port, accepting with `accept`.
     /// The port is bound here, so no client can reach another test's server.
-    fn start_with<A>(accept: A) -> Server
+    fn start_full<A, F, C, W>(accept: A, build: F) -> Server
     where
         A: FnMut(&TcpListener) -> io::Result<TcpStream> + Send + 'static,
+        F: FnOnce() -> Observer<C, W> + Send + 'static,
+        C: Chain + 'static,
+        W: Wallets + 'static,
     {
         for port in test_ports() {
             let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)) else {
                 continue;
             };
             let tls = Arc::clone(&identity().server);
-            let handle = thread::spawn(move || serve_on(&mut crate::service_tests::scripted_observer(), listener, TOKEN, tls, accept));
+            let handle = thread::spawn(move || serve_on(&mut build(), listener, TOKEN, tls, accept));
             return Server { port, handle };
         }
         panic!("no free port in {:?}", test_ports());
+    }
+
+    /// `serve_on` with a scripted observer.
+    fn start_with<A>(accept: A) -> Server
+    where
+        A: FnMut(&TcpListener) -> io::Result<TcpStream> + Send + 'static,
+    {
+        start_full(accept, crate::service_tests::scripted_observer)
     }
 
     fn start() -> Server {
@@ -1538,6 +2078,165 @@ mod tests {
         let plain = call(&ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build(), "POST", &plain_url, TOKEN, b"");
         assert!(plain.is_err(), "{plain:?}");
         assert_eq!(health(server.port).0, 200);
+        shut_down(server);
+    }
+
+    // ----- busy, the health cache and clients that leave (design 3.4 D13) -------------
+
+    use crate::service_tests::{probed_attests, probed_observer, Probe};
+
+    /// A server whose observer `probe` counts and slows (`probed_observer`).
+    fn start_probed(probe: &Arc<Probe>, recheck_seconds: u64) -> Server {
+        let probe = Arc::clone(probe);
+        start_full(|l: &TcpListener| l.accept().map(|(stream, _)| stream), move || probed_observer(probe, recheck_seconds))
+    }
+
+    fn attest_request(id: &str, body: &[u8]) -> Vec<u8> {
+        request("POST", &format!("/v1/agreements/{id}/attest"), Some(TOKEN), body)
+    }
+
+    /// An exchange on a thread of its own.
+    fn exchange_later(port: u16, raw: Vec<u8>) -> thread::JoinHandle<(u16, Value)> {
+        thread::spawn(move || exchange(port, &raw))
+    }
+
+    /// A health, and how long it took.
+    fn timed_health(port: u16) -> (Value, Duration) {
+        let t = Instant::now();
+        let (code, value) = health(port);
+        assert_eq!(code, 200);
+        (value, t.elapsed())
+    }
+
+    fn busy_with(value: &Value) -> Option<&str> {
+        value.get("busy")?.get("request")?.as_str()
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47900-47999 (or XMR_TEST_PORTS; sandboxes may forbid it); run with --ignored"]
+    fn health_while_busy_is_answered_from_the_cache_at_once() {
+        let probe = Arc::new(Probe::default());
+        probe.sync_ms.store(3000, Ordering::SeqCst);
+        let server = start_probed(&probe, 3600);
+        let port = server.port;
+        let [(a, a_body), (b, b_body)] = probed_attests();
+        // Busy before any health was computed: "starting".
+        let slow = exchange_later(port, attest_request(&a, &a_body));
+        thread::sleep(Duration::from_millis(300));
+        let (value, took) = timed_health(port);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!((value["status"].as_str(), &value["as_of"]), (Some("starting"), &Value::Null), "{value}");
+        assert_eq!(busy_with(&value), Some("POST /v1/agreements/11111111…/attest"));
+        let since: u64 = value["busy"]["since"].as_str().and_then(|t| t.parse().ok()).expect("since");
+        assert!(since.abs_diff(unix_now()) <= 2);
+        assert_eq!(slow.join().unwrap().1["status"], "signed");
+        // Idle: computed now, with its time, and not busy.
+        let (fresh, _) = timed_health(port);
+        assert_eq!(fresh["status"], "ok");
+        assert!(busy_with(&fresh).is_none() && fresh["as_of"].is_string(), "{fresh}");
+        // Busy again: that health, with what the observer is doing.
+        let slow = exchange_later(port, attest_request(&b, &b_body));
+        thread::sleep(Duration::from_millis(300));
+        let (cached, took) = timed_health(port);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(busy_with(&cached), Some("POST /v1/agreements/22222222…/attest"));
+        assert_eq!((&cached["as_of"], &cached["observer_id"], &cached["status"]), (&fresh["as_of"], &fresh["observer_id"], &fresh["status"]));
+        // A second request meanwhile waits its turn; nothing ran at once.
+        let queued = exchange_later(port, attest_request(&a, &a_body));
+        assert_eq!(slow.join().unwrap().1["reason"], "NotPaidToAgreement");
+        assert_eq!(queued.join().unwrap().1["status"], "signed");
+        assert_eq!(probe.overlaps.load(Ordering::SeqCst), 0);
+        assert_eq!(probe.synced_agreements(), ["11111111", "22222222"], "the signed agreement is answered from its record");
+        shut_down(server);
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47900-47999 (or XMR_TEST_PORTS; sandboxes may forbid it); run with --ignored"]
+    fn a_health_computation_is_never_shown_as_busy() {
+        let probe = Arc::new(Probe::default());
+        // A health reads the daemon's info twice: 3 s on this slow node.
+        probe.info_ms.store(1500, Ordering::SeqCst);
+        let server = start_probed(&probe, 3600);
+        let port = server.port;
+        let first = thread::spawn(move || timed_health(port));
+        thread::sleep(Duration::from_millis(300));
+        // Not busy: queued behind the first, and answered with the first
+        // one's result as soon as it is computed (K2 of 0.2.1: not computed
+        // again), within the 5 s (dev) a health is waited for.
+        let (second, took) = timed_health(port);
+        let (first, _) = first.join().unwrap();
+        assert_eq!(first["status"], "ok");
+        assert!(busy_with(&second).is_none(), "{second}");
+        assert!(took >= Duration::from_millis(2400) && took < Duration::from_millis(5500), "{took:?}");
+        assert_eq!((&second["status"], &second["as_of"]), (&first["status"], &first["as_of"]));
+        probe.info_ms.store(0, Ordering::SeqCst);
+        shut_down(server);
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47900-47999 (or XMR_TEST_PORTS; sandboxes may forbid it); run with --ignored"]
+    fn a_queued_request_whose_client_left_is_not_run() {
+        let probe = Arc::new(Probe::default());
+        probe.sync_ms.store(3000, Ordering::SeqCst);
+        let server = start_probed(&probe, 3600);
+        let port = server.port;
+        let [(a, a_body), (b, b_body)] = probed_attests();
+        let slow = exchange_later(port, attest_request(&a, &a_body));
+        thread::sleep(Duration::from_millis(300));
+        // Sent while the observer is busy, then the client goes.
+        let mut gone = connect_tls(tcp(port), identity().fingerprint).unwrap();
+        gone.write_all(&attest_request(&b, &b_body)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(gone);
+        assert_eq!(slow.join().unwrap().1["status"], "signed");
+        // The same request from a client that waits does run.
+        probe.sync_ms.store(0, Ordering::SeqCst);
+        assert_eq!(exchange(port, &attest_request(&b, &b_body)).1["reason"], "NotPaidToAgreement");
+        assert_eq!(probe.synced_agreements(), ["11111111", "22222222"], "the abandoned attest did wallet work");
+        shut_down(server);
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47900-47999 (or XMR_TEST_PORTS; sandboxes may forbid it); run with --ignored"]
+    fn the_idle_tick_refreshes_the_cached_health() {
+        let probe = Arc::new(Probe::default());
+        let server = start_probed(&probe, 1);
+        let port = server.port;
+        let [(a, a_body), _] = probed_attests();
+        // No health is asked for; the tick computes one.
+        thread::sleep(Duration::from_millis(1500));
+        probe.sync_ms.store(2000, Ordering::SeqCst);
+        let slow = exchange_later(port, attest_request(&a, &a_body));
+        thread::sleep(Duration::from_millis(300));
+        let (cached, took) = timed_health(port);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!((cached["status"].as_str(), busy_with(&cached)), (Some("ok"), Some("POST /v1/agreements/11111111…/attest")), "{cached}");
+        assert!(cached["as_of"].is_string(), "{cached}");
+        assert_eq!(slow.join().unwrap().1["status"], "signed");
+        shut_down(server);
+    }
+
+    #[test]
+    #[ignore = "binds a port of 127.0.0.1:47900-47999 (or XMR_TEST_PORTS; sandboxes may forbid it); run with --ignored"]
+    fn a_new_candidate_is_prescanned_at_the_next_idle_moment() {
+        let probe = Arc::new(Probe::default());
+        let server = start_probed(&probe, 3600);
+        let port = server.port;
+        let [_, (b, _)] = probed_attests();
+        probe.sync_ms.store(2000, Ordering::SeqCst);
+        let body = json!({"txid": "7a".repeat(32), "output_index": "1"}).to_string();
+        let (code, value) = exchange(port, &request("POST", &format!("/v1/agreements/{b}/candidate"), Some(TOKEN), body.as_bytes()));
+        assert_eq!((code, value["status"].as_str()), (200, Some("ok")));
+        thread::sleep(Duration::from_millis(300));
+        let (during, took) = timed_health(port);
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(busy_with(&during), Some("prescan 22222222"), "{during}");
+        thread::sleep(Duration::from_millis(2000));
+        assert_eq!(probe.synced_agreements(), ["22222222"]);
+        // Its first long scan done, the agreement waits for the next tick (an hour here).
+        let (after, _) = timed_health(port);
+        assert!(busy_with(&after).is_none(), "{after}");
+        assert_eq!(probe.synced_agreements(), ["22222222"]);
         shut_down(server);
     }
 }

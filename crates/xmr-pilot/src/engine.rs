@@ -33,20 +33,20 @@ use crate::lanes::{
     self, Job as LaneJob, JobKind, Lane, LaneEvent, LaneHost, LaneSet, Op as RelayOp, Refused, RunKind, RunResult, Runner, ToolRunner,
     Workers,
 };
-use crate::layout::{Layout, ModeDir, OBSERVERS};
+use crate::layout::{Layout, ModeDir, OBSERVERS, THRESHOLD};
 use crate::lez::{self, BusyRetry, Next, PauseWhy, ReplyKind, StatusDecision, StatusReply, Tool, ToolCommand, ToolEnv, ToolReply};
 use crate::lez_setup::{
     self, AdminRun, CfgRead, DevSetup, InitState, PauseNext, Readback, SetupHost, SetupProgress, SetupStore, StagenetSetup, StandaloneProbe,
 };
-use crate::observer_api::{health_line, AgreementView as ObserverView, ObserverMiss};
+use crate::observer_api::{health_as_of, health_busy, health_line, AgreementView as ObserverView, ObserverMiss};
 use crate::outbox::Outbox;
 use crate::payment::{self, Op, PayError, PayRecord, Resolved};
 use crate::protocol::{format_xmr, AddedCommand, AnyCommand, AnyRequest, Command, Level, Mode, Request, XMR};
 use crate::qr;
-use crate::stack::{self, Run, Setup};
+use crate::stack::{self, Run, Setup, StartPlan};
 use crate::state::{
-    observer_ids, AgreementLez, Alert, ConsumerView, Funder, LezSetupView, LezStage, LezView, ObserverHealth, PauseMark, PayState, Phase,
-    Sequencer, SetupPhase, SetupStep, StackView, Stage, StateExtra, StateView,
+    observer_ids, AgreementLez, Alert, ConsumerView, Funder, LezSetupView, LezStage, LezView, NotStarted, ObserverHealth, PauseMark, PayState,
+    Phase, Sequencer, SetupPhase, SetupStep, StackView, Stage, StateExtra, StateView, UnknownKind,
 };
 use crate::util::scrub;
 use crate::wording;
@@ -94,6 +94,10 @@ pub struct Model {
     /// alone: with jobs queued behind the sweep (or behind a cancelled
     /// start), start, stop, start must end started (R3-D1).
     pub start_gen: u64,
+    /// State's `stack.nodes` (design D2, shared input STATE): the stagenet
+    /// start's coordinator and funder nodes and the nodes that wait;
+    /// `null` in dev and while no stagenet stack starts or runs.
+    pub nodes: Value,
 }
 
 impl Model {
@@ -110,6 +114,7 @@ impl Model {
                 auto_mine: self.mode == Mode::Dev && self.auto_mine,
                 funder: if self.mode == Mode::Stagenet { Some(self.funder.clone().unwrap_or_default()) } else { None },
                 observers: self.observers.clone(),
+                nodes: self.nodes.clone(),
             },
             agreements,
         }
@@ -198,6 +203,9 @@ enum Job {
     Fail(String),
     /// `reset_dev` at this port base (the stack is stopped).
     ResetDev(u16),
+    /// Design D4: the user trusted the new certificate of this node of the
+    /// mode; its waiting observers whose two nodes now pass start.
+    Join(Mode, String),
     Exit(mpsc::Sender<()>),
 }
 
@@ -228,6 +236,7 @@ impl Pilot {
         let md = layout.mode(mode);
         let registry = Setup::load(&md).ok().flatten().map(|s| s.registry);
         let (state_error, (auto_mine, agreements)) = loaded(agreement::reconcile(&md, registry.as_ref()));
+        let lez = lez_view_of(&layout, mode);
         Arc::new(Pilot {
             model: Mutex::new(Model {
                 mode,
@@ -244,13 +253,14 @@ impl Pilot {
                 observers: idle_observers(mode),
                 agreements,
                 creating: false,
-                lez: LezView::new(mode),
+                lez,
                 blocked: None,
                 port_base,
                 missing,
                 state_error,
                 sweeping: false,
                 start_gen: 0,
+                nodes: Value::Null,
             }),
             layout,
             out: OnceLock::new(),
@@ -536,6 +546,7 @@ impl Pilot {
         let registry = Setup::load(&md).ok().flatten().map(|s| s.registry);
         let (state_error, (auto_mine, agreements)) = loaded(agreement::reconcile(&md, registry.as_ref()));
         let missing = missing_for(&self.layout, mode);
+        let lez = lez_view_of(&self.layout, mode);
         self.with_model(|m| {
             if !matches!(m.phase, Phase::Stopped | Phase::Error) {
                 return Err("stop the stack before switching mode".to_string());
@@ -554,7 +565,7 @@ impl Pilot {
             m.observers = idle_observers(mode);
             m.auto_mine = auto_mine;
             m.agreements = agreements;
-            m.lez = LezView::new(mode);
+            m.lez = lez;
             Ok(json!({}))
         })
     }
@@ -850,6 +861,7 @@ impl Pilot {
                 Job::Stop(gen) => self.stop_stack_for(None, Some(gen)),
                 Job::Fail(why) => self.stop_stack(Some(why)),
                 Job::ResetDev(base) => self.reset_dev_work(base),
+                Job::Join(mode, node) => self.join_work(mode, &node),
                 Job::Exit(done) => {
                     self.stop_stack(None);
                     let _ = done.send(());
@@ -964,7 +976,7 @@ impl Pilot {
             });
         };
         let md = self.layout.mode(mode);
-        let prepared = (|| -> Result<(Run, Setup), String> {
+        let prepared = (|| -> Result<(Run, Setup, StartPlan), String> {
             crate::util::private_dir(&md.root)?;
             if stack::stop_stale(&self.layout, mode, &progress)? {
                 self.notice(Level::Warning, &format!("Stopped a {} stack that an earlier run left behind.", mode.name()));
@@ -973,11 +985,14 @@ impl Pilot {
             // folder and the recorded base, and every port of the mode's block.
             let base = crate::layout::base_from_env()?;
             stack::check_start(&self.layout, mode, base)?;
-            let setup = stack::ensure_setup_at(&self.layout, &md, &crate::coordinator::Lane::default(), &progress, &cancelled, base)?;
-            stack::write_configs(&self.layout, &md, &setup)?;
-            Ok((Run::new(&self.layout, md.clone(), &setup)?, setup))
+            // Design D1, D2: each stagenet node is checked on its own; the
+            // observers whose two nodes pass run, at least three of them.
+            let (setup, plan) =
+                stack::ensure_setup_planned(&self.layout, &md, &crate::coordinator::Lane::default(), &progress, &cancelled, base)?;
+            stack::write_configs_for(&self.layout, &md, &setup, &plan)?;
+            Ok((Run::with_plan(&self.layout, md.clone(), &setup, plan.clone())?, setup, plan))
         })();
-        let (run, setup) = match prepared {
+        let (run, setup, plan) = match prepared {
             Ok(r) if !cancelled() => r,
             Ok(_) => return self.set_phase(Phase::Stopped, STOPPED),
             Err(_) if cancelled() => return self.set_phase(Phase::Stopped, STOPPED),
@@ -1023,10 +1038,16 @@ impl Pilot {
                 Err(e) => m.state_error = Some(e),
             }
             m.observers = idle_observers(mode);
-            for o in &mut m.observers {
-                o.health = "starting".into();
-                o.friendly = wording::health_words("starting");
+            for (i, o) in m.observers.iter_mut().enumerate() {
+                let waits = plan.waiting_for(i + 1);
+                if !waits.is_empty() {
+                    *o = ObserverHealth::waiting(&o.id.clone(), cross_check_of(mode, i), waits);
+                } else if plan.runnable.contains(&(i + 1)) {
+                    o.health = "starting".into();
+                    o.friendly = wording::health_words("starting");
+                }
             }
+            m.nodes = plan.nodes_json();
         });
         let started_ok = (|| -> Result<(), String> {
             match mode {
@@ -1049,7 +1070,7 @@ impl Pilot {
             if run.stopping() {
                 return Err("stopped while starting".into());
             }
-            stack::start_observers(&run, &progress)?;
+            stack::start_observers_of(&run, &plan.runnable, &progress)?;
             if run.stopping() {
                 return Err("stopped while starting".into());
             }
@@ -1070,19 +1091,24 @@ impl Pilot {
             self.with_model(|m| {
                 m.observers = idle_observers(mode);
                 m.height = None;
+                m.nodes = Value::Null;
             });
             return;
         }
         crate::diag!("the {} stack is running ({:.1} s)", mode.name(), started.elapsed().as_secs_f64());
         let address = (mode == Mode::Stagenet).then(|| run.wallet_address.get().cloned()).flatten();
+        let running = plan.runnable.len();
         self.with_model(|m| {
             m.phase = Phase::Running;
-            m.detail = running_detail(mode).into();
+            m.detail = running_detail_of(mode, running);
             if mode == Mode::Stagenet && address.is_some() {
                 m.funder = Some(Funder { unlocked_atomic: None, address: address.clone(), ok_to_pay: false });
             }
         });
-        self.notice(Level::Info, &format!("The {} stack is running.", mode.name()));
+        self.notice(Level::Info, &match running {
+            OBSERVERS => format!("The {} stack is running.", mode.name()),
+            n => format!("The {} stack is running with {n} of {OBSERVERS} observers; the others wait for an answer about a node's certificate.", mode.name()),
+        });
         let ctl = self.start_lez(&run);
         self.start_lez_sequencer(&run, &ctl);
         let me = self.clone();
@@ -1135,6 +1161,7 @@ impl Pilot {
         self.with_model(|m| {
             m.observers = idle_observers(m.mode);
             m.height = None;
+            m.nodes = Value::Null;
             m.creating = false;
             // fix-pilot (E1 Finding 2): the LEZ reads stop with the stack, and
             // the dev sequencer is stopped with it. The view must not keep
@@ -1290,29 +1317,47 @@ impl Pilot {
     }
 
     fn check_health(&self, run: &Run) {
-        let timeout = match run.mode {
-            Mode::Dev => Duration::from_secs(15),
-            Mode::Stagenet => Duration::from_secs(90),
-        };
-        let handles: Vec<_> = run.apis.iter().cloned().map(|api| thread::spawn(move || (api.id.clone(), api.health(timeout)))).collect();
-        let mut suspects: Vec<(String, String)> = Vec::new();
-        let mut results = Vec::new();
-        for h in handles {
-            let Ok((id, r)) = h.join() else { continue };
-            results.push((id, r));
-        }
+        // Design 3.5: the observer answers within 15 s (5 s dev), from its
+        // cache if need be, so a timeout means not answering.
+        let timeout = health_timeout(run.mode);
         let running: Vec<bool> = run.observers.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Option::is_some).collect();
+        let waiting: Vec<Vec<String>> = {
+            let plan = run.plan.lock().unwrap_or_else(|e| e.into_inner());
+            (1..=OBSERVERS).map(|i| plan.waiting_for(i)).collect()
+        };
+        // Only the observers that run are asked.
+        let handles: Vec<_> = run
+            .apis
+            .iter()
+            .enumerate()
+            .map(|(i, api)| {
+                let api = api.clone();
+                running.get(i).copied().unwrap_or(false).then(|| thread::spawn(move || api.health(timeout)))
+            })
+            .collect();
+        let results: Vec<Option<Result<crate::observer_api::Answer, String>>> =
+            handles.into_iter().map(|h| h.map(|h| h.join().unwrap_or_else(|_| Err("the health check panicked".into())))).collect();
+        let now = crate::util::now();
+        let mut suspects: Vec<(String, String)> = Vec::new();
         self.with_model(|m| {
-            for (i, (id, r)) in results.into_iter().enumerate() {
+            for (i, r) in results.into_iter().enumerate() {
+                let Some(id) = run.apis.get(i).map(|a| a.id.clone()) else { continue };
                 let cross = cross_check_of(run.mode, i);
                 let mut h = ObserverHealth::stopped(&id, cross);
-                if !running[i] {
-                    m.observers[i] = h;
+                let Some(r) = r else {
+                    // Not running: it waits for a node's certificate (D1),
+                    // or it stopped.
+                    m.observers[i] = match waiting.get(i) {
+                        Some(w) if !w.is_empty() => ObserverHealth::waiting(&id, cross, w.clone()),
+                        _ => h,
+                    };
                     continue;
-                }
+                };
                 match r {
                     Ok(ans) => {
                         h.health = health_line(&ans);
+                        h.busy = health_busy(&ans);
+                        h.as_of = health_as_of(&ans);
                         h.daemon_height = ans.body["daemon"]["height"].as_str().and_then(xmr_pilot_json::strict_json::dec_u64);
                         h.open = ans.body["agreements"]["open"].as_u64().unwrap_or(0);
                         h.signed = ans.body["agreements"]["signed"].as_u64().unwrap_or(0);
@@ -1326,7 +1371,10 @@ impl Pilot {
                     }
                     Err(_) => h.health = "unreachable".into(),
                 }
-                h.friendly = wording::health_words(&h.health);
+                h.friendly = match &h.busy {
+                    Some(b) => wording::busy_words(&b.what, b.since, h.as_of, now),
+                    None => wording::health_words(&h.health),
+                };
                 m.observers[i] = h;
             }
         });
@@ -1426,6 +1474,17 @@ impl Pilot {
         if a.pay.state == PayState::Uncertain {
             return self.resolve_step(run, &a);
         }
+        // D3: observers that did not take the bootstrap merge in until the
+        // candidate is posted.
+        let a = if self.merge_due(run, &a) {
+            self.merge_step(run, &a);
+            match self.agreement(id) {
+                Some(a) => a,
+                None => return,
+            }
+        } else {
+            a
+        };
         match a.stage {
             Stage::Created => self.create_order(run, &a),
             Stage::Bootstrapped | Stage::Failed | Stage::Closed => {}
@@ -1508,30 +1567,102 @@ impl Pilot {
             Ok(v) => v,
             Err(e) => return self.later(&a.id, run, 2, 30, Some(format!("asking the observers again soon ({})", e.text()))),
         };
+        // The coordinator asked every observer without an ok at once and
+        // waited for each to answer or time out (D11); its results are
+        // merged across passes (D3).
         let results = coordinator::results(&v);
-        let accepted = results.iter().filter(|(_, r)| r == "ok").count();
-        let refused: Vec<String> =
-            results.iter().filter(|(_, r)| r.starts_with("rejected ")).map(|(id, r)| format!("{id} ({})", &r[9..])).collect();
+        let refused = refusals(&results);
         let mut alerts = Vec::new();
         let mode = run.mode;
+        let running = running_ids(run);
+        let waiting = waiting_ids(run);
         self.update(&a.id, |x| {
             alerts = x.apply_replies(&results, Context::Bootstrap);
-            if accepted == OBSERVERS {
-                x.set(
-                    Stage::Bootstrapped,
-                    match mode {
-                        Mode::Dev => "all five observers have the agreement; pay it",
-                        Mode::Stagenet => "all five observers have the agreement; pay it from the funder or another stagenet wallet",
-                    },
-                );
+            x.merge_bootstrap(&results);
+            x.last_merge = Some(Instant::now());
+            let taken = x.taken_by();
+            if !refused.is_empty() {
+                // D3: a refused bootstrap stays a failure, as in 0.2.0, even
+                // when three or more accepted (VR V1): a refusal such as
+                // AgreementConflict or ViewKeyMismatch is the operator's
+                // red alert.
+                refuse_bootstrap(x, &refused);
+            } else if taken.len() >= usize::from(THRESHOLD) {
+                // D3: done at three, once every running observer answered
+                // or timed out once (this pass); later oks merge in until
+                // the candidate is posted.
+                x.set(Stage::Bootstrapped, bootstrapped_detail(mode, &taken, &waiting, &x.refused_later));
                 x.next_try = None;
-            } else if !refused.is_empty() {
-                let text = format!("refused by {}", refused.join(", "));
-                x.alert(Alert::error(format!("The agreement cannot reach five observers: {text}.")));
-                x.set(Stage::Failed, text);
             } else {
-                x.detail = format!("{accepted} of {OBSERVERS} observers have the agreement; asking the others again");
+                let n_running = running.len();
+                x.detail = if n_running < usize::from(THRESHOLD) {
+                    format!("waiting: only {n_running} observers run")
+                } else {
+                    format!("{} of {OBSERVERS} observers have the agreement; asking the others again", taken.len())
+                };
                 x.next_try = Some(Instant::now() + Duration::from_secs(if mode == Mode::Dev { 2 } else { 20 }));
+            }
+        });
+        self.raise(&a.id, alerts);
+    }
+
+    /// D3: a later bootstrap pass, until the candidate is posted, for the
+    /// running observers that do not have the agreement yet (one that
+    /// joined, D4, or one that timed out). It runs only when each of them
+    /// answers its health (not busy, not "not answering"), so that a hung
+    /// observer does not hold the lane for a whole timeout at every pass.
+    fn merge_due(&self, run: &Run, a: &Agr) -> bool {
+        if !a.takes_more() || a.last_merge.is_some_and(|t| t.elapsed() < timeout(run.mode, 5, 60)) {
+            return false;
+        }
+        let running = running_ids(run);
+        let outside: Vec<&String> = running.iter().filter(|id| !a.taken_by().contains(*id) && !a.refused_later.contains(*id)).collect();
+        if outside.is_empty() {
+            return false;
+        }
+        let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        outside.iter().all(|id| m.observers.iter().any(|o| &o.id == *id && answers(o)))
+    }
+
+    fn merge_step(&self, run: &Run, a: &Agr) {
+        let out = order_bootstrap(&run.coordinator, &run.lane, a, timeout(run.mode, 120, 1800));
+        let mode = run.mode;
+        let waiting = waiting_ids(run);
+        let mut alerts = Vec::new();
+        self.update(&a.id, |x| {
+            x.last_merge = Some(Instant::now());
+            let Ok(v) = &out else { return };
+            let results = coordinator::results(v);
+            let before = x.taken_by();
+            let new: Vec<(String, String)> =
+                results.iter().filter(|(id, _)| !before.contains(id) && !x.refused_later.contains(id)).cloned().collect();
+            alerts = x.apply_replies(&new, Context::Bootstrap);
+            // Section 17 (V1): a refusal in a later pass does not fail the
+            // agreement. The observer is left out of `observers_in`, is not
+            // asked again for this agreement (`--skip`), and a red alert
+            // names it and its reason; the agreement carries on.
+            let mut refused_now = false;
+            for (id, r) in &new {
+                // A refusal by the raw prefix, as the first pass's
+                // `refusals` (VR2 W5); its reason as recorded (a reason code
+                // only, else "unexpected reply").
+                if r.starts_with("rejected ") {
+                    let n = agreement::normalize(r);
+                    let why = n.strip_prefix("rejected ").unwrap_or(&n);
+                    refused_now |= x.refused_later.insert(id.clone());
+                    let al = wording::refused_later_alert(id, why);
+                    if x.alert(al.clone()) {
+                        alerts.push(al);
+                    }
+                }
+            }
+            x.merge_bootstrap(&results);
+            let taken = x.taken_by();
+            if taken.len() > before.len() || refused_now {
+                crate::diag!("agreement {}: {} of {OBSERVERS} observers have it now", x.short_id(), taken.len());
+                if x.stage == Stage::Bootstrapped {
+                    x.detail = scrub(&bootstrapped_detail(mode, &taken, &waiting, &x.refused_later));
+                }
             }
         });
         self.raise(&a.id, alerts);
@@ -1595,8 +1726,10 @@ impl Pilot {
                     .as_str()
                     .and_then(xmr_pilot_json::strict_json::dec_u64)
                     .and_then(|i| u32::try_from(i).ok());
+                // D3: the coordinator asks only the observers that took the
+                // bootstrap, and merges their answers to this candidate; it
+                // is posted at three of them.
                 let results = coordinator::results(&v);
-                let all_ok = results.len() == OBSERVERS && results.iter().all(|(_, r)| r == "ok");
                 let mut alerts = Vec::new();
                 self.update(&a.id, |x| {
                     if let (Some(t), Some(i)) = (txid, index) {
@@ -1610,8 +1743,11 @@ impl Pilot {
                         x.set(Stage::Confirming, "the payment is mined; counting confirmations");
                     }
                     alerts = x.apply_replies(&results, Context::Candidate);
-                    x.candidate_posted = all_ok;
-                    if !all_ok {
+                    let taken = x.taken_by();
+                    let oks = results.iter().filter(|(id, r)| r == "ok" && taken.contains(id)).count();
+                    x.candidate_posted = oks >= usize::from(THRESHOLD);
+                    if !x.candidate_posted {
+                        x.detail = format!("the payment is mined; {oks} of {} observers have it so far", taken.len());
                         x.next_try = Some(Instant::now() + Duration::from_secs(if run.mode == Mode::Dev { 2 } else { 30 }));
                     }
                 });
@@ -1684,7 +1820,9 @@ impl Pilot {
                 self.update(&a.id, |x| x.confirmations = confirmations);
             }
         }
-        let out = run.coordinator.run(&run.lane, "attest", &["--agreement", &a.id, "--wait", "0"], timeout(run.mode, 300, 3600));
+        // D12: the coordinator asks in parallel with a 60 s (120 s) timeout
+        // per request, and may post the candidate first.
+        let out = run.coordinator.run(&run.lane, "attest", &["--agreement", &a.id, "--wait", "0"], attest_timeout(run.mode));
         let report = match out.map_err(|e| e).and_then(|v| attest_report(&v).map_err(CoordError::Failed)) {
             Ok(r) => r,
             Err(CoordError::Refused(d)) if d.contains("no candidate yet") => {
@@ -1710,13 +1848,19 @@ impl Pilot {
                 attested = true;
             }
             AttestReport::Pending { not_deep, signatures, replies } => {
-                let no_candidate = replies.iter().any(|(_, r)| r == "rejected NoCandidate");
+                let no_candidate = replies.iter().any(|(id, r)| r == "rejected NoCandidate" && !a.outside(id));
+                let running = running_ids(run);
+                let busy = self.busy_checking(&a.taken_by());
                 self.update(&a.id, |x| {
                     alerts = x.apply_replies(replies, Context::Attest);
+                    let taken = x.taken_by();
+                    let n_running = taken.iter().filter(|id| running.contains(*id)).count();
                     x.detail = if *not_deep {
                         "waiting for K confirmations on the coordinator's node".into()
+                    } else if n_running < usize::from(THRESHOLD) {
+                        format!("waiting: only {n_running} observers run")
                     } else {
-                        format!("{signatures} of {} signatures so far", crate::layout::THRESHOLD)
+                        pending_detail(*signatures, &busy)
                     };
                     if no_candidate {
                         x.candidate_posted = false;
@@ -1740,10 +1884,13 @@ impl Pilot {
             }
         };
         self.lez_marks_from(&a.id, &[], &equivocation);
-        self.show(run, &a.id);
+        // K2 (I1): attested as soon as the package passes the pilot's own
+        // check; `show` (every observer's view) comes after, so a busy
+        // observer that did not sign never holds up "attested".
         if attested {
             self.finish_attested(run, &a.id);
         }
+        self.show(run, &a.id);
     }
 
     /// The coordinator wrote a package: re-check it here before reporting.
@@ -1780,7 +1927,14 @@ impl Pilot {
 
     /// `show`: each observer's view of the agreement (and its reorg mark).
     fn show(&self, run: &Run, id: &str) {
-        if let Ok(v) = run.coordinator.run(&run.lane, "show", &["--agreement", id], timeout(run.mode, 120, 1800)) {
+        // K2 (I1): an observer whose last health said busy is not asked, so
+        // `show` never queues behind its work (nor holds the lane for it).
+        let busy: Vec<String> = self.model.lock().unwrap_or_else(|e| e.into_inner()).observers.iter().filter(|o| o.busy.is_some()).map(|o| o.id.clone()).collect();
+        let mut args = vec!["--agreement", id];
+        for o in &busy {
+            args.extend(["--skip", o.as_str()]);
+        }
+        if let Ok(v) = run.coordinator.run(&run.lane, "show", &args, timeout(run.mode, 120, 1800)) {
             let views = coordinator::show_views(&v);
             let mut alerts = Vec::new();
             self.update(id, |x| alerts = x.apply_show(&views));
@@ -1799,40 +1953,158 @@ impl Pilot {
         if a.last_watch.is_some_and(|t| t.elapsed() < every) {
             return;
         }
+        // K2 (0.2.1): while a LEZ publish or consume of it runs, its gate
+        // reads every observer's view (suspect, equivocation) itself; a
+        // `show` beside it would queue before the gate's read on a slow
+        // observer (a signed agreement's read rechecks the deposit: several
+        // daemon calls) and push it past the gate's timeout. Asked after.
+        if a.lez_publish.running || a.lez_consume.running {
+            return;
+        }
         self.update(&a.id, |x| x.last_watch = Some(Instant::now()));
         self.show(run, &a.id);
     }
 
+    /// Close the agreement at the observers that took it (design D3; all
+    /// five for a 0.2.0 record), asked at once; a 404 counts, as in 0.2.0.
+    /// Another observer that runs is asked too, in case it kept a late
+    /// bootstrap, but is not waited for.
     fn close_step(&self, run: &Run, a: &Agr) {
         let mut closed = a.closed_by.clone();
         let timeout = Duration::from_secs(if run.mode == Mode::Dev { 30 } else { 120 });
-        for api in &run.apis {
-            if closed.contains(&api.id) || run.stopping() {
-                continue;
-            }
-            match api.close(&a.id, timeout) {
-                // 404: the observer never had it; nothing to delete there.
-                Ok(ans) if ans.status == 200 || ans.status == 404 => {
-                    closed.insert(api.id.clone());
-                }
-                _ => {}
-            }
-        }
-        let done = closed.len() == OBSERVERS;
+        let taken = a.taken_by();
+        let running = running_ids(run);
+        let ask: Vec<&crate::observer_api::ObserverApi> =
+            run.apis.iter().filter(|api| !closed.contains(&api.id) && (taken.contains(&api.id) || running.contains(&api.id))).collect();
+        let answers: Vec<(String, bool)> = thread::scope(|sc| {
+            let jobs: Vec<_> = ask
+                .iter()
+                .map(|api| {
+                    let id = api.id.clone();
+                    let stopping = run.stopping();
+                    (id, sc.spawn(move || !stopping && matches!(api.close(&a.id, timeout), Ok(ans) if ans.status == 200 || ans.status == 404)))
+                })
+                .collect();
+            // 404: the observer never had it; nothing to delete there.
+            jobs.into_iter().map(|(id, j)| (id, j.join().unwrap_or(false))).collect()
+        });
+        closed.extend(answers.into_iter().filter(|(_, ok)| *ok).map(|(id, _)| id));
+        let (done, detail) = close_outcome(&taken, &closed, &running);
         let replies: Vec<(String, String)> = closed.iter().map(|id| (id.clone(), "closed".to_string())).collect();
         self.update(&a.id, |x| {
             x.closed_by = closed;
             x.apply_replies(&replies, Context::Close);
             if done {
                 x.closing = false;
-                x.set(Stage::Closed, "closed at all five observers: their view keys and wallets are deleted");
+                x.set(Stage::Closed, detail.clone());
             } else {
-                x.detail = format!("closed at {} of {OBSERVERS} observers; trying the others again", x.closed_by.len());
+                x.detail = scrub(&detail);
                 x.next_try = Some(Instant::now() + Duration::from_secs(if run.mode == Mode::Dev { 3 } else { 30 }));
             }
         });
         if done {
-            self.notice(Level::Info, &format!("Agreement {} is closed at all five observers.", a.short_id()));
+            let at = match taken.len() {
+                OBSERVERS => "all five observers".to_string(),
+                n => format!("the {n} observers that took it"),
+            };
+            self.notice(Level::Info, &format!("Agreement {} is closed at {at}.", a.short_id()));
+        }
+    }
+
+    /// The observers whose health says they are busy checking a payment
+    /// (attest or candidate), among `ids` (design 3.6).
+    fn busy_checking(&self, ids: &std::collections::BTreeSet<String>) -> Vec<String> {
+        let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
+        m.observers
+            .iter()
+            .filter(|o| ids.contains(&o.id) && o.busy.as_ref().is_some_and(|b| b.what == "attest" || b.what == "candidate"))
+            .map(|o| o.id.clone())
+            .collect()
+    }
+
+    /// Design D4: the user trusted the new certificate of the stagenet node
+    /// `node` (an ok `accept_node_pin`). While a stack of `mode` runs, the
+    /// node alone is checked again (no other question is forgotten, R1-M2),
+    /// `setup.json` records it, and each waiting observer whose two nodes
+    /// now pass gets its `observer.json` and starts. The coordinator's and
+    /// funder's nodes stay as chosen (D2). Not running: the next start
+    /// uses the answer.
+    pub fn join(&self, node: &str) {
+        self.send(Job::Join(Mode::Stagenet, node.to_string()));
+    }
+
+    fn join_work(&self, mode: Mode, node: &str) {
+        let Some(run) = self.current_run() else { return };
+        if run.mode != mode || run.stopping() {
+            return;
+        }
+        let current = run.plan.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if !current.check.wait.contains_key(node) {
+            return;
+        }
+        let joined = (|| -> Result<Vec<usize>, String> {
+            let mut setup = Setup::load(&run.md)?.ok_or("the mode has no setup")?;
+            let (plan, joining) = stack::join_check(&self.layout, &run.md, &mut setup, &current, &[node])?;
+            *run.plan.lock().unwrap_or_else(|e| e.into_inner()) = plan.clone();
+            let nodes = plan.nodes_json();
+            let running = running_ids(&run);
+            self.with_model(|m| {
+                m.nodes = nodes;
+                for (i, o) in m.observers.iter_mut().enumerate() {
+                    let id = o.id.clone();
+                    let waits = plan.waiting_for(i + 1);
+                    if joining.contains(&(i + 1)) {
+                        *o = ObserverHealth {
+                            health: "starting".into(),
+                            friendly: wording::health_words("starting"),
+                            ..ObserverHealth::stopped(&id, cross_check_of(mode, i))
+                        };
+                    } else if !running.contains(&id) {
+                        *o = if waits.is_empty() {
+                            ObserverHealth::stopped(&id, cross_check_of(mode, i))
+                        } else {
+                            ObserverHealth::waiting(&id, cross_check_of(mode, i), waits)
+                        };
+                    }
+                }
+            });
+            let mut started = Vec::new();
+            for i in &joining {
+                if run.stopping() {
+                    break;
+                }
+                let r = stack::write_observer_config(&self.layout, &run.md, &setup, &plan, *i).and_then(|_| stack::start_observer_in(&run, *i));
+                match r {
+                    Ok(()) => started.push(*i),
+                    Err(e) if !run.stopping() => self.notice(Level::Error, &format!("observer-{i} did not start: {e}")),
+                    Err(_) => {}
+                }
+            }
+            Ok(started)
+        })();
+        match joined {
+            Ok(started) if !started.is_empty() => {
+                let names: Vec<String> = started.iter().map(|i| format!("observer-{i}")).collect();
+                let n = run.observers.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|o| o.is_some()).count();
+                self.notice(
+                    Level::Info,
+                    &format!(
+                        "{} started with the new certificate of {node}; the {} stack runs with {n} of {OBSERVERS} observers.",
+                        crate::pins::and_list(&names),
+                        mode.name()
+                    ),
+                );
+                self.with_model(|m| {
+                    if m.phase == Phase::Running {
+                        m.detail = running_detail_of(mode, n);
+                    }
+                });
+                run.health_now.store(true, Ordering::SeqCst);
+                run.wake();
+            }
+            Ok(_) => {}
+            Err(e) if !run.stopping() => self.notice(Level::Error, &format!("The observers waiting for {node} did not start: {e}")),
+            Err(_) => {}
         }
     }
 }
@@ -1895,11 +2167,13 @@ pub struct DeploymentRead {
     pub set_registered: Option<bool>,
 }
 
+/// The client's state as `lez.sequencer`, an `unknown` one with its kind
+/// (0.2.1 design D18; `unreadable` if the client gave none).
 fn sequencer_of(s: &xmr_lez_client::identity::SequencerState) -> Sequencer {
     match s.label() {
         "ok" => Sequencer::Ok,
         "down" => Sequencer::Down,
-        _ => Sequencer::Unknown,
+        _ => Sequencer::Unknown(s.unknown_kind().unwrap_or(UnknownKind::Unreadable)),
     }
 }
 
@@ -1926,7 +2200,7 @@ impl LezReads for ClientReads {
         let h = c.rpc.get_last_block_id().ok();
         match c.recheck() {
             Ok(()) => (Sequencer::Ok, h),
-            Err(_) => (Sequencer::Unknown, None),
+            Err(_) => (Sequencer::Unknown(UnknownKind::Unreadable), None),
         }
     }
 
@@ -1969,7 +2243,7 @@ impl LezReads for ClientReads {
             }
         }
         // The bracket: the same pid must still pass, or the read is dropped.
-        c.recheck().map_err(|_| Sequencer::Unknown)?;
+        c.recheck().map_err(|_| Sequencer::Unknown(UnknownKind::Unreadable))?;
         Ok(r)
     }
 }
@@ -2017,7 +2291,8 @@ pub fn apply_deployment_read(v: &mut LezView, r: &DeploymentRead, set_id: Option
 /// `lez.setup` once nothing runs: dev is done when every step is recorded,
 /// stagenet when the set is registered, allowed and in the consumer.
 fn setup_phase_from(v: &mut LezView, p: &SetupProgress, mode: Mode) {
-    if v.setup.phase == SetupPhase::Running {
+    // An older chain's record may list every step (D17): it stays older.
+    if matches!(v.setup.phase, SetupPhase::Running | SetupPhase::OlderVersion) {
         return;
     }
     let done = match mode {
@@ -2093,8 +2368,10 @@ pub fn request_check(a: &Agr, op: RelayOp, lez: &LezView) -> Result<(), String> 
     Ok(())
 }
 
-/// The observers' views of an agreement, for the gate.
-pub type ObserversFn = Arc<dyn Fn(&str) -> Vec<(String, Result<ObserverView, ObserverMiss>)> + Send + Sync>;
+/// The views of an agreement of the observers named (the agreement's own,
+/// section 17), for the gate.
+pub type ObserversFn =
+    Arc<dyn Fn(&str, &std::collections::BTreeSet<String>) -> Vec<(String, Result<ObserverView, ObserverMiss>)> + Send + Sync>;
 
 /// How the pilot runs LEZ for the running stack's mode.
 pub struct LezCfg {
@@ -2213,8 +2490,17 @@ struct LezHost {
 }
 
 impl LaneHost for LezHost {
-    fn observers(&self, agreement_id: &str) -> Vec<(String, Result<ObserverView, ObserverMiss>)> {
-        (self.cfg.observers)(agreement_id)
+    /// N1 (section 17): the agreement's `observers_in`; all five for a
+    /// 0.2.0 record, or an agreement the pilot does not hold.
+    fn gate_observers(&self, agreement_id: &str) -> std::collections::BTreeSet<String> {
+        match self.pilot.upgrade().and_then(|p| p.agreement(agreement_id)) {
+            Some(a) => a.gate_set(),
+            None => crate::state::observer_ids().into_iter().collect(),
+        }
+    }
+
+    fn observers(&self, agreement_id: &str, only: &std::collections::BTreeSet<String>) -> Vec<(String, Result<ObserverView, ObserverMiss>)> {
+        (self.cfg.observers)(agreement_id, only)
     }
 
     fn cfg_paused(&self) -> Option<bool> {
@@ -2383,6 +2669,17 @@ impl SetupHost for EngineSetupHost {
 /// reruns its recheck (P04: about 35 s).
 pub const GATE_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// The gate's wait in a run (K2 of 0.2.1): one request the observer may
+/// still be running (D12's per-request bound: since D11 a slow observer
+/// finishes its attest after the agreement is attested), then the read
+/// itself ([`GATE_TIMEOUT`]). With 35 s alone, a publish right after
+/// "attested" was held by the slow observer's own attest (RP r2, r3). The
+/// rule is unchanged: all five answer, none marks it.
+pub fn gate_timeout(mode: Mode) -> Duration {
+    let request: u64 = stack::observer_timeout_seconds(mode).parse().unwrap_or(120);
+    GATE_TIMEOUT + Duration::from_secs(request)
+}
+
 impl Pilot {
     fn lez_ctl(&self) -> Result<Arc<LezCtl>, String> {
         self.lez.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| "the stack is not running; start it first".to_string())
@@ -2492,6 +2789,10 @@ impl Pilot {
             if m.lez.setup.phase == SetupPhase::Running {
                 return Err("LEZ setup is already running".to_string());
             }
+            // D17: an older chain is never set up again in place.
+            if m.lez.setup.phase == SetupPhase::OlderVersion {
+                return Err(wording::older_chain(m.mode).to_string());
+            }
             m.lez.setup = LezSetupView { phase: SetupPhase::Running, step: None, code_name: None, detail: "LEZ setup is starting".into() };
             Ok(())
         })?;
@@ -2552,7 +2853,10 @@ impl Pilot {
             let home = md.root.join("lez").join("secrets").join("dev").join("sequencer");
             if let (Some(run), Some(pid)) = (self.current_run(), stack::vouched_sequencer(&home)) {
                 run.set_sequencer(Some(stack::SequencerRun { pid, start_time: crate::procs::start_time(pid), ours: true }));
-                self.with_model(|m| m.lez.started_here = true);
+                self.with_model(|m| {
+                    m.lez.started_here = true;
+                    m.lez.not_started = None;
+                });
             }
         }
         match out.view.phase {
@@ -2890,7 +3194,7 @@ impl Pilot {
     /// relayer says `unknown` for a stopped sequencer, the client `down`).
     pub fn lez_identity(&self, ctl: &LezCtl) -> Sequencer {
         let s = ctl.cfg.reads.identity();
-        self.with_model(|m| m.lez.sequencer = s);
+        self.with_model(|m| m.lez.set_sequencer(s));
         s
     }
 
@@ -2901,10 +3205,10 @@ impl Pilot {
         self.with_model(|m| match &r {
             Ok(r) => {
                 apply_deployment_read(&mut m.lez, r, ctl.cfg.set_id.as_deref());
-                m.lez.sequencer = Sequencer::Ok;
+                m.lez.set_sequencer(Sequencer::Ok);
                 setup_phase_from(&mut m.lez, &progress, ctl.cfg.mode);
             }
-            Err(s) => m.lez.sequencer = *s,
+            Err(s) => m.lez.set_sequencer(*s),
         });
         r.map(|_| ())
     }
@@ -2978,16 +3282,17 @@ impl Pilot {
     /// the balance every 30 s; on a new block, [`Pilot::lez_on_block`].
     /// Returns the new block's height.
     pub fn lez_poll_tick(&self, ctl: &LezCtl) -> Option<u64> {
-        let init_running = {
+        // Nothing is read from an older chain (D17): nothing of it runs.
+        let skip = {
             let m = self.model.lock().unwrap_or_else(|e| e.into_inner());
-            m.lez.setup.phase == SetupPhase::Running && m.lez.setup.step == Some(SetupStep::Init)
+            (m.lez.setup.phase == SetupPhase::Running && m.lez.setup.step == Some(SetupStep::Init)) || m.lez.setup.phase == SetupPhase::OlderVersion
         };
-        if init_running {
+        if skip {
             return None;
         }
         let (seq, height) = ctl.cfg.reads.height();
         self.with_model(|m| {
-            m.lez.sequencer = seq;
+            m.lez.set_sequencer(seq);
             if height.is_some() {
                 m.lez.height = height;
             }
@@ -3099,6 +3404,7 @@ impl Pilot {
             exec: None,
         };
         let apis = run.apis.clone();
+        let gate = gate_timeout(run.mode);
         let cfg = LezCfg {
             mode: run.mode,
             base: run.base,
@@ -3111,7 +3417,10 @@ impl Pilot {
             admin,
             store: Arc::new(agreement::StateFileStore::new(&self.layout, run.mode)),
             reads: Arc::new(ClientReads { dep_dir: target.dep_dir.clone() }),
-            observers: Arc::new(move |id: &str| crate::observer_api::ask_all(&apis, id, GATE_TIMEOUT)),
+            observers: Arc::new(move |id: &str, only: &std::collections::BTreeSet<String>| {
+                let asked: Vec<_> = apis.iter().filter(|a| only.contains(&a.id)).cloned().collect();
+                crate::observer_api::ask_all(&asked, id, gate)
+            }),
             set_id: lez_setup::set_id_of(&md.setup_file()).ok(),
             // `lez_status` with an id waits for it on the command thread.
             status_timeout: Duration::from_secs(20),
@@ -3128,47 +3437,65 @@ impl Pilot {
     /// is started (the standalone module's `start`); a setup that is not done
     /// runs or resumes now (its `init` starts the sequencer). A failure leaves
     /// the Monero side running, with `lez.ready` false.
+    ///
+    /// 0.2.1 (design 5.2-5.3, D17, D18): first, a chain made by an earlier
+    /// version starts nothing and runs no setup (the setup phase and the
+    /// reason `older_version`, and the mode's message); a start that
+    /// `check_binaries` refuses gives the reason `binaries_changed`.
     fn start_lez_sequencer(self: &Arc<Self>, run: &Arc<Run>, ctl: &Arc<LezCtl>) {
-        match run.mode {
-            Mode::Dev => {
-                let (init, _, _) = lez_setup::file_readback(&ctl.cfg.dep_dir, &run.md.root.join("lez").join("secrets").join("dev"));
-                if init == InitState::Complete {
-                    match stack::start_dev_sequencer(&self.layout, &run.md, run.base) {
-                        Ok(seq) => {
-                            run.set_sequencer(Some(seq));
-                            self.with_model(|m| m.lez.started_here = true);
-                        }
-                        Err(e) => self.notice(Level::Warning, &format!("The dev LEZ sequencer did not start ({e}); LEZ is not ready.")),
-                    }
+        let mode = run.mode;
+        let secrets = lez_secrets_of(&ctl.cfg.dep_dir, mode);
+        if let Some(why) = older_chain(&ctl.cfg.dep_dir, &secrets, &self.layout.mode(mode).state_file()) {
+            crate::diag!("the {} LEZ chain was made by an earlier version ({}): no setup, no sequencer", mode.name(), why.text());
+            self.with_model(|m| {
+                m.lez.sequencer = Sequencer::Down;
+                m.lez.started_here = false;
+                m.lez.mark_older();
+            });
+            self.notice(Level::Warning, wording::older_chain(mode));
+            return;
+        }
+        self.with_model(|m| {
+            // Not older (any more): a mark from the load goes.
+            if m.lez.setup.phase == SetupPhase::OlderVersion {
+                m.lez.setup = LezSetupView::default();
+            }
+            m.lez.not_started = Some(NotStarted::NeverStarted);
+        });
+        let (init, _, _) = lez_setup::file_readback(&ctl.cfg.dep_dir, &secrets);
+        // VR V4: no chain at all, so a stored record with steps done is
+        // stale; the setup below starts from a clean one.
+        match lez_setup::forget_progress_without_chain(ctl.cfg.store.as_ref(), mode, init) {
+            Ok(true) => crate::diag!("the {} LEZ setup record named steps of a chain that is gone: the setup starts afresh", mode.name()),
+            Ok(false) => {}
+            Err(e) => crate::diag!("the stale {} LEZ setup record could not be dropped: {}", mode.name(), scrub(&e)),
+        }
+        if init == InitState::Complete {
+            let started = match mode {
+                Mode::Dev => stack::start_dev_sequencer(&self.layout, &run.md, run.base),
+                // The install's own chain (design D3, Q2, RS L7): as dev's.
+                Mode::Stagenet => stack::start_stagenet_sequencer(&self.layout, &run.md),
+            };
+            match started {
+                Ok(seq) => {
+                    run.set_sequencer(Some(seq));
+                    self.with_model(|m| {
+                        m.lez.started_here = true;
+                        m.lez.not_started = None;
+                    });
                 }
-                let progress = ctl.cfg.store.setup_progress(Mode::Dev).unwrap_or_default();
-                if !SetupStep::ALL.iter().all(|s| progress.has(*s)) {
-                    if let Err(e) = self.lez_setup() {
-                        self.notice(Level::Warning, &format!("The dev LEZ setup did not start: {e}."));
+                Err(e) => {
+                    if stack::is_binaries_refusal(&e) {
+                        self.with_model(|m| m.lez.not_started = Some(NotStarted::BinariesChanged));
                     }
+                    self.notice(Level::Warning, &format!("The {} LEZ sequencer did not start ({e}); LEZ is not ready.", mode.name()));
                 }
             }
-            Mode::Stagenet => {
-                // The install's own chain (design D3, Q2, RS L7): as dev's.
-                let secrets = ctl.cfg.dep_dir.parent().map(|p| p.join("secrets").join("stagenet")).unwrap_or_default();
-                let (init, _, _) = lez_setup::file_readback(&ctl.cfg.dep_dir, &secrets);
-                if init == InitState::Complete {
-                    match stack::start_stagenet_sequencer(&self.layout, &run.md) {
-                        Ok(seq) => {
-                            run.set_sequencer(Some(seq));
-                            self.with_model(|m| m.lez.started_here = true);
-                        }
-                        Err(e) => {
-                            self.notice(Level::Warning, &format!("The stagenet LEZ sequencer did not start ({e}); LEZ is not ready."))
-                        }
-                    }
-                }
-                let progress = ctl.cfg.store.setup_progress(Mode::Stagenet).unwrap_or_default();
-                if !SetupStep::ALL.iter().all(|s| progress.has(*s)) {
-                    if let Err(e) = self.lez_setup() {
-                        self.notice(Level::Warning, &format!("The stagenet LEZ setup did not start: {e}."));
-                    }
-                }
+        }
+        let progress = ctl.cfg.store.setup_progress(mode).unwrap_or_default();
+        if !SetupStep::ALL.iter().all(|s| progress.has(*s)) {
+            if let Err(e) = self.lez_setup() {
+                self.notice(Level::Warning, &format!("The {} LEZ setup did not start: {e}.", mode.name()));
             }
         }
     }
@@ -3247,6 +3574,37 @@ impl LezTarget {
             }
         }
     }
+}
+
+/// The mode's LEZ secrets folder beside its deployment's folder:
+/// `<root>/secrets/<mode>` (dev `<data>/dev/lez/secrets/dev`, stagenet
+/// `<data>/stagenet/lez/secrets/stagenet`).
+fn lez_secrets_of(dep_dir: &std::path::Path, mode: Mode) -> PathBuf {
+    dep_dir.parent().map(|p| p.join("secrets").join(mode.name())).unwrap_or_default()
+}
+
+/// D17 (0.2.1): why the chain at `dep_dir` is one this version cannot use,
+/// or `None`. `state_file` is the mode's `pilot-state.json`: its raw
+/// `lez_setup` record is read as stored (rule 4), before any save.
+pub fn older_chain(dep_dir: &std::path::Path, secrets: &std::path::Path, state_file: &std::path::Path) -> Option<lez_setup::OlderWhy> {
+    let raw = crate::util::read_json(state_file).map(|v| v["lez_setup"].clone()).unwrap_or(Value::Null);
+    match lez_setup::chain_compat(dep_dir, secrets, &raw) {
+        lez_setup::Compat::Usable => None,
+        lez_setup::Compat::Older(why) => Some(why),
+    }
+}
+
+/// `lez` for a mode before its stack starts: nothing read yet, and an
+/// older chain already marked (D17), so that the view offers Start dev
+/// over without a start. Each start checks again.
+fn lez_view_of(layout: &Layout, mode: Mode) -> LezView {
+    let mut v = LezView::new(mode);
+    let md = layout.mode(mode);
+    let dep_dir = LezTarget::of(layout, &md).dep_dir;
+    if older_chain(&dep_dir, &lez_secrets_of(&dep_dir, mode), &md.state_file()).is_some() {
+        v.mark_older();
+    }
+    v
 }
 
 /// Stagenet's `lez.admin` (R3-D5): the operator's commands for the
@@ -3452,7 +3810,13 @@ pub fn order_bootstrap(c: &Coordinator, lane: &coordinator::Lane, a: &Agr, t: Du
     if !(a.lez_agreement_checked && a.lez_agreement_ok()) {
         return Err(CoordError::Refused("the agreement has not been created on LEZ and checked yet".into()));
     }
-    c.run(lane, "bootstrap", &["--agreement", &a.id], t)
+    // Section 17 (V1): an observer that refused a later pass is not asked
+    // again for this agreement.
+    let mut args = vec!["--agreement", a.id.as_str()];
+    for o in &a.refused_later {
+        args.extend(["--skip", o.as_str()]);
+    }
+    c.run(lane, "bootstrap", &args, t)
 }
 
 fn running_detail(mode: Mode) -> &'static str {
@@ -3460,6 +3824,137 @@ fn running_detail(mode: Mode) -> &'static str {
         Mode::Dev => "Running: a private regtest chain, five observers and the coordinator on this computer.",
         Mode::Stagenet => "Running: five observers on public stagenet nodes and the coordinator, on this computer.",
     }
+}
+
+/// The observers whose process runs (ids).
+fn running_ids(run: &Run) -> std::collections::BTreeSet<String> {
+    run.observers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_some())
+        .map(|(i, _)| format!("observer-{}", i + 1))
+        .collect()
+}
+
+/// The observers that wait for a node's certificate (design D1; ids).
+fn waiting_ids(run: &Run) -> std::collections::BTreeSet<String> {
+    let plan = run.plan.lock().unwrap_or_else(|e| e.into_inner());
+    (1..=OBSERVERS).filter(|i| !plan.waiting_for(*i).is_empty()).map(|i| format!("observer-{i}")).collect()
+}
+
+/// An observer whose last health was an answer of its own (not busy, not
+/// "not answering", not starting): a request to it is expected back soon.
+fn answers(o: &ObserverHealth) -> bool {
+    o.busy.is_none() && (o.health == "ok" || o.health.starts_with("retryable ") || o.health.starts_with("rejected "))
+}
+
+/// The bootstrap's refusals, as "observer-2 (AgreementConflict)".
+fn refusals(results: &[(String, String)]) -> Vec<String> {
+    results.iter().filter_map(|(id, r)| r.strip_prefix("rejected ").map(|why| format!("{id} ({why})"))).collect()
+}
+
+/// Design D3: a refused bootstrap stays a failure, as in 0.2.0, with 0.2.0's
+/// red alert, however many observers accepted it (VR V1).
+fn refuse_bootstrap(x: &mut Agr, refused: &[String]) {
+    let text = format!("refused by {}", refused.join(", "));
+    x.alert(Alert::error(format!("The agreement cannot reach five observers: {text}.")));
+    x.set(Stage::Failed, text);
+    x.next_try = None;
+}
+
+/// The bootstrap's detail once done (design D3): "all five observers have
+/// the agreement; pay it", or "4 of 5 observers have the agreement
+/// (observer-2 is waiting); pay it…".
+fn bootstrapped_detail(
+    mode: Mode,
+    taken: &std::collections::BTreeSet<String>,
+    waiting: &std::collections::BTreeSet<String>,
+    refused: &std::collections::BTreeSet<String>,
+) -> String {
+    let pay = match mode {
+        Mode::Dev => "pay it",
+        Mode::Stagenet => "pay it from the funder or another stagenet wallet",
+    };
+    if taken.len() >= OBSERVERS {
+        return format!("all five observers have the agreement; {pay}");
+    }
+    let missing: Vec<String> = crate::state::observer_ids().into_iter().filter(|id| !taken.contains(id)).collect();
+    let (r, missing): (Vec<String>, Vec<String>) = missing.into_iter().partition(|id| refused.contains(id));
+    let (w, other): (Vec<String>, Vec<String>) = missing.into_iter().partition(|id| waiting.contains(id));
+    let mut why = Vec::new();
+    if !w.is_empty() {
+        why.push(format!("{} {} waiting", crate::pins::and_list(&w), if w.len() == 1 { "is" } else { "are" }));
+    }
+    if !r.is_empty() {
+        why.push(format!("{} refused it", crate::pins::and_list(&r)));
+    }
+    if !other.is_empty() {
+        why.push(format!("{} did not take it in time", crate::pins::and_list(&other)));
+    }
+    format!("{} of {OBSERVERS} observers have the agreement ({}); {pay}", taken.len(), why.join("; "))
+}
+
+/// Design 3.6: "2 of 3 signatures so far; observer-4 is busy checking the
+/// payment".
+fn pending_detail(signatures: u64, busy: &[String]) -> String {
+    let mut d = format!("{signatures} of {THRESHOLD} signatures so far");
+    if !busy.is_empty() {
+        d.push_str(&format!("; {} {} busy checking the payment", crate::pins::and_list(busy), if busy.len() == 1 { "is" } else { "are" }));
+    }
+    d
+}
+
+/// Whether the close is done, and its detail (design D3): done when every
+/// observer that took the agreement has closed it.
+fn close_outcome(
+    taken: &std::collections::BTreeSet<String>,
+    closed: &std::collections::BTreeSet<String>,
+    running: &std::collections::BTreeSet<String>,
+) -> (bool, String) {
+    if taken.is_empty() {
+        return (true, "closed: no observer had taken it".into());
+    }
+    let missing: Vec<String> = taken.iter().filter(|id| !closed.contains(*id)).cloned().collect();
+    let at = taken.len() - missing.len();
+    if missing.is_empty() {
+        return (
+            true,
+            match taken.len() {
+                OBSERVERS => "closed at all five observers: their view keys and wallets are deleted".into(),
+                n => format!("closed at the {n} observers that took it: their view keys and wallets are deleted"),
+            },
+        );
+    }
+    let stopped: Vec<String> = missing.iter().filter(|id| !running.contains(*id)).cloned().collect();
+    if stopped.len() == missing.len() {
+        let verb = if stopped.len() == 1 { "closes it when it runs" } else { "close it when they run" };
+        return (false, format!("closed at {at} of {}; {} {verb}", taken.len(), crate::pins::and_list(&stopped)));
+    }
+    (false, format!("closed at {at} of {} observers; trying the others again", taken.len()))
+}
+
+/// The pilot's wait for `attest --wait 0` (design D12): 180 s in dev,
+/// 600 s on stagenet. The coordinator's own requests time out at 60 s and
+/// 120 s, at most twice in a row when it posts the candidate first.
+fn attest_timeout(mode: Mode) -> Duration {
+    timeout(mode, 180, 600)
+}
+
+/// The running detail with `running` of the five observers (design 1.6:
+/// "The stagenet stack is running with 3 of 5 observers.").
+fn running_detail_of(mode: Mode, running: usize) -> String {
+    match running {
+        OBSERVERS => running_detail(mode).into(),
+        n => format!("The {} stack is running with {n} of {OBSERVERS} observers.", mode.name()),
+    }
+}
+
+/// The pilot's wait for an observer's health (design 3.5): 10 s in dev,
+/// 20 s on stagenet, above the observer's own 5 s and 15 s.
+fn health_timeout(mode: Mode) -> Duration {
+    timeout(mode, 10, 20)
 }
 
 fn timeout(mode: Mode, dev_secs: u64, stagenet_secs: u64) -> Duration {
@@ -3799,7 +4294,7 @@ exit $code
         lez.consumer.max_amount_atomic = Some(100 * XMR);
         assert!(create_prechecks(&lez, 10 * XMR).is_ok());
         assert!(create_prechecks(&lez, 10 * XMR + 1).unwrap_err().contains("10 XMR"));
-        lez.sequencer = Sequencer::Unknown;
+        lez.sequencer = Sequencer::Unknown(UnknownKind::NotOurs);
         assert!(create_prechecks(&lez, 5).is_err());
     }
 
@@ -3823,6 +4318,7 @@ mod lez_tests {
     use super::*;
     use crate::lez_setup::MemoryStore;
     use crate::state::{LezAgreementStep, Package};
+    use std::collections::BTreeSet;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicU32;
 
@@ -3915,6 +4411,8 @@ exit "$code"
         store: Arc<MemoryStore>,
         gate: Gate,
         gate_calls: Arc<AtomicU32>,
+        /// The observers the gate asked last (N1).
+        gate_asked: Arc<Mutex<BTreeSet<String>>>,
     }
 
     impl Drop for H {
@@ -3932,6 +4430,10 @@ exit "$code"
             crate::state::LezSetView { observer_set_id: Some(S.into()), registered: true, allowed: true, in_consumer: true, ledger: None };
         v.consumer = ConsumerView { configured: true, paused: false, min_threshold: Some(3), max_amount_atomic: Some(10_000_000_000_000) };
         v
+    }
+
+    fn ids(l: &[usize]) -> BTreeSet<String> {
+        l.iter().map(|i| format!("observer-{i}")).collect()
     }
 
     fn attested(id: &str) -> Agr {
@@ -3976,11 +4478,14 @@ exit "$code"
         let store = Arc::new(MemoryStore::default());
         let gate: Gate = Arc::new(Mutex::new([(true, false, false); 5]));
         let gate_calls = Arc::new(AtomicU32::new(0));
-        let (g, gc) = (gate.clone(), gate_calls.clone());
-        let observers: ObserversFn = Arc::new(move |_id: &str| {
+        let gate_asked = Arc::new(Mutex::new(BTreeSet::new()));
+        let (g, gc, ga) = (gate.clone(), gate_calls.clone(), gate_asked.clone());
+        let observers: ObserversFn = Arc::new(move |_id: &str, only: &BTreeSet<String>| {
             gc.fetch_add(1, Ordering::SeqCst);
+            *ga.lock().unwrap() = only.clone();
             let g = *g.lock().unwrap();
             (0..5)
+                .filter(|i| only.contains(&format!("observer-{}", i + 1)))
                 .map(|i| {
                     let (answers, suspect, equivocation) = g[i];
                     let v = if answers {
@@ -4022,7 +4527,7 @@ exit "$code"
         };
         let ctl = LezCtl::start(cfg, &pilot, Arc::new(ToolRunner::default()), true);
         pilot.adopt_lez(&ctl);
-        H { dir, bin, pilot, ctl, reads, store, gate, gate_calls }
+        H { dir, bin, pilot, ctl, reads, store, gate, gate_calls, gate_asked }
     }
 
     impl H {
@@ -4141,6 +4646,54 @@ exit "$code"
         let back = saved.agreements.iter().find(|a| a.id == A).unwrap();
         assert_eq!((back.lez_publish.stage, back.lez_consume.stage), (LezStage::Published, LezStage::Consumed));
         assert_eq!(back.lez_consume.act, c.act);
+    }
+
+    /// N1 (design section 17): the gate asks the agreement's own observers
+    /// (`observers_in`). With 3 or 4 of them, the others not running, the
+    /// publish and the consume run; one of them silent holds; a 0.2.0
+    /// record (no `observers_in`) still needs all five.
+    #[test]
+    fn the_gate_asks_only_the_agreements_observers() {
+        let h = harness("n1", &[A, B]);
+        h.replies("publish", &[published(A, T1, 61)]);
+        h.replies("consume", &[consumed(A, 67)]);
+        // A: taken by 1, 3 and 4; observers 2 and 5 do not run.
+        h.pilot.with_model(|m| m.agreements.get_mut(A).unwrap().observers_in = Some(ids(&[1, 3, 4])));
+        {
+            let mut g = h.gate.lock().unwrap();
+            g[1].0 = false;
+            g[4].0 = false;
+        }
+        h.cmd(AddedCommand::LezPublish { agreement_id: A.into() }).unwrap();
+        let seen = h.until("finished publish:aa");
+        assert_eq!(seen, ["started publish:aa", "finished publish:aa"]);
+        assert_eq!(*h.gate_asked.lock().unwrap(), ids(&[1, 3, 4]), "only the agreement's observers are asked");
+        h.cmd(AddedCommand::LezConsume { agreement_id: A.into() }).unwrap();
+        h.until("finished consume:aa");
+        assert_eq!(h.agr(A).lez_consume.stage, LezStage::Consumed);
+        assert_eq!(*h.gate_asked.lock().unwrap(), ids(&[1, 3, 4]));
+        // B: taken by four (observer-5 waits). Observer-4, one of them, is
+        // silent (busy or not answering): held, not skipped.
+        h.pilot.with_model(|m| m.agreements.get_mut(B).unwrap().observers_in = Some(ids(&[1, 2, 3, 4])));
+        h.gate.lock().unwrap()[1].0 = true;
+        h.gate.lock().unwrap()[3].0 = false;
+        h.cmd(AddedCommand::LezPublish { agreement_id: B.into() }).unwrap();
+        let seen = h.until("held publish:bb");
+        assert!(seen.last().unwrap().ends_with("held: observer-4 did not answer"), "{seen:?}");
+        assert_eq!(*h.gate_asked.lock().unwrap(), ids(&[1, 2, 3, 4]));
+        // A mark by one of them still stops it.
+        h.gate.lock().unwrap()[3] = (true, true, false);
+        h.cmd(AddedCommand::LezPublish { agreement_id: B.into() }).unwrap();
+        h.until("marked bb");
+        assert_eq!(h.count("xmr-lez-relayer", "publish"), 1, "only A was sent");
+        // A 0.2.0 record (no observers_in) needs all five, as in 0.2.0.
+        let c = harness("n1-v020", &[A]);
+        c.pilot.with_model(|m| m.agreements.get_mut(A).unwrap().observers_in = None);
+        c.gate.lock().unwrap()[4].0 = false;
+        c.cmd(AddedCommand::LezPublish { agreement_id: A.into() }).unwrap();
+        let seen = c.until("held publish:aa");
+        assert!(seen.last().unwrap().ends_with("held: observer-5 did not answer"), "{seen:?}");
+        assert_eq!(*c.gate_asked.lock().unwrap(), ids(&[1, 2, 3, 4, 5]));
     }
 
     #[test]
@@ -4902,5 +5455,971 @@ mod f02_tests {
         assert_eq!(alpha.model.lock().unwrap().detail, "The alpha's programs are missing from the alpha folder.");
         assert_eq!(start(&alpha), Err("the alpha's programs are missing from the alpha folder".into()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod d3_tests {
+    //! P1b (0.2.1, design D3, D4, 3.5): agreements set up with, and closed
+    //! at, the observers that run; a waiting observer that joins; the busy
+    //! words. A dev run whose `xmr-coordinator` is a stand-in (a shell
+    //! script that logs each command and answers it from a file), with
+    //! `sleep` processes as the observers that run. Nothing listens: the
+    //! observers' API ports (the run's base 19900) refuse at once.
+    use super::*;
+    use crate::state::Busy;
+    use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command as Cmd;
+    use std::sync::atomic::AtomicU32;
+
+    static N: AtomicU32 = AtomicU32::new(0);
+    const ID: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const BASE: u16 = 19900;
+
+    /// `xmr-coordinator CMD …`: answers `CMD.<n>.reply` for its n-th call,
+    /// else `CMD.reply`; logs the command.
+    const STAND_IN_COORDINATOR: &str = r#"#!/bin/sh
+d=$(cd "$(dirname "$0")" && pwd)
+cmd=$1
+echo "$cmd" >> "$d/calls.log"
+echo "$*" >> "$d/args.log"
+n=$(cat "$d/$cmd.n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$d/$cmd.n"
+f="$d/$cmd.$n.reply"; [ -f "$f" ] || f="$d/$cmd.reply"
+if [ -f "$f" ]; then cat "$f"; exit 0; fi
+echo '{"status":"error","detail":"no reply"}'; exit 1
+"#;
+
+    /// `xmr-observer`: the node looks of the join (a fingerprint, or a
+    /// tls-verify line, from a file per host), and `serve`, which prints
+    /// the ready line and sleeps.
+    const STAND_IN_OBSERVER: &str = r#"#!/bin/sh
+d=$(cd "$(dirname "$0")" && pwd)
+echo "$1 $2" >> "$d/observer-calls.log"
+case "$1" in
+  tls-fingerprint) cat "$d/fp.${2%%:*}"; exit 0;;
+  tls-verify) cat "$d/verify.${2%%:*}"; exit 0;;
+  serve) id=$(basename "$3"); echo "{\"event\":\"ready\",\"observer_id\":\"$id\"}"; exec sleep 120;;
+esac
+exit 2
+"#;
+
+    struct T {
+        dir: PathBuf,
+        bin: PathBuf,
+        pilot: Arc<Pilot>,
+        run: Arc<Run>,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            for p in self.run.observers.lock().unwrap_or_else(|e| e.into_inner()).iter_mut().flatten() {
+                p.terminate_group(Duration::from_secs(1));
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl T {
+        fn reply(&self, cmd: &str, n: Option<u32>, v: Value) {
+            let name = match n {
+                Some(n) => format!("{cmd}.{n}.reply"),
+                None => format!("{cmd}.reply"),
+            };
+            std::fs::write(self.bin.join(name), format!("{v}\n")).unwrap();
+        }
+        fn calls(&self, cmd: &str) -> usize {
+            std::fs::read_to_string(self.bin.join("calls.log")).unwrap_or_default().lines().filter(|l| *l == cmd).count()
+        }
+        fn agr(&self) -> Agr {
+            self.pilot.agreement(ID).expect("the agreement")
+        }
+        fn set(&self, f: impl FnOnce(&mut Agr)) {
+            self.pilot.update(ID, f);
+        }
+        /// Observer `i` (1 to 5) runs: a `sleep` in its slot.
+        fn running(&self, i: usize) {
+            let child = crate::procs::spawn_in_own_group(Cmd::new("/bin/sleep").arg("120")).unwrap();
+            self.run.observers.lock().unwrap()[i - 1] = Some(crate::procs::Proc { name: format!("observer-{i}"), child });
+        }
+        fn health(&self, i: usize, health: &str, busy: Option<Busy>) {
+            self.pilot.with_model(|m| {
+                m.observers[i - 1].health = health.into();
+                m.observers[i - 1].busy = busy;
+            });
+        }
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("xmr-p1b-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.canonicalize().unwrap()
+    }
+
+    fn setup() -> Setup {
+        let reg = crate::package::tests::registry();
+        Setup {
+            deployment: xmr_pilot_json::registry_json(&reg),
+            registry: reg,
+            api_pins: vec![[7; 32]; OBSERVERS],
+            node_pins: BTreeMap::new(),
+            port_base: Some(BASE),
+        }
+    }
+
+    fn stand_ins(dir: &std::path::Path) -> (Layout, PathBuf) {
+        let layout = Layout::new(dir.join("data"), dir.join("alpha"));
+        let bin = layout.programs.coordinator.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&bin).unwrap();
+        for (p, text) in [(&layout.programs.coordinator, STAND_IN_COORDINATOR), (&layout.programs.observer, STAND_IN_OBSERVER)] {
+            std::fs::write(p, text).unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (layout, bin)
+    }
+
+    /// A dev run with the agreement `ID` checked on LEZ (bootstrap may run)
+    /// and observers `running` started.
+    fn dev(tag: &str, running: &[usize], a: Agr) -> T {
+        let dir = scratch(tag);
+        let (layout, bin) = stand_ins(&dir);
+        let md = layout.mode(Mode::Dev);
+        std::fs::create_dir_all(md.coordinator_dir().join("agreements").join(ID)).unwrap();
+        let run = Arc::new(Run::with_plan(&layout, md, &setup(), StartPlan::dev()).unwrap());
+        let pilot = Pilot::new(layout);
+        pilot.with_model(|m| {
+            m.agreements.insert(ID.into(), a);
+        });
+        let t = T { dir, bin, pilot, run };
+        for i in running {
+            t.running(*i);
+        }
+        t
+    }
+
+    fn checked() -> Agr {
+        let mut a = Agr::new(ID, 5_000_000_000, 1_796_823_000, 10);
+        a.lez_agreement =
+            crate::state::LezAgreementStep { stage: LezStage::Applied, code: None, code_name: None, block: Some(5), created_at_lez_height: Some(5) };
+        a.lez_agreement_checked = true;
+        a
+    }
+
+    fn results(r: &[(usize, &str)]) -> Value {
+        let m: serde_json::Map<String, Value> = r.iter().map(|(i, s)| (format!("observer-{i}"), json!(s))).collect();
+        json!({"agreement_id": ID, "accepted": r.iter().filter(|(_, s)| *s == "ok").count(), "results": m})
+    }
+
+    fn ids(l: &[usize]) -> BTreeSet<String> {
+        l.iter().map(|i| format!("observer-{i}")).collect()
+    }
+
+    /// D3 with four running (observer-2 waits for a node): the bootstrap is
+    /// done at four, the candidate is posted by them, and observer-2 is
+    /// never part of the agreement or an alert.
+    #[test]
+    fn four_running_set_up_post_and_ask_only_their_observers() {
+        let t = dev("four", &[1, 3, 4, 5], checked());
+        t.reply("bootstrap", None, results(&[(1, "ok"), (2, "unreachable connection refused"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!(a.stage, Stage::Bootstrapped);
+        assert_eq!(a.observers_in, Some(ids(&[1, 3, 4, 5])));
+        assert!(a.detail.starts_with("4 of 5 observers have the agreement (observer-2 did not take it in time); pay it"), "{}", a.detail);
+        assert!(a.takes_more());
+        assert_eq!(a.view().observers[1].friendly, wording::NOT_TAKEN_YET);
+        // The candidate: the coordinator lists only the four; posted at three.
+        t.set(|x| x.set(Stage::Confirming, "mined"));
+        t.reply("candidate", None, json!({"candidate": {"txid": "ab".repeat(32), "output_index": "0"}, "results": {"observer-1": "ok", "observer-3": "ok", "observer-4": "ok", "observer-5": "retryable DaemonBehind"}}));
+        t.pilot.find_candidate(&t.run, &t.agr());
+        let a = t.agr();
+        assert!(a.candidate_posted && a.stage == Stage::Confirming);
+        assert!(!a.takes_more(), "no more bootstrap passes once the candidate is posted");
+        assert_eq!(a.view().observers[1].friendly, wording::NOT_IN_AGREEMENT);
+        // An attest reply from outside the set is not shown and raises no
+        // alert; a busy observer is named in the detail (design 3.6).
+        t.health(4, "busy attest 1796823000", Some(Busy { what: "attest".into(), since: 1_796_823_000 }));
+        t.set(|x| x.set(Stage::Attesting, "asking"));
+        t.reply("attest", None, json!({"status": "pending", "signatures": 2, "replies": {"observer-1": "signed", "observer-3": "signed", "observer-2": "rejected StatementMismatch"}}));
+        t.reply("show", None, json!({"observers": {}}));
+        t.pilot.attest_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert!(a.alerts.is_empty(), "{:?}", a.alerts);
+        assert_eq!(a.detail, "2 of 3 signatures so far; observer-4 is busy checking the payment");
+        assert_eq!(a.slots["observer-2"].reply, "unreachable", "the bootstrap's answer, not the attest's");
+        assert_eq!(t.calls("bootstrap"), 1);
+    }
+
+    /// D3 with three running: done at three; a refusal below three is a
+    /// failure, as in 0.2.0.
+    #[test]
+    fn three_running_are_enough_and_a_refusal_below_three_fails() {
+        let t = dev("three", &[1, 3, 4], checked());
+        let r = results(&[(1, "ok"), (2, "unreachable refused"), (3, "ok"), (4, "ok"), (5, "unreachable refused")]);
+        t.reply("bootstrap", None, r);
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!((a.stage, a.observers_in.clone()), (Stage::Bootstrapped, Some(ids(&[1, 3, 4]))));
+        t.set(|x| x.set(Stage::Confirming, "mined"));
+        t.reply("candidate", None, json!({"candidate": {"txid": "ab".repeat(32), "output_index": "0"}, "results": {"observer-1": "ok", "observer-3": "ok", "observer-4": "ok"}}));
+        t.pilot.find_candidate(&t.run, &t.agr());
+        assert!(t.agr().candidate_posted);
+
+        let t = dev("refused", &[1, 3, 4], checked());
+        t.reply("bootstrap", None, results(&[(1, "ok"), (2, "unreachable refused"), (3, "rejected NotAfterTooFar"), (4, "ok"), (5, "unreachable")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!(a.stage, Stage::Failed);
+        assert!(a.alerts[0].text.contains("refused by observer-3 (NotAfterTooFar)"), "{:?}", a.alerts);
+
+        // Fewer than three run: it waits, it does not fail.
+        let t = dev("two", &[1, 3], checked());
+        t.reply("bootstrap", None, results(&[(1, "ok"), (2, "unreachable"), (3, "ok"), (4, "unreachable"), (5, "unreachable")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!((a.stage, a.detail.as_str()), (Stage::Created, "waiting: only 2 observers run"));
+    }
+
+    /// K2 (I1): `show` skips an observer the pilot saw busy (`--skip`),
+    /// whose last answer then stays; attested comes before `show`.
+    #[test]
+    fn show_skips_a_busy_observer_and_attested_comes_first() {
+        let t = dev("skip", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", None, results(&[(1, "ok"), (2, "ok"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        let before = t.agr().slots["observer-4"].reply.clone();
+        t.health(4, "busy prescan 1796823000", Some(Busy { what: "prescan".into(), since: 1_796_823_000 }));
+        t.reply("show", None, json!({"observers": {"observer-1": {"phase": "signed"}, "observer-4": {"skipped": "busy"}}}));
+        t.pilot.show(&t.run, ID);
+        let args = std::fs::read_to_string(t.bin.join("args.log")).unwrap();
+        let show = args.lines().find(|l| l.starts_with("show ")).expect("show ran");
+        assert!(show.ends_with(&format!("--agreement {ID} --skip observer-4")), "{show}");
+        assert_eq!(t.agr().slots["observer-4"].reply, before, "a skipped observer keeps its last answer");
+        assert_eq!(t.agr().slots["observer-1"].reply, "signed");
+        // The order in attest_step (a check of the source): attested is
+        // marked before show asks anyone.
+        let src = include_str!("engine.rs");
+        let step = &src[src.find("fn attest_step").unwrap()..src.find("fn finish_attested").unwrap()];
+        let (fin, show) = (step.rfind("self.finish_attested(run, &a.id)").unwrap(), step.rfind("self.show(run, &a.id)").unwrap());
+        assert!(fin < show, "attest_step calls show before finish_attested");
+    }
+
+    /// K2 (0.2.1): the gate waits out one request an observer may still be
+    /// running (D12), then the read.
+    #[test]
+    fn the_gate_waits_out_one_running_request() {
+        assert_eq!(gate_timeout(Mode::Dev), Duration::from_secs(95));
+        assert_eq!(gate_timeout(Mode::Stagenet), Duration::from_secs(155));
+    }
+
+    /// K2 (0.2.1): the watch's `show` waits while a LEZ publish or consume
+    /// of the agreement runs (its gate reads every observer itself).
+    #[test]
+    fn the_watch_waits_while_a_lez_step_runs() {
+        let t = dev("watch", &[1, 2, 3, 4, 5], checked());
+        t.reply("show", None, json!({"observers": {}}));
+        t.set(|x| {
+            x.set(Stage::Attested, "attested");
+            x.last_watch = None;
+            x.lez_publish.running = true;
+        });
+        t.pilot.watch_step(&t.run, &t.agr());
+        assert_eq!(t.calls("show"), 0, "show beside a running publish");
+        assert!(t.agr().last_watch.is_none(), "asked as soon as it ends");
+        t.set(|x| {
+            x.lez_publish.running = false;
+            x.lez_consume.running = true;
+        });
+        t.pilot.watch_step(&t.run, &t.agr());
+        assert_eq!(t.calls("show"), 0, "show beside a running consume");
+        t.set(|x| x.lez_consume.running = false);
+        t.pilot.watch_step(&t.run, &t.agr());
+        assert_eq!(t.calls("show"), 1);
+    }
+
+    /// D3 as written (VR V1, section 17): a refused first bootstrap pass
+    /// fails the agreement with 0.2.0's red alert even when four accept;
+    /// the refusing observer is never asked again.
+    #[test]
+    fn a_refused_bootstrap_fails_even_when_three_or_more_accept() {
+        for reason in ["AgreementConflict", "ViewKeyMismatch", "WrongObserverSet"] {
+            let t = dev("refused-four", &[1, 2, 3, 4, 5], checked());
+            t.reply("bootstrap", None, results(&[(1, "ok"), (2, &format!("rejected {reason}")), (3, "ok"), (4, "ok"), (5, "ok")]));
+            t.pilot.bootstrap_step(&t.run, &t.agr());
+            let a = t.agr();
+            assert_eq!((a.stage, a.detail.clone()), (Stage::Failed, format!("refused by observer-2 ({reason})")));
+            let alert = format!("The agreement cannot reach five observers: refused by observer-2 ({reason}).");
+            assert!(a.alerts.iter().any(|al| al.text == alert && al.level == Level::Error), "{reason}: {:?}", a.alerts);
+            assert!(!a.takes_more(), "{reason}: no later pass asks the refusing observer again");
+            assert_eq!(t.calls("bootstrap"), 1);
+        }
+    }
+
+    /// Section 17 (V1): a refusal in a later bootstrap pass does not fail
+    /// the agreement. The observer is left out of `observers_in`, is never
+    /// asked again for it (`--skip`, no merge pass for it), and a red alert
+    /// names it and its reason; the agreement carries on (paid here).
+    #[test]
+    fn a_refusal_in_a_later_pass_leaves_that_observer_out() {
+        let t = dev("refused-late", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", Some(1), results(&[(1, "ok"), (2, "unreachable timed out"), (3, "ok"), (4, "ok"), (5, "unreachable timed out")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        assert!(t.agr().stage == Stage::Bootstrapped && t.agr().takes_more());
+        for i in 1..=5 {
+            t.health(i, "ok", None);
+        }
+        // The later pass, after the payment: observer-2 refuses, observer-5
+        // still times out.
+        t.set(|x| {
+            x.last_merge = None;
+            x.set(Stage::WaitingPayment, "paid");
+        });
+        t.reply("bootstrap", Some(2), results(&[(1, "ok"), (2, "rejected AgreementConflict"), (3, "ok"), (4, "ok"), (5, "unreachable timed out")]));
+        assert!(t.pilot.merge_due(&t.run, &t.agr()));
+        t.pilot.step(&t.run, ID);
+        let a = t.agr();
+        assert_eq!(a.stage, Stage::WaitingPayment, "the agreement carries on");
+        assert_eq!(a.observers_in, Some(ids(&[1, 3, 4])), "a refusal never joins the agreement");
+        assert_eq!(a.refused_later, ids(&[2]));
+        let alert = "observer-2 refused the agreement (AgreementConflict); it is left out of this agreement and not asked again, and the agreement carries on with the observers that took it";
+        assert_eq!(a.alerts.iter().filter(|al| al.text == alert && al.level == Level::Error).count(), 1, "{:?}", a.alerts);
+        assert!(!a.alerts.iter().any(|al| al.text.starts_with("The agreement cannot reach")), "{:?}", a.alerts);
+        assert_eq!(a.view().observers[1].friendly, "refused (AgreementConflict)");
+        assert!(a.takes_more(), "observer-5 may still join");
+        // The next pass skips observer-2 and merges observer-5.
+        t.reply("bootstrap", Some(3), results(&[(1, "ok"), (2, "rejected AgreementConflict"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.set(|x| {
+            x.last_merge = None;
+            x.next_try = None;
+        });
+        assert!(t.pilot.merge_due(&t.run, &t.agr()));
+        t.pilot.step(&t.run, ID);
+        let args = std::fs::read_to_string(t.bin.join("args.log")).unwrap();
+        let boots: Vec<&str> = args.lines().filter(|l| l.starts_with("bootstrap ")).collect();
+        assert_eq!(boots.len(), 3, "{args}");
+        assert!(!boots[1].contains("--skip"), "{}", boots[1]);
+        assert!(boots[2].ends_with(&format!("--agreement {ID} --skip observer-2")), "{}", boots[2]);
+        let a = t.agr();
+        assert_eq!((a.stage, a.observers_in.clone()), (Stage::WaitingPayment, Some(ids(&[1, 3, 4, 5]))));
+        assert_eq!(a.alerts.len(), 1, "no second alert: {:?}", a.alerts);
+        assert!(!a.takes_more(), "nobody left to ask");
+        t.set(|x| x.last_merge = None);
+        assert!(!t.pilot.merge_due(&t.run, &t.agr()), "observer-2 is not asked again");
+        // Kept across a restart.
+        let back = Agr::from_persist(&a.to_persist()).unwrap();
+        assert_eq!((back.refused_later, back.observers_in), (ids(&[2]), Some(ids(&[1, 3, 4, 5]))));
+        // In the Bootstrapped stage the detail names it.
+        let t = dev("refused-late-detail", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", Some(1), results(&[(1, "ok"), (2, "unreachable timed out"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.reply("bootstrap", Some(2), results(&[(1, "ok"), (2, "rejected ViewKeyMismatch"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        t.pilot.merge_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!(a.stage, Stage::Bootstrapped);
+        assert_eq!(a.detail, "4 of 5 observers have the agreement (observer-2 refused it); pay it");
+        assert!(a.alerts[0].text.starts_with("observer-2 refused the agreement (ViewKeyMismatch); it is left out"), "{:?}", a.alerts);
+    }
+
+    /// VR2 W5: a later-pass refusal whose reason is not a reason code is
+    /// still a refusal (the raw prefix, as the first pass): left out, not
+    /// asked again, its red alert with the reason as recorded.
+    #[test]
+    fn a_later_refusal_with_a_non_conforming_reason_is_still_a_refusal() {
+        let t = dev("refused-late-odd", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", Some(1), results(&[(1, "ok"), (2, "unreachable timed out"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.reply("bootstrap", Some(2), results(&[(1, "ok"), (2, "rejected Agreement-Conflict!"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        t.pilot.merge_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!(a.stage, Stage::Bootstrapped);
+        assert_eq!(a.refused_later, ids(&[2]));
+        assert_eq!(a.observers_in, Some(ids(&[1, 3, 4, 5])));
+        assert!(!a.takes_more(), "observer-2 is not asked again");
+        assert!(a.alerts[0].text.starts_with("observer-2 refused the agreement (unexpected reply); it is left out"), "{:?}", a.alerts);
+    }
+
+    /// D3 (R1-H3): observer-4 runs but hangs through the bootstrap and the
+    /// candidate; the agreement still reaches Confirming with the candidate
+    /// posted, and no later bootstrap pass waits on the hung observer.
+    #[test]
+    fn one_observer_hung_through_bootstrap_and_candidate_still_reaches_confirming() {
+        let t = dev("hung", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", None, results(&[(1, "ok"), (2, "ok"), (3, "ok"), (4, "unreachable timed out"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        assert_eq!(t.agr().stage, Stage::Bootstrapped);
+        // Observer-4 does not answer its health: no merge pass is due.
+        t.health(4, "unreachable", None);
+        t.set(|x| x.last_merge = None);
+        assert!(!t.pilot.merge_due(&t.run, &t.agr()));
+        // The candidate, with observer-4 outside the set and observer-5
+        // timing out too: three of four is enough.
+        t.set(|x| x.set(Stage::Confirming, "mined"));
+        t.reply("candidate", None, json!({"candidate": {"txid": "ab".repeat(32), "output_index": "0"}, "results": {"observer-1": "ok", "observer-2": "ok", "observer-3": "ok", "observer-5": "unreachable timed out"}}));
+        t.pilot.confirming_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert!(a.candidate_posted && a.stage == Stage::Confirming, "{a:?}");
+        assert_eq!(a.output_index, Some(0));
+        assert_eq!(t.calls("bootstrap"), 1);
+    }
+
+    /// D3: an observer that answers its health again (or joined) merges in
+    /// at a later bootstrap pass, until the candidate is posted.
+    #[test]
+    fn a_later_pass_merges_an_observer_that_answers_again() {
+        let t = dev("merge", &[1, 2, 3, 4, 5], checked());
+        t.reply("bootstrap", Some(1), results(&[(1, "ok"), (2, "ok"), (3, "ok"), (4, "unreachable timed out"), (5, "ok")]));
+        t.reply("bootstrap", Some(2), results(&[(1, "ok"), (2, "ok"), (3, "ok"), (4, "ok"), (5, "ok")]));
+        t.pilot.bootstrap_step(&t.run, &t.agr());
+        for i in 1..=5 {
+            t.health(i, "ok", None);
+        }
+        t.set(|x| {
+            x.last_merge = None;
+            x.set(Stage::WaitingPayment, "paid");
+        });
+        assert!(t.pilot.merge_due(&t.run, &t.agr()));
+        t.pilot.step(&t.run, ID);
+        let a = t.agr();
+        assert_eq!(a.observers_in, Some(ids(&[1, 2, 3, 4, 5])));
+        assert_eq!(a.view().observers[3].friendly, "has the agreement; waiting for the payment");
+        assert!(!a.takes_more());
+        assert_eq!(t.calls("bootstrap"), 2);
+    }
+
+    /// A 0.2.0 record (no `observers_in`) means all five: candidate at
+    /// three, close at all five; and a close waits for one that is not
+    /// running.
+    #[test]
+    fn a_0_2_0_record_means_all_five() {
+        let mut v = checked().to_persist();
+        v.as_object_mut().unwrap().remove("observers_in");
+        v["stage"] = json!("confirming");
+        let a = Agr::from_persist(&v).unwrap();
+        assert_eq!(a.observers_in, None);
+        assert_eq!(a.taken_by(), ids(&[1, 2, 3, 4, 5]));
+        assert!(!a.outside("observer-2") && !a.takes_more());
+        assert!(Agr::from_persist(&a.to_persist()).unwrap().observers_in.is_none(), "kept as all five");
+        let t = dev("v020", &[1, 3, 4, 5], a);
+        t.reply("candidate", None, json!({"candidate": {"txid": "ab".repeat(32), "output_index": "0"}, "results": {"observer-1": "ok", "observer-2": "unreachable", "observer-3": "ok", "observer-4": "ok", "observer-5": "ok"}}));
+        t.pilot.find_candidate(&t.run, &t.agr());
+        assert!(t.agr().candidate_posted);
+        // The close: four closed; observer-2 does not run (it is asked and
+        // refuses at once), so the agreement stays closing.
+        t.set(|x| {
+            x.closing = true;
+            x.closed_by = ids(&[1, 3, 4, 5]);
+        });
+        t.pilot.close_step(&t.run, &t.agr());
+        let a = t.agr();
+        assert_eq!((a.stage, a.closing), (Stage::Confirming, true));
+        assert_eq!(a.detail, "closed at 4 of 5; observer-2 closes it when it runs");
+    }
+
+    #[test]
+    fn close_outcomes() {
+        let running = ids(&[1, 3, 4]);
+        assert_eq!(
+            close_outcome(&ids(&[1, 3, 4, 5]), &ids(&[1, 3, 4, 5]), &running),
+            (true, "closed at the 4 observers that took it: their view keys and wallets are deleted".into())
+        );
+        assert_eq!(close_outcome(&ids(&[1, 2, 3, 4, 5]), &ids(&[1, 2, 3, 4, 5]), &running).1, "closed at all five observers: their view keys and wallets are deleted");
+        assert_eq!(close_outcome(&ids(&[1, 3, 4, 5]), &ids(&[1, 3, 4]), &running), (false, "closed at 3 of 4; observer-5 closes it when it runs".into()));
+        assert_eq!(close_outcome(&ids(&[1, 2, 3, 4, 5]), &ids(&[1, 3]), &running), (false, "closed at 2 of 5 observers; trying the others again".into()));
+        // Observers outside the set that closed (404) do not count.
+        assert!(close_outcome(&ids(&[1, 3, 4]), &ids(&[1, 2, 3, 4]), &running).0);
+        assert_eq!(close_outcome(&ids(&[]), &ids(&[]), &running), (true, "closed: no observer had taken it".into()));
+    }
+
+    #[test]
+    fn details_and_timeouts() {
+        let waiting = ids(&[2, 5]);
+        let none = BTreeSet::new();
+        assert_eq!(bootstrapped_detail(Mode::Dev, &ids(&[1, 2, 3, 4, 5]), &waiting, &none), "all five observers have the agreement; pay it");
+        assert_eq!(
+            bootstrapped_detail(Mode::Stagenet, &ids(&[1, 3, 4]), &waiting, &none),
+            "3 of 5 observers have the agreement (observer-2 and observer-5 are waiting); pay it from the funder or another stagenet wallet"
+        );
+        assert_eq!(
+            bootstrapped_detail(Mode::Dev, &ids(&[1, 3, 5]), &ids(&[2]), &none),
+            "3 of 5 observers have the agreement (observer-2 is waiting; observer-4 did not take it in time); pay it"
+        );
+        // Section 17 (V1): an observer that refused a later pass.
+        assert_eq!(
+            bootstrapped_detail(Mode::Dev, &ids(&[1, 3, 5]), &ids(&[2]), &ids(&[4])),
+            "3 of 5 observers have the agreement (observer-2 is waiting; observer-4 refused it); pay it"
+        );
+        assert_eq!(pending_detail(2, &[]), "2 of 3 signatures so far");
+        assert_eq!(pending_detail(1, &["observer-2".into(), "observer-4".into()]), "1 of 3 signatures so far; observer-2 and observer-4 are busy checking the payment");
+        assert_eq!(running_detail_of(Mode::Stagenet, 3), "The stagenet stack is running with 3 of 5 observers.");
+        assert_eq!(running_detail_of(Mode::Dev, 5), running_detail(Mode::Dev));
+        // Design 3.5 and D12.
+        assert_eq!((health_timeout(Mode::Dev), health_timeout(Mode::Stagenet)), (Duration::from_secs(10), Duration::from_secs(20)));
+        assert_eq!((attest_timeout(Mode::Dev), attest_timeout(Mode::Stagenet)), (Duration::from_secs(180), Duration::from_secs(600)));
+    }
+
+    /// D4 (R1-M2): monerodevs-2 and kernal wait (observers 2 and 5 use
+    /// both); the user trusts kernal while the stack runs (nobody can join
+    /// yet, and monerodevs-2's question stays open), then monerodevs-2:
+    /// both answers are taken, and observers 2 and 5 start.
+    #[test]
+    fn join_two_waiting_nodes_accepted_one_after_the_other() {
+        let _pins = crate::pins::test_lock();
+        let dir = scratch("join");
+        let (layout, bin) = stand_ins(&dir);
+        let md = layout.mode(Mode::Stagenet);
+        for i in 1..=OBSERVERS {
+            std::fs::create_dir_all(md.observer_dir(i)).unwrap();
+        }
+        let host = |n: &str| crate::layout::node(n).unwrap().2;
+        let (fp2, fpk, fpb) = ([0x22; 32], [0x44; 32], [0x55; 32]);
+        let exp = |n: &str| crate::pins::expected(n).unwrap();
+        let mut seen = BTreeMap::new();
+        for n in ["monerodevs-1", "monerodevs-3"] {
+            seen.insert(n.to_string(), crate::pins::NodeSeen::Pinless { fingerprint: exp(n) });
+        }
+        seen.insert("monerodevs-2".into(), crate::pins::NodeSeen::Pinless { fingerprint: fp2 });
+        seen.insert("boldsuck".into(), crate::pins::NodeSeen::Checked { valid: true, fingerprint: fpb, reason: None });
+        seen.insert("kernal".into(), crate::pins::NodeSeen::Checked { valid: false, fingerprint: fpk, reason: Some("expired".into()) });
+        // This version's stagenet set (an earlier epoch's setup.json is set
+        // aside, stack::retire_old_setup).
+        let reg = xmr_attest_protocol::Registry::new(3, crate::package::tests::registry().observers().to_vec(), stack::STAGENET_SET_EPOCH).unwrap();
+        let mut s = Setup { deployment: xmr_pilot_json::registry_json(&reg), registry: reg, ..setup() };
+        let check = crate::pins::check_nodes(&md, &mut s.node_pins, &seen, &|_| {});
+        let plan = stack::plan_start(Mode::Stagenet, check).expect("three can run");
+        assert_eq!(plan.runnable, [1, 3, 4].into_iter().collect());
+        let mut pending = crate::pins::pending_nodes(Mode::Stagenet);
+        pending.sort();
+        assert_eq!(pending, ["kernal", "monerodevs-2"]);
+        // setup.json as a start saves it.
+        std::fs::create_dir_all(&md.root).unwrap();
+        let file = json!({
+            "format": stack::SETUP_FORMAT, "mode": "stagenet", "deployment": s.deployment,
+            "api_pins": s.api_pins.iter().map(|p| hex::encode(p)).collect::<Vec<_>>(),
+            "node_pins": s.node_pins.iter().map(|(k, p)| (k.clone(), json!(hex::encode(p)))).collect::<serde_json::Map<_, _>>(),
+            "port_base": BASE, "node_trust": stack::node_trust(),
+        });
+        std::fs::write(md.setup_file(), file.to_string()).unwrap();
+        std::fs::write(bin.join(format!("fp.{}", host("monerodevs-2"))), format!("{}\n", hex::encode(&fp2))).unwrap();
+        std::fs::write(bin.join(format!("verify.{}", host("kernal"))), format!("{{\"valid\":false,\"fingerprint\":\"{}\",\"reason\":\"expired\"}}\n", hex::encode(&fpk))).unwrap();
+        let run = Arc::new(Run::with_plan(&layout, md.clone(), &s, plan).unwrap());
+        let pilot = Pilot::new(layout);
+        *pilot.run.lock().unwrap() = Some(run.clone());
+        let t = T { dir, bin, pilot, run };
+        for i in [1, 3, 4] {
+            t.running(i);
+        }
+
+        // kernal first: accepted, but observers 2 and 5 still wait for
+        // monerodevs-2, whose question stays answerable.
+        assert!(crate::pins::accept("kernal", &fpk).is_ok());
+        t.pilot.join_work(Mode::Stagenet, "kernal");
+        assert_eq!(crate::pins::pending_nodes(Mode::Stagenet), ["monerodevs-2"]);
+        {
+            let p = t.run.plan.lock().unwrap();
+            assert_eq!(p.check.wait.keys().collect::<Vec<_>>(), ["monerodevs-2"]);
+            assert_eq!(p.runnable.len(), 3);
+        }
+        assert!(t.run.observers.lock().unwrap()[1].is_none());
+        let state = t.pilot.state_json();
+        assert_eq!(state["stack"]["observers"][1]["waiting_for"], json!(["monerodevs-2"]));
+        assert_eq!(state["stack"]["observers"][1]["friendly"], "waiting: the certificate of monerodevs-2 changed");
+        assert_eq!(state["stack"]["nodes"]["waiting"], json!(["monerodevs-2"]));
+
+        // Then monerodevs-2: accepted too, and observers 2 and 5 start.
+        assert!(crate::pins::accept("monerodevs-2", &fp2).is_ok(), "the second answer is still taken");
+        t.pilot.join_work(Mode::Stagenet, "monerodevs-2");
+        assert!(crate::pins::pending_nodes(Mode::Stagenet).is_empty());
+        let slots: Vec<bool> = t.run.observers.lock().unwrap().iter().map(Option::is_some).collect();
+        assert_eq!(slots, [true; 5]);
+        assert_eq!(t.run.plan.lock().unwrap().runnable.len(), 5);
+        let state = t.pilot.state_json();
+        assert_eq!(state["stack"]["nodes"]["waiting"], json!([]));
+        assert_eq!(state["stack"]["observers"][4]["health"], "starting");
+        assert_eq!(state["stack"]["observers"][4]["waiting_for"], json!([]));
+        // Their configs name both nodes by the accepted pins.
+        let cfg: Value = serde_json::from_str(&std::fs::read_to_string(md.observer_dir(5).join("observer.json")).unwrap()).unwrap();
+        assert_eq!(cfg["daemon"]["tls_fingerprint"], hex::encode(&fpk));
+        assert_eq!(cfg["cross_check_daemon"]["tls_fingerprint"], hex::encode(&fp2));
+        // setup.json records both (D10).
+        let saved = Setup::load(&md).unwrap().unwrap();
+        assert_eq!((saved.node_pins.get("kernal"), saved.node_pins.get("monerodevs-2")), (Some(&fpk), Some(&fp2)));
+        // A join for a node that no longer waits does nothing.
+        t.pilot.join_work(Mode::Stagenet, "kernal");
+        assert_eq!(t.run.plan.lock().unwrap().runnable.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod older_chain_tests {
+    //! P6b (0.2.1, design 5.2-5.4, D17, D18): a Dev chain from an earlier
+    //! version starts nothing on the LEZ side and runs no setup; Start dev
+    //! over then sets up a fresh chain. The 16 Dec shape is P6a's fixture
+    //! (`tests/fixtures/old-dev-chain`, no keys), in a scratch data folder.
+    //! The admin tool is a stand-in that logs its calls and fails; nothing
+    //! listens (port base 20100, P6b's block).
+    use super::*;
+    use crate::lez_setup::test_support;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicU32;
+
+    static N: AtomicU32 = AtomicU32::new(0);
+    const BASE: u16 = 20100;
+    const SET: &str = "abababababababababababababababababababababababababababababababab";
+
+    const STAND_IN_ADMIN: &str = "#!/bin/sh\necho \"xmr-lez-admin $*\" >> \"$(dirname \"$0\")/calls.log\"\necho '{\"status\":\"error\"}'\nexit 1\n";
+
+    /// Nothing runs: every read says `down`; the height reads are counted.
+    #[derive(Default)]
+    struct DownReads {
+        calls: AtomicU32,
+    }
+
+    impl LezReads for DownReads {
+        fn identity(&self) -> Sequencer {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Sequencer::Down
+        }
+        fn height(&self) -> (Sequencer, Option<u64>) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            (Sequencer::Down, None)
+        }
+        fn deployment(&self, _set: Option<&str>) -> Result<DeploymentRead, Sequencer> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(Sequencer::Down)
+        }
+    }
+
+    /// The pilot's stdout, for the notices.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Lines {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+
+        /// Waits up to 5 s for a line holding `text`.
+        fn has(&self, text: &str) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text) {
+                    return true;
+                }
+                if Instant::now() > deadline {
+                    return false;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    struct T {
+        dir: PathBuf,
+        bin: PathBuf,
+        layout: Layout,
+        pilot: Arc<Pilot>,
+        lines: Lines,
+    }
+
+    impl Drop for T {
+        fn drop(&mut self) {
+            if let Some(c) = self.pilot.lez.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                c.stop();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn setup() -> Setup {
+        let reg = crate::package::tests::registry();
+        Setup {
+            deployment: xmr_pilot_json::registry_json(&reg),
+            registry: reg,
+            api_pins: vec![[7; 32]; OBSERVERS],
+            node_pins: BTreeMap::new(),
+            port_base: Some(BASE),
+        }
+    }
+
+    /// A scratch data folder holding the 16 Dec Dev chain (or none), and a
+    /// pilot on it with its stdout captured.
+    fn pilot(tag: &str, old_chain: bool) -> T {
+        let dir = std::env::temp_dir().join(format!("xmr-p6b-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let (data, bin) = (dir.join("data"), dir.join("bin"));
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let admin = bin.join("xmr-lez-admin");
+        std::fs::write(&admin, STAND_IN_ADMIN).unwrap();
+        std::fs::set_permissions(&admin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if old_chain {
+            test_support::install_old_dev_chain(&data);
+        }
+        // Resources mode, as installed: the sequencer's status and start
+        // are the standalone module's, in process.
+        let layout = Layout::in_resources(data, dir.join("resources"));
+        let pilot = Pilot::new(layout.clone());
+        let lines = Lines::default();
+        let (out, _writer) = crate::outbox::Outbox::start(Box::new(lines.clone()), || json!({}), || {});
+        let _ = pilot.out.set(out);
+        T { dir, bin, layout, pilot, lines }
+    }
+
+    impl T {
+        /// What `start_stack` has done by the time it calls
+        /// `start_lez_sequencer`: the Monero side runs (phase running), the
+        /// run is current, and the run's LEZ controller is adopted.
+        fn running(&self) -> (Arc<Run>, Arc<LezCtl>, Arc<DownReads>) {
+            let md = self.layout.mode(Mode::Dev);
+            let run = Arc::new(Run::with_plan(&self.layout, md.clone(), &setup(), StartPlan::dev()).unwrap());
+            *self.pilot.run.lock().unwrap() = Some(run.clone());
+            self.pilot.with_model(|m| {
+                m.phase = Phase::Running;
+                m.detail = "The dev stack is running.".into();
+            });
+            let reads = Arc::new(DownReads::default());
+            let target = LezTarget::of(&self.layout, &md);
+            let cfg = LezCfg {
+                mode: Mode::Dev,
+                base: BASE,
+                dep_dir: target.dep_dir.clone(),
+                root: target.root.clone(),
+                coordinator_dir: md.coordinator_dir(),
+                programs: self.bin.clone(),
+                relayer_env: ToolEnv::new(Tool::Relayer, [("PATH", "/usr/bin:/bin")]),
+                logs: None,
+                admin: AdminRun {
+                    programs: self.bin.clone(),
+                    alpha: self.dir.join("alpha"),
+                    env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                    cargo: None,
+                    lez_bin: None,
+                    stderr_log: None,
+                    busy: BusyRetry::default(),
+                    exec: None,
+                },
+                store: Arc::new(agreement::StateFileStore::new(&self.layout, Mode::Dev)),
+                reads: reads.clone(),
+                observers: Arc::new(|_id: &str, _only: &std::collections::BTreeSet<String>| Vec::new()),
+                set_id: Some(SET.into()),
+                status_timeout: Duration::from_secs(5),
+                deployment_every: Duration::from_secs(3600),
+                depth_every: Duration::from_secs(3600),
+            };
+            let ctl = LezCtl::start(cfg, &self.pilot, Arc::new(ToolRunner::default()), true);
+            self.pilot.adopt_lez(&ctl);
+            (run, ctl, reads)
+        }
+
+        /// The stop, as far as LEZ goes: the controller and the run go.
+        fn stopped(&self, ctl: &Arc<LezCtl>) {
+            ctl.stop();
+            self.pilot.set_lez_ctl(None);
+            *self.pilot.run.lock().unwrap() = None;
+            self.pilot.with_model(|m| {
+                m.phase = Phase::Stopped;
+                m.lez.sequencer = Sequencer::Down;
+                m.lez.started_here = false;
+            });
+        }
+
+        fn lez(&self) -> Value {
+            self.pilot.state_json()["lez"].clone()
+        }
+
+        fn admin_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.bin.join("calls.log")).unwrap_or_default().lines().map(str::to_owned).collect()
+        }
+    }
+
+    /// Design 5.4: the 16 Dec Dev shape gives the message, runs no setup,
+    /// starts no sequencer, and the Monero side runs; Start dev over then
+    /// sets up a fresh chain.
+    #[test]
+    fn the_16_dec_dev_chain_starts_nothing_and_start_dev_over_sets_up_a_fresh_one() {
+        let t = pilot("16dec", true);
+        let state = t.layout.mode(Mode::Dev).state_file();
+        let record = std::fs::read_to_string(&state).unwrap();
+        // Before any start the view already has the older chain (and so
+        // Start dev over).
+        let older = json!({"phase": "older_version", "step": null, "code_name": null, "detail": wording::OLDER_DEV_CHAIN});
+        assert_eq!((t.lez()["setup"].clone(), t.lez()["sequencer_reason"].clone()), (older.clone(), json!("older_version")));
+
+        let (run, ctl, reads) = t.running();
+        t.pilot.start_lez_sequencer(&run, &ctl);
+        let lez = t.lez();
+        assert_eq!(lez["setup"], older);
+        assert_eq!((&lez["sequencer"], &lez["sequencer_reason"], &lez["ready"], &lez["started_here"]), (&json!("down"), &json!("older_version"), &json!(false), &json!(false)));
+        assert!(t.lines.has(wording::OLDER_DEV_CHAIN), "the notice");
+        // No sequencer, no setup, no admin call; the Monero side runs.
+        assert!(run.sequencer.lock().unwrap().is_none());
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(t.lez()["setup"]["phase"], "older_version", "no setup started");
+        assert!(t.admin_calls().is_empty(), "{:?}", t.admin_calls());
+        let m = t.pilot.state_json();
+        assert_eq!((&m["stack"]["phase"], &m["stack"]["detail"]), (&json!("running"), &json!("The dev stack is running.")));
+        // The record keeps build-programs (nothing saved over it).
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), record);
+        // lez_setup is refused with the message; the poll reads nothing.
+        assert_eq!(t.pilot.lez_setup().unwrap_err(), wording::OLDER_DEV_CHAIN);
+        assert_eq!(t.pilot.lez_poll_tick(&ctl), None);
+        assert_eq!(reads.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(t.lez()["setup"]["phase"], "older_version");
+
+        // Stop, then Start dev over (the stack worker's reset).
+        t.stopped(&ctl);
+        assert_eq!(t.lez()["setup"]["phase"], "older_version", "kept while stopped");
+        t.pilot.reset_dev_work(BASE);
+        assert!(t.lines.has("\"text\":\"Dev was"), "{}", t.lines.text());
+        assert!(!t.layout.mode(Mode::Dev).root.exists(), "dev was not deleted: {}", t.lines.text());
+        let lez = t.lez();
+        assert_eq!((&lez["setup"]["phase"], &lez["sequencer_reason"]), (&json!("not_started"), &json!("never_started")));
+
+        // The next start sets up a fresh chain: the setup runs (`init` is
+        // asked of the stand-in, which fails it).
+        let md = t.layout.mode(Mode::Dev);
+        std::fs::create_dir_all(&md.root).unwrap();
+        std::fs::write(md.setup_file(), json!({"mode": "dev", "deployment": {"observer_set_id": SET}}).to_string()).unwrap();
+        let (run, ctl, _) = t.running();
+        t.pilot.start_lez_sequencer(&run, &ctl);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while t.lez()["setup"]["phase"] == "running" || t.lez()["setup"]["phase"] == "not_started" {
+            assert!(Instant::now() < deadline, "the setup did not end: {}", t.lez()["setup"]);
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(t.lez()["setup"]["phase"], "failed", "{}", t.lez()["setup"]);
+        assert!(t.admin_calls().iter().any(|c| c.split(' ').nth(1) == Some("init")), "{:?}", t.admin_calls());
+        assert_eq!(t.lez()["sequencer_reason"], "never_started");
+        assert!(run.sequencer.lock().unwrap().is_none());
+        t.stopped(&ctl);
+    }
+
+    /// VR V4: no chain at all and a stale record naming `build-programs`
+    /// with every step done: not an older chain, the record is dropped and
+    /// the setup runs from its first step (`init` is asked of the
+    /// stand-in, which fails it).
+    #[test]
+    fn a_stale_record_without_a_chain_is_not_older_and_the_setup_runs() {
+        let t = pilot("v4", false);
+        let md = t.layout.mode(Mode::Dev);
+        std::fs::create_dir_all(&md.root).unwrap();
+        std::fs::write(md.setup_file(), json!({"mode": "dev", "deployment": {"observer_set_id": SET}}).to_string()).unwrap();
+        let mut done: Vec<&str> = SetupStep::ALL.iter().map(|s| s.name()).collect();
+        *done.iter_mut().find(|s| **s == "install-programs").unwrap() = crate::state::OLD_INSTALL_PROGRAMS;
+        std::fs::write(md.state_file(), json!({"format": "xmr-pilot-state/v1", "mode": "dev", "lez_setup": {"done": done, "init_retried": false, "failed": null}}).to_string()).unwrap();
+        assert_ne!(t.lez()["setup"]["phase"], "older_version", "not marked older at the load");
+        let (run, ctl, _) = t.running();
+        t.pilot.start_lez_sequencer(&run, &ctl);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while t.lez()["setup"]["phase"] != "failed" {
+            assert!(Instant::now() < deadline, "the setup did not run: {}", t.lez()["setup"]);
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(t.admin_calls().iter().any(|c| c.split(' ').nth(1) == Some("init")), "{:?}", t.admin_calls());
+        assert!(!t.lines.text().contains(wording::OLDER_DEV_CHAIN), "no older-chain notice");
+        let p = agreement::StateFileStore::new(&t.layout, Mode::Dev).setup_progress(Mode::Dev).unwrap();
+        assert!(p.done.is_empty(), "the stale steps are gone: {p:?}");
+        t.stopped(&ctl);
+    }
+
+    /// A 0.2.0 chain (programs_abi v2, its own bin) is not older: its
+    /// sequencer start is tried, and a `check_binaries` refusal gives the
+    /// reason `binaries_changed`, not `older_version` (design 5.2 rule 3,
+    /// D18). Its setup is done, so none runs.
+    #[test]
+    fn a_020_chain_is_started_and_changed_binaries_are_binaries_changed() {
+        let t = pilot("020", false);
+        let md = t.layout.mode(Mode::Dev);
+        let dep = test_support::make_020_chain(&md.root, "dev");
+        // As 0.2.0 recorded it: every step done, and its own sha256s, which
+        // the fixture's stand-in binaries do not match (the port is B+40).
+        let mut d = test_support::read_deployment(&dep);
+        let port = crate::layout::Ports::at(Mode::Dev, BASE).lez_rpc;
+        let home = md.root.join("lez/secrets/dev/sequencer");
+        // A home the standalone module set up, with nothing running.
+        std::fs::write(home.join("lez_standalone.json"), json!({"port": port, "app_dev": true, "ports": [port, port + 1]}).to_string()).unwrap();
+        d["port"] = json!(port);
+        d["sequencer_home"] = json!(home);
+        d["binaries_sha256"] = json!({"sequencer_service": "11".repeat(32), "wallet": "22".repeat(32)});
+        test_support::write_deployment(&dep, &d);
+        let done: Vec<&str> = SetupStep::ALL.iter().map(|s| s.name()).collect();
+        std::fs::write(md.state_file(), json!({"format": "xmr-pilot-state/v1", "mode": "dev", "lez_setup": {"done": done, "init_retried": false, "failed": null}}).to_string()).unwrap();
+        assert_eq!(t.lez()["setup"]["phase"], "not_started", "not marked older at the load");
+        assert_eq!(t.lez()["sequencer_reason"], "never_started");
+        let (run, ctl, _) = t.running();
+        t.pilot.start_lez_sequencer(&run, &ctl);
+        let lez = t.lez();
+        assert_eq!((&lez["sequencer"], &lez["sequencer_reason"]), (&json!("down"), &json!("binaries_changed")));
+        assert_ne!(lez["setup"]["phase"], "older_version");
+        assert!(t.lines.has("is not the one the deployment recorded"), "the notice names the refusal");
+        assert!(t.admin_calls().is_empty(), "every step is done: no setup");
+        assert!(run.sequencer.lock().unwrap().is_none());
+        t.stopped(&ctl);
+    }
+
+    /// D18: `lez.sequencer_reason` follows the sequencer: each identity
+    /// kind while `unknown`, `null` once it was `ok` (also when it is down
+    /// again), and the reason a start gave while `down`.
+    #[test]
+    fn the_sequencer_reason_follows_the_reads() {
+        let mut v = LezView::new(Mode::Dev);
+        assert_eq!(v.sequencer_reason(), Some("never_started"));
+        for k in UnknownKind::ALL {
+            v.set_sequencer(Sequencer::Unknown(k));
+            assert_eq!((v.sequencer.name(), v.sequencer_reason()), ("unknown", Some(k.name())));
+            assert_eq!(sequencer_of(&xmr_lez_client::identity::SequencerState::Unknown { kind: k, reason: "x".into() }), Sequencer::Unknown(k));
+        }
+        v.set_sequencer(Sequencer::Down);
+        assert_eq!(v.sequencer_reason(), Some("never_started"), "never ok in this session");
+        v.set_sequencer(Sequencer::Ok);
+        assert_eq!(v.sequencer_reason(), None);
+        v.set_sequencer(Sequencer::Down);
+        assert_eq!(v.sequencer_reason(), None, "it ran in this session");
+        v.not_started = Some(NotStarted::BinariesChanged);
+        assert_eq!(v.to_json()["sequencer_reason"], "binaries_changed");
+        v.mark_older();
+        let j = v.to_json();
+        assert_eq!((&j["sequencer_reason"], &j["setup"]["phase"], &j["setup"]["detail"]), (&json!("older_version"), &json!("older_version"), &json!(wording::OLDER_DEV_CHAIN)));
+        // An older chain's record listing every step stays older.
+        let mut p = SetupProgress::default();
+        for s in SetupStep::ALL {
+            p.done.push(s);
+        }
+        setup_phase_from(&mut v, &p, Mode::Dev);
+        assert_eq!(v.setup.phase, SetupPhase::OlderVersion);
+        let mut s = LezView::new(Mode::Stagenet);
+        s.mark_older();
+        assert_eq!(s.to_json()["setup"]["detail"], wording::OLDER_STAGENET_CHAIN);
+        assert_eq!(sequencer_of(&xmr_lez_client::identity::SequencerState::Down { reason: "x".into() }), Sequencer::Down);
+    }
+
+    /// The stagenet chain: the same check, its own message (no button).
+    #[test]
+    fn an_older_stagenet_chain_gets_its_message_at_the_load() {
+        let t = pilot("stagenet", false);
+        let st = t.layout.mode(Mode::Stagenet);
+        let dep = test_support::make_020_chain(&st.root, "stagenet");
+        let mut d = test_support::read_deployment(&dep);
+        d.as_object_mut().unwrap().remove("programs_abi");
+        test_support::write_deployment(&dep, &d);
+        let v = lez_view_of(&t.layout, Mode::Stagenet);
+        assert_eq!((v.setup.phase, v.sequencer_reason()), (SetupPhase::OlderVersion, Some("older_version")));
+        assert_eq!(v.setup.detail, wording::OLDER_STAGENET_CHAIN);
+        assert_eq!(lez_view_of(&t.layout, Mode::Dev).setup.phase, SetupPhase::NotStarted, "no dev chain");
+        let _ = std::io::stderr().flush();
     }
 }

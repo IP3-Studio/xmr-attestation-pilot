@@ -10,6 +10,17 @@
 // terminal" (R3-D5); a stagenet node's changed certificate: the question,
 // a required confirmation, accept_node_pin, then Start again (R3-D3).
 //
+// 0.2.1 (U3; design 1.2-1.9, 3.6, 5.2, 5.3): a changed certificate no longer
+// stops the stack. Two nodes at once (monerodevs-2, kernal): the stack runs
+// with observers 1, 3 and 4, rows 2 and 5 WAITING (neutral), two question
+// cards (xmrAlpha.nodePin.<node>.*) in the running form, the summary and the
+// coordinator/funder lines; each card's own confirmation; both trusted while
+// it runs, then 5 of 5 with the coordinator kept (D4). The accepted
+// certificate changing again; boldsuck alone stops the start (stopped form,
+// "the next start uses it"). Busy rows (BUSY, info colour, since and "as of").
+// The older-chain card (stagenet: no button; dev: Start dev over, then a
+// fresh chain). Each sequencer reason's line and colour (D18).
+//
 // Run with the sandbox off, the fake pilot chosen in the environment of nix
 // run itself (a test file cannot choose it):
 //
@@ -396,86 +407,262 @@ fakeTest("stagenet funder card: \"no value\" line, balance; Show address with it
   console.log("    address hidden; the view holds none");
 });
 
-// R3-D3: the fake's new certificate for a node (xmr-pilot-fake new_certificate).
+// R3-D3 and 0.2.1 (design 1.2-1.9, D1-D4): the fake's new certificate for a
+// node (xmr-pilot-fake new_certificate). One card per node, in the pilot's
+// node order: xmrAlpha.nodePin.<node> and its .question .node .pinnedLabel
+// .pinned .got .trust .confirmation .confirm .cancel (Main.qml, U2).
 const renewed = (node) => createHash("sha256").update("fake renewed certificate " + node).digest("hex");
 const groups = (hex) => hex.match(/.{4}/g).join(" ");
+// pins.rs EXPECTED (the fake's SHIPPED_PINS) and layout.rs NODES.
+const SHIPPED = {
+  "monerodevs-2": "f7dfea72ead737fb295563b5ad268152528cc7f73ab3a0d0151948c3d9730817",
+  "kernal": "4e2e2b4dca36a1839788bb9efaf7c9816439be8cc4781541f30862cb48224e63",
+  "boldsuck": "9d830cdf56a0df0cbbe8c9676cc5512a7c59544941ce3e63391c6ff936fe320a",
+};
+const HOST = { "monerodevs-2": "node2.monerodevs.org:38089", "kernal": "stagenet.xmr.kernal.eu:38089",
+  "boldsuck": "xmr-lux.boldsuck.org:38081" };
+// Design 1.9, word for word: the question while the stack runs, and when
+// fewer than three observers could run.
+const RUNS_WITH_THREE = "The stack runs with the other three, which is enough to attest.";
+const COULD_NOT_START = "Fewer than three observers could run, so the stack did not start.";
+function pinQuestion(node, users, third) {
+  return `The stagenet node ${node} (${HOST[node]}) showed a certificate that is not the one pinned for it. `
+    + `Nothing was pinned, and the observers that use this node (${users}) wait. ${third} `
+    + "This may be a routine renewal of the node's certificate, or an attack: someone between this computer and "
+    + "the node showing their own certificate. Trust the new one only if you are sure of the network you are on.";
+}
+// U1's notices on an ok accept_node_pin: by the stack's phase (RP V8:
+// "waited only for it", pilot_bridge.cpp).
+const trustedRunning = (node) => `The new certificate of the stagenet node ${node} is trusted. The observers that waited only for it start now.`;
+const trustedStopped = (node) => `The new certificate of the stagenet node ${node} is trusted. The next start uses it.`;
+const pinItem = (node, part) => `xmrAlpha.nodePin.${node}` + (part ? `.${part}` : "");
+async function cardShown(app, node) {
+  return (await exists(app, pinItem(node, "question"))) && (await shown(app, pinItem(node, "question")));
+}
+// The questions the view shows (Main.qml root.nodePins), by node.
+async function pinNodes(app) {
+  return JSON.parse(await ev(app, "xmrAlpha.root", "JSON.stringify(root.nodePins.map(function (p) { return p.node }))"));
+}
+async function noticeCount(app, txt) {
+  return await ev(app, "xmrAlpha.root",
+    `root.notices.filter(function (n) { return n.text === ${JSON.stringify(txt)} }).length`);
+}
+async function summary(app) {
+  return (await shown(app, "xmrAlpha.observerSummary")) ? await text(app, "xmrAlpha.observerSummary") : "";
+}
+async function untilSummary(app, want) {
+  await until(app, async () => (await summary(app)) === want, `observer summary "${want}"`, 20000);
+  console.log("    summary:", want);
+}
+async function rowBadge(app, i) {
+  return await text(app, `xmrAlpha.observer.${i}.health`);
+}
+// Trust, then Trust it, on one node's card.
+async function trust(app, node) {
+  await click(app, pinItem(node, "trust"));
+  await until(app, async () => await shown(app, pinItem(node, "confirmation")), `${node}'s confirmation`);
+  await click(app, pinItem(node, "confirm"));
+}
 
-fakeTest("stagenet: a node's certificate changed: shown, confirmation required, accept sent, start again", async (app) => {
+fakeTest("stagenet: two nodes' certificates changed: the stack runs with three, observers 2 and 5 WAITING, two question cards", async (app) => {
   await click(app, "xmrAlpha.stop");
   await untilStack(app, "stopped");
-  control({ XMR_FAKE_NODE_PIN: "monerodevs-2" });
+  control({ XMR_FAKE_NODE_PIN: "monerodevs-2,kernal" });
   await new Promise((r) => setTimeout(r, 600));
-  expect(!(await shown(app, "xmrAlpha.nodePin")), "the question before any start");
+  expect(!(await shown(app, "xmrAlpha.nodePins")), "a question before any start");
   await click(app, "xmrAlpha.start");
-  // Shown: the node, its host, the pinned and the new fingerprint, renewal or attack.
-  await until(app, async () => await shown(app, "xmrAlpha.nodePin"), "the certificate question");
-  await untilStack(app, "error");
-  expect((await prop(app, "xmrAlpha.nodePin", "title")) === "A stagenet node's certificate changed", "title");
-  expect((await ev(app, "xmrAlpha.nodePin", "severity === LogosNotice.Warning")) === true, "not a warning");
-  const msg = await prop(app, "xmrAlpha.nodePin", "message");
-  for (const w of ["monerodevs-2", "node2.monerodevs.org:38089", "nothing was pinned", "routine renewal", "an attack"])
-    expect(msg.includes(w), `the question does not say "${w}": ${msg}`);
-  expect((await text(app, "xmrAlpha.nodePin.node")) === "Node: monerodevs-2 · node2.monerodevs.org:38089", "node line");
-  expect((await text(app, "xmrAlpha.nodePin.pinnedLabel")) === "Pinned, SHA-256:", "pinned label");
-  expect((await text(app, "xmrAlpha.nodePin.pinned")) === groups("bfd0fc640504e03be049cb1be63d27fda6cb1d09d81e191ef8913f80aed402f5"), "pinned fingerprint");
-  expect((await text(app, "xmrAlpha.nodePin.got")) === groups(renewed("monerodevs-2")), "new fingerprint");
-  expect(await shown(app, "xmrAlpha.nodePin.trust"), "no Trust button");
-  expect(!(await shown(app, "xmrAlpha.nodePin.confirmation")), "the confirmation before asking");
-  console.log("    shown:", msg.slice(0, 120) + "…");
-  // Nothing is accepted by itself: the question stays, no answer is recorded.
-  await new Promise((r) => setTimeout(r, 1500));
-  expect(await shown(app, "xmrAlpha.nodePin"), "the question went by itself");
-  expect((await ev(app, "xmrAlpha.root", "root.notices.filter(function (n) { return n.text.indexOf('is trusted now') >= 0 }).length")) === 0, "accepted without asking");
-  // Confirmation required: Trust opens it; Keep it refused closes it; nothing sent.
-  await click(app, "xmrAlpha.nodePin.trust");
-  await until(app, async () => await shown(app, "xmrAlpha.nodePin.confirmation"), "the confirmation");
-  const conf = await prop(app, "xmrAlpha.nodePin.confirmation", "message");
-  expect(conf.includes("monerodevs-2") && conf.includes("attacker") && conf.includes("until you confirm"), `confirmation: ${conf}`);
-  expect(!(await shown(app, "xmrAlpha.nodePin.trust")), "Trust still offered while confirming");
-  await click(app, "xmrAlpha.nodePin.cancel");
-  await until(app, async () => !(await shown(app, "xmrAlpha.nodePin.confirmation")), "confirmation closed");
-  expect(await shown(app, "xmrAlpha.nodePin"), "Keep it refused dropped the question");
-  expect((await ev(app, "xmrAlpha.root", "st.node_pins.length")) === 1, "the question left state");
-  // Accept sent: Trust, then Trust it.
-  await click(app, "xmrAlpha.nodePin.trust");
-  await until(app, async () => await shown(app, "xmrAlpha.nodePin.confirmation"), "the confirmation again");
-  await click(app, "xmrAlpha.nodePin.confirm");
-  // The fake recorded it (accept_node_pin's reply): the question goes, the
-  // backend says to start again.
-  await until(app, async () => (await ev(app, "xmrAlpha.root", "st.node_pins.length")) === 0, "the question answered", 10000);
-  await until(app, async () => !(await shown(app, "xmrAlpha.nodePin")), "the question gone");
-  const TRUSTED = "The new certificate of the stagenet node monerodevs-2 is trusted now. Start the stack again: the next start pins it.";
-  await until(app, async () => (await ev(app, "xmrAlpha.root",
-    `root.notices.filter(function (n) { return n.text === ${JSON.stringify(TRUSTED)} }).length`)) === 1, "the backend's notice", 10000);
-  const note = TRUSTED;
-  console.log("    answered:", note);
-  // Start again: pinned silently, the stack runs.
-  await until(app, async () => await enabled(app, "xmrAlpha.start"), "Start enabled");
-  await click(app, "xmrAlpha.start");
+  await until(app, async () => (await cardShown(app, "monerodevs-2")) && (await cardShown(app, "kernal")), "two question cards");
+  // D1: observers 2 and 5 use monerodevs-2 and kernal; 1, 3 and 4 run.
   await untilStack(app, "running");
-  await untilBadge(app, "SEQUENCER OK");
-  expect(!(await shown(app, "xmrAlpha.nodePin")), "asked again after the answer");
-  // I03 B1: the node changes again. The pinned value is now the certificate
-  // the user accepted above (pins.rs recheck), and the card says only "Pinned".
+  expect(JSON.stringify(await pinNodes(app)) === JSON.stringify(["monerodevs-2", "kernal"]), `questions: ${JSON.stringify(await pinNodes(app))}`);
+  const top = async (n) => await ev(app, pinItem(n), "mapToItem(null, 0, 0).y");
+  expect((await top("monerodevs-2")) < (await top("kernal")), "the cards are not in the pilot's node order");
+  for (const node of ["monerodevs-2", "kernal"]) {
+    const q = pinItem(node, "question");
+    expect((await prop(app, q, "title")) === "A stagenet node's certificate changed", `${node}: title`);
+    expect((await ev(app, q, "severity === LogosNotice.Warning")) === true, `${node}: not a warning`);
+    const msg = await prop(app, q, "message");
+    const want = pinQuestion(node, "observer-2 and observer-5", RUNS_WITH_THREE);
+    expect(msg === want, `${node}: the question is not design 1.9's running form:\n  got  ${msg}\n  want ${want}`);
+    expect((await text(app, pinItem(node, "node"))) === `Node: ${node} · ${HOST[node]}`, `${node}: node line`);
+    expect((await text(app, pinItem(node, "pinnedLabel"))) === "Pinned, SHA-256:", `${node}: pinned label`);
+    expect((await text(app, pinItem(node, "pinned"))) === groups(SHIPPED[node]), `${node}: pinned fingerprint`);
+    expect((await text(app, pinItem(node, "got"))) === groups(renewed(node)), `${node}: new fingerprint`);
+    expect(await shown(app, pinItem(node, "trust")), `${node}: no Trust button`);
+    expect(!(await shown(app, pinItem(node, "confirmation"))), `${node}: the confirmation before asking`);
+  }
+  console.log("    two cards (monerodevs-2, kernal), each design 1.9's running form");
+  // Waiting rows: neutral WAITING badge, the pilot's words; the others not waiting.
+  const neutral = await ev(app, "xmrAlpha.root", "Theme.palette.textSecondary.toString()");
+  const err = await errorColor(app);
+  for (const i of [2, 5]) {
+    await until(app, async () => (await rowBadge(app, i)) === "WAITING", `observer-${i} WAITING`);
+    const c = await badgeColor(app, `xmrAlpha.observer.${i}.health`);
+    expect(c === neutral && c !== err, `observer-${i}'s WAITING is not neutral (${c})`);
+    const words = await text(app, `xmrAlpha.observer.${i}.friendly`);
+    expect(/^waiting: the certificates? of /.test(words) && words.includes("kernal") && words.includes("monerodevs-2"),
+      `observer-${i}'s words: ${words}`);
+    console.log(`    observer-${i}: WAITING, "${words}"`);
+  }
+  for (const i of [1, 3, 4]) {
+    await until(app, async () => (await rowBadge(app, i)) === "READY", `observer-${i} READY`);
+  }
+  await untilSummary(app, "Observers: 3 of 5 running · 2 waiting for an answer about monerodevs-2's and kernal's certificates");
+  // D2: kernal is first in the coordinator's order but waits.
+  expect((await text(app, "xmrAlpha.nodesLine")) === "Coordinator on boldsuck (kernal is waiting) · funder on monerodevs-3",
+    `nodes line: ${await text(app, "xmrAlpha.nodesLine")}`);
+  console.log("    nodes:", await text(app, "xmrAlpha.nodesLine"));
+  // Nothing is accepted by itself.
+  await new Promise((r) => setTimeout(r, 1500));
+  expect((await pinNodes(app)).length === 2, "a question went by itself");
+  expect((await ev(app, "xmrAlpha.root", "root.notices.filter(function (n) { return n.text.indexOf('is trusted') >= 0 }).length")) === 0,
+    "accepted without asking");
+});
+
+fakeTest("stagenet: accept while running: each card its own confirmation; monerodevs-2, then kernal; 5 of 5", async (app) => {
+  // Trust on kernal opens only kernal's confirmation; Keep it refused closes it.
+  await click(app, pinItem("kernal", "trust"));
+  await until(app, async () => await shown(app, pinItem("kernal", "confirmation")), "kernal's confirmation");
+  expect(!(await shown(app, pinItem("monerodevs-2", "confirmation"))), "monerodevs-2's confirmation opened too");
+  expect(await shown(app, pinItem("monerodevs-2", "trust")), "monerodevs-2's Trust went");
+  expect(!(await shown(app, pinItem("kernal", "trust"))), "kernal's Trust still offered while confirming");
+  const conf = await prop(app, pinItem("kernal", "confirmation"), "message");
+  for (const w of ["kernal", "start with it now (or at the next start)", "attacker", "until you confirm"])
+    expect(conf.includes(w), `kernal's confirmation does not say "${w}": ${conf}`);
+  await click(app, pinItem("kernal", "cancel"));
+  await until(app, async () => !(await shown(app, pinItem("kernal", "confirmation"))), "kernal's confirmation closed");
+  expect((await pinNodes(app)).length === 2, "Keep it refused dropped a question");
+  // monerodevs-2 first, while the stack runs: kernal's question stays.
+  await trust(app, "monerodevs-2");
+  await until(app, async () => JSON.stringify(await pinNodes(app)) === JSON.stringify(["kernal"]), "monerodevs-2 answered, kernal kept", 10000);
+  await until(app, async () => !(await cardShown(app, "monerodevs-2")) && (await cardShown(app, "kernal")), "monerodevs-2's card gone, kernal's stays");
+  await until(app, async () => (await noticeCount(app, trustedRunning("monerodevs-2"))) === 1, "the backend's notice for monerodevs-2", 10000);
+  console.log("    answered:", trustedRunning("monerodevs-2"));
+  expect((await stackPhase(app)) === "running", "the stack stopped on the answer");
+  await untilSummary(app, "Observers: 3 of 5 running · 2 waiting for an answer about kernal's certificate");
+  expect((await prop(app, pinItem("kernal", "question"), "message")) === pinQuestion("kernal", "observer-2 and observer-5", RUNS_WITH_THREE),
+    "kernal's question changed");
+  // Then kernal: the waiting observers join (D4).
+  await trust(app, "kernal");
+  await until(app, async () => (await pinNodes(app)).length === 0, "kernal answered", 10000);
+  await until(app, async () => !(await shown(app, "xmrAlpha.nodePins")), "no question card");
+  await until(app, async () => (await noticeCount(app, trustedRunning("kernal"))) === 1, "the backend's notice for kernal", 10000);
+  await untilSummary(app, "Observers: 5 of 5 running");
+  for (const i of [1, 2, 3, 4, 5])
+    await until(app, async () => (await rowBadge(app, i)) === "READY", `observer-${i} READY after the join`);
+  await until(app, async () => (await text(app, "xmrAlpha.observerCount")) === "5 OF 5 READY", "5 OF 5 READY");
+  // D4: the coordinator and funder stay as chosen at the start.
+  expect((await text(app, "xmrAlpha.nodesLine")) === "Coordinator on boldsuck · funder on monerodevs-3",
+    `nodes line after the join: ${await text(app, "xmrAlpha.nodesLine")}`);
+  expect((await stackPhase(app)) === "running", "the stack is not running");
+  console.log("    joined: 5 of 5, coordinator stays on boldsuck");
+});
+
+fakeTest("stagenet: the accepted certificate changes again: pinned is the accepted one; trusted while running", async (app) => {
+  // I03 B1: the pinned value is now the certificate the user accepted (pins.rs recheck).
   await click(app, "xmrAlpha.stop");
   await untilStack(app, "stopped");
   control({ XMR_FAKE_NODE_PIN: "monerodevs-2:2" });
   await click(app, "xmrAlpha.start");
-  await until(app, async () => await shown(app, "xmrAlpha.nodePin"), "the second certificate question");
+  await until(app, async () => await cardShown(app, "monerodevs-2"), "the second certificate question");
+  await untilStack(app, "running");
+  expect((await text(app, pinItem("monerodevs-2", "pinnedLabel"))) === "Pinned, SHA-256:", "pinned label, second question");
+  expect((await text(app, pinItem("monerodevs-2", "pinned"))) === groups(renewed("monerodevs-2")), "pinned is not the accepted certificate");
+  expect((await text(app, pinItem("monerodevs-2", "got"))) === groups(renewed("monerodevs-2 2")), "second new fingerprint");
+  await untilSummary(app, "Observers: 3 of 5 running · 2 waiting for an answer about monerodevs-2's certificate");
+  await trust(app, "monerodevs-2");
+  await until(app, async () => (await pinNodes(app)).length === 0, "the second question answered", 10000);
+  await untilSummary(app, "Observers: 5 of 5 running");
+  console.log("    second change: pinned = the accepted certificate; joined");
+});
+
+fakeTest("stagenet: boldsuck alone stops the start: the stopped form; trusted, the next start uses it", async (app) => {
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  control({ XMR_FAKE_NODE_PIN: "boldsuck" });
+  await click(app, "xmrAlpha.start");
+  await until(app, async () => await cardShown(app, "boldsuck"), "boldsuck's question");
   await untilStack(app, "error");
-  expect((await text(app, "xmrAlpha.nodePin.pinnedLabel")) === "Pinned, SHA-256:", "pinned label, second question");
-  expect((await text(app, "xmrAlpha.nodePin.pinned")) === groups(renewed("monerodevs-2")), "pinned is not the accepted certificate");
-  expect((await text(app, "xmrAlpha.nodePin.got")) === groups(renewed("monerodevs-2 2")), "second new fingerprint");
-  console.log("    second change: pinned = the accepted certificate");
-  await click(app, "xmrAlpha.nodePin.trust");
-  await until(app, async () => await shown(app, "xmrAlpha.nodePin.confirmation"), "the second confirmation");
-  await click(app, "xmrAlpha.nodePin.confirm");
-  await until(app, async () => (await ev(app, "xmrAlpha.root", "st.node_pins.length")) === 0, "the second question answered", 10000);
+  const msg = await prop(app, pinItem("boldsuck", "question"), "message");
+  const want = pinQuestion("boldsuck", "observer-1, observer-3 and observer-4", COULD_NOT_START);
+  expect(msg === want, `boldsuck: not design 1.9's stopped form:\n  got  ${msg}\n  want ${want}`);
+  expect((await text(app, pinItem("boldsuck", "pinned"))) === groups(SHIPPED.boldsuck), "boldsuck: pinned fingerprint");
+  expect((await summary(app)) === "", `a summary while not running: ${await summary(app)}`);
+  console.log("    stopped form shown; no summary");
+  await trust(app, "boldsuck");
+  await until(app, async () => (await pinNodes(app)).length === 0, "boldsuck answered", 10000);
+  await until(app, async () => (await noticeCount(app, trustedStopped("boldsuck"))) === 1, "the backend's notice (stopped form)", 10000);
+  console.log("    answered:", trustedStopped("boldsuck"));
   await until(app, async () => await enabled(app, "xmrAlpha.start"), "Start enabled");
   await click(app, "xmrAlpha.start");
   await untilStack(app, "running");
   await untilBadge(app, "SEQUENCER OK");
+  expect(!(await shown(app, "xmrAlpha.nodePins")), "asked again after the answer");
+  await untilSummary(app, "Observers: 5 of 5 running");
   control({ XMR_FAKE_NODE_PIN: null });
+});
+
+// Design 3.6: "busy <what> (since HH:MM)", "(as of HH:MM)" for a cache
+// older than 2 minutes; the view's words, in this computer's local time.
+const two = (n) => String(n).padStart(2, "0");
+const hhmm = (s) => { const d = new Date(Number(s) * 1000); return `${two(d.getHours())}:${two(d.getMinutes())}`; };
+
+fakeTest("stagenet: busy observers: BUSY in the info colour, what and since when, \"(as of …)\" for an old cache", async (app) => {
+  control({ XMR_FAKE_OBSERVER_BUSY: "4:attest:300,2:close" });
+  await until(app, async () => (await rowBadge(app, 4)) === "BUSY" && (await rowBadge(app, 2)) === "BUSY", "observers 2 and 4 BUSY");
+  const info = await ev(app, "xmrAlpha.root", "Theme.palette.info.toString()");
+  for (const i of [2, 4])
+    expect((await badgeColor(app, `xmrAlpha.observer.${i}.health`)) === info, `observer-${i}'s BUSY is not the info colour`);
+  const o = (await state(app)).stack.observers;
+  const now = Date.now() / 1000;
+  const want4 = `busy checking the payment (since ${hhmm(o[3].busy.since)})`
+    + (o[3].as_of && now - Number(o[3].as_of) > 120 ? ` (as of ${hhmm(o[3].as_of)})` : "");
+  const want2 = `busy closing an agreement (since ${hhmm(o[1].busy.since)})`
+    + (o[1].as_of && now - Number(o[1].as_of) > 120 ? ` (as of ${hhmm(o[1].as_of)})` : "");
+  await until(app, async () => (await text(app, "xmrAlpha.observer.4.friendly")) === want4, `observer-4: "${want4}"`);
+  await until(app, async () => (await text(app, "xmrAlpha.observer.2.friendly")) === want2, `observer-2: "${want2}"`);
+  for (const i of [2, 4])
+    expect(!(await text(app, `xmrAlpha.observer.${i}.friendly`)).includes("not answering"), `observer-${i} "not answering"`);
+  for (const i of [1, 3, 5]) expect((await rowBadge(app, i)) === "READY", `observer-${i} not READY`);
+  console.log(`    observer-4: "${want4}"; observer-2: "${want2}"`);
+  control({ XMR_FAKE_OBSERVER_BUSY: null });
+  for (const i of [2, 4]) await until(app, async () => (await rowBadge(app, i)) === "READY", `observer-${i} READY again`);
+});
+
+// Design 5.2 D17: the older-chain card. Stagenet: no button.
+const OLDER = {
+  dev: "This Dev chain was made by an earlier version of the app. Press Start dev over to make a new one (Dev holds test data only).",
+  stagenet: "This stagenet chain was made by an earlier version of the app. The app does not delete stagenet chains, "
+    + "which hold keys and may hold coins; see the README, 'A stagenet chain from an earlier version'.",
+};
+const SEQ_OLDER = "Sequencer: not started: this chain was made by an earlier version of the app";
+async function seqLine(app) {
+  return (await text(app, "xmrAlpha.lez.sequencer")).split(" · ")[0];
+}
+
+fakeTest("stagenet: a chain from an earlier version: the card says it is not deleted; no Start dev over", async (app) => {
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: "1" });
+  await click(app, "xmrAlpha.start");
+  await until(app, async () => await shown(app, "xmrAlpha.lez.olderChain"), "the older-chain card");
+  await untilStack(app, "running");
+  expect((await prop(app, "xmrAlpha.lez.olderChain", "title")) === "A stagenet chain from an earlier version", "card title");
+  expect((await prop(app, "xmrAlpha.lez.olderChain", "message")) === OLDER.stagenet, "card text");
+  expect((await ev(app, "xmrAlpha.lez.olderChain", "severity === LogosNotice.Warning")) === true, "card not a warning");
+  expect(!(await shown(app, "xmrAlpha.lez.olderChain.resetDev")), "Start dev over offered on stagenet");
+  expect(!(await shown(app, "xmrAlpha.lez.resetDev")), "the other Start dev over on stagenet");
+  await until(app, async () => (await seqLine(app)) === SEQ_OLDER, "the older-chain sequencer line");
+  expect(!(await exists(app, "xmrAlpha.lez.step.init")) || !(await shown(app, "xmrAlpha.lez.step.init")), "setup steps shown on an older chain");
+  console.log("    stagenet card, no button; badge", await badge(app));
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: "0" });
+  await until(app, async () => !(await shown(app, "xmrAlpha.lez.olderChain")), "the card gone with the knob");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: null });
+  await click(app, "xmrAlpha.start");
+  await untilStack(app, "running");
+  await untilBadge(app, "SEQUENCER OK");
 });
 
 fakeTest("no text item on the page holds /Users/ or /private/", async (app) => {
@@ -489,6 +676,77 @@ fakeTest("stop, back to dev", async (app) => {
   await until(app, async () => (await text(app, "xmrAlpha.modeBadge")) === "DEV · REGTEST", "dev mode badge");
   await until(app, async () => !(await shown(app, "xmrAlpha.funderCard")), "funder card gone in dev");
   control({ XMR_FAKE_LEZ: null, XMR_FAKE_LEZ_LEDGER: null, XMR_FAKE_LEZ_PAUSED: null, XMR_FAKE_NODE_PIN: null });
+});
+
+// Design 5.3 D18: each sequencer reason in words; "failed its identity
+// check" only for the identity reasons (sequencer unknown).
+const SEQ_LINES = [
+  ["port_held", "Sequencer: failed its identity check: another program holds its port", "bad"],
+  ["not_ours", "Sequencer: failed its identity check: the process is not this app's sequencer", "bad"],
+  ["other_chain", "Sequencer: failed its identity check: it serves a different chain", "bad"],
+  ["unreadable", "Sequencer: failed its identity check: it could not be checked", "bad"],
+  ["never_started", "Sequencer: not started yet", "neutral"],
+  ["older_version", SEQ_OLDER, "warn"],
+  ["binaries_changed", "Sequencer: not started: its programs are not the ones this chain was set up with", "warn"],
+];
+
+fakeTest("dev: each sequencer reason in words, in its colour; \"failed its identity check\" only for the four", async (app) => {
+  await click(app, "xmrAlpha.start");
+  await untilStack(app, "running");
+  await untilBadge(app, "SEQUENCER OK");
+  const colour = {
+    bad: await errorColor(app),
+    warn: await ev(app, "xmrAlpha.root", "Theme.palette.warning.toString()"),
+    neutral: await ev(app, "xmrAlpha.root", "Theme.palette.textSecondary.toString()"),
+  };
+  for (const [reason, want, tone] of SEQ_LINES) {
+    control({ XMR_FAKE_SEQUENCER_REASON: reason });
+    await until(app, async () => (await seqLine(app)) === want, `sequencer line for ${reason}`);
+    expect((await badgeColor(app, "xmrAlpha.lez.sequencer")) === colour[tone], `${reason}: not the ${tone} colour`);
+    expect(want.includes("identity check") === (tone === "bad"), `${reason}: identity-check wording`);
+    console.log(`    ${reason}: "${want}" (${tone}), badge ${await badge(app)}`);
+  }
+  control({ XMR_FAKE_SEQUENCER_REASON: null });
+  await untilBadge(app, "SEQUENCER OK");
+});
+
+fakeTest("dev: a chain from an earlier version: the card, no setup steps; Start dev over after Stop; then a fresh chain", async (app) => {
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: "1" });
+  await click(app, "xmrAlpha.start");
+  await until(app, async () => await shown(app, "xmrAlpha.lez.olderChain"), "the older-chain card");
+  await untilStack(app, "running");
+  expect((await prop(app, "xmrAlpha.lez.olderChain", "title")) === "A Dev chain from an earlier version", "card title");
+  expect((await prop(app, "xmrAlpha.lez.olderChain", "message")) === OLDER.dev, "card text");
+  await until(app, async () => (await seqLine(app)) === SEQ_OLDER, "the older-chain sequencer line");
+  expect(!(await exists(app, "xmrAlpha.lez.step.init")) || !(await shown(app, "xmrAlpha.lez.step.init")), "setup steps shown on an older chain");
+  // The card's own Start dev over: shown, off while the stack runs; the other one hidden.
+  expect(await shown(app, "xmrAlpha.lez.olderChain.resetDev"), "no Start dev over on the card");
+  expect(!(await enabled(app, "xmrAlpha.lez.olderChain.resetDev")), "Start dev over on while running");
+  expect(!(await shown(app, "xmrAlpha.lez.resetDev")), "a second Start dev over");
+  console.log("    dev card with Start dev over (off while running); badge", await badge(app),
+    "; create:", (await shown(app, "xmrAlpha.createReason")) ? await text(app, "xmrAlpha.createReason") : "(no reason)");
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  await until(app, async () => await enabled(app, "xmrAlpha.lez.olderChain.resetDev"), "Start dev over on once stopped");
+  await click(app, "xmrAlpha.lez.olderChain.resetDev");
+  await until(app, async () => await shown(app, "xmrAlpha.lez.resetConfirmation"), "the Start dev over confirmation");
+  await click(app, "xmrAlpha.lez.resetConfirm");
+  await until(app, async () => !(await shown(app, "xmrAlpha.lez.olderChain")), "the card gone after Start dev over");
+  await click(app, "xmrAlpha.start");
+  await untilBadge(app, "SEQUENCER OK");
+  await untilStack(app, "running");
+  for (const s of SETUP_STEPS) {
+    const t = await text(app, `xmrAlpha.lez.step.${s}.status`);
+    expect(t === "DONE", `fresh chain, step ${s}: ${t}`);
+  }
+  expect(!(await shown(app, "xmrAlpha.lez.olderChain")), "the card is back on the fresh chain");
+  console.log("    Start dev over made a fresh chain: 8 steps DONE, SEQUENCER OK");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: "0" });
+  await click(app, "xmrAlpha.stop");
+  await untilStack(app, "stopped");
+  control({ XMR_FAKE_LEZ_OLD_CHAIN: null, XMR_FAKE_OBSERVER_BUSY: null, XMR_FAKE_SEQUENCER_REASON: null });
 });
 
 run();

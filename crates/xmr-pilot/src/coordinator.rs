@@ -220,6 +220,10 @@ pub fn show_views(v: &Value) -> Vec<(String, ShowView)> {
 
 fn show_view(o: &Value) -> ShowView {
     let none = ShowView { reply: None, detail: None, suspect: false, closed: false };
+    // Not asked (`show --skip`, the observer was busy): its last answer stays.
+    if o.get("skipped").is_some() {
+        return none;
+    }
     if o.get("error").is_some() {
         return ShowView { reply: Some("unreachable".into()), ..none };
     }

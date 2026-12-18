@@ -37,7 +37,7 @@ pub const UNREACHABLE: &str = "can't reach this observer (retrying)";
 
 const WAITING: [&str; 2] = ["TxNotFound", "TxInPool"];
 
-const CANT_CHECK_REASONS: [&str; 17] = [
+const CANT_CHECK_REASONS: [&str; 18] = [
     // daemon
     "DaemonUnreachable",
     "DaemonError",
@@ -52,6 +52,9 @@ const CANT_CHECK_REASONS: [&str; 17] = [
     // cross-check
     "DaemonDisagreement",
     "CrossCheckUnavailable",
+    // the two nodes read a different amount (QA2; VR V6): retryable, like
+    // DaemonDisagreement
+    "AmountDisagreement",
     // deposit view
     "DepositBlockMismatch",
     "DepositViewMismatch",
@@ -204,14 +207,115 @@ pub fn suspect_alert(observer: &str) -> Alert {
     conflict(observer, "SuspectReorg").alert.expect("SuspectReorg has an alert")
 }
 
+/// The red alert for an observer that refused the bootstrap in a later
+/// pass (design section 17, V1): it is left out, and the agreement carries
+/// on.
+pub fn refused_later_alert(observer: &str, reason: &str) -> Alert {
+    Alert::error(format!(
+        "{observer} refused the agreement ({reason}); it is left out of this agreement and not asked again, and the agreement carries on with the observers that took it"
+    ))
+}
+
+/// An observer outside the agreement's set while a later bootstrap pass
+/// may still add it (design D3).
+pub const NOT_TAKEN_YET: &str = "has not taken the agreement yet";
+/// An observer outside the agreement's set for good: it missed the setup,
+/// and is never asked about this payment (design D3).
+pub const NOT_IN_AGREEMENT: &str = "not part of this agreement (it missed the setup)";
+
+/// What a busy observer does (shared input STATE `busy.what`), from the
+/// request its health names (shared input HEALTH_BUSY): `attest`,
+/// `candidate`, `bootstrap`, `close` or `prescan`. `None` for anything
+/// else (the recheck tick, the gate's read): such an observer is shown by
+/// its last health.
+pub fn busy_what(request: &str) -> Option<&'static str> {
+    if let Some(id) = request.strip_prefix("prescan ") {
+        return (!id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some("prescan");
+    }
+    let path = request.strip_prefix("POST ")?;
+    if path == "/v1/agreements" {
+        return Some("bootstrap");
+    }
+    let rest = path.strip_prefix("/v1/agreements/")?;
+    let (id, verb) = rest.split_once('/')?;
+    let id = id.trim_end_matches('…');
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match verb {
+        "attest" => Some("attest"),
+        "candidate" => Some("candidate"),
+        "close" => Some("close"),
+        _ => None,
+    }
+}
+
+/// Design 3.6: what a busy observer is doing, in words.
+pub fn busy_doing(what: &str) -> &'static str {
+    match what {
+        "attest" | "candidate" => "busy checking the payment",
+        "bootstrap" => "busy setting up an agreement",
+        "close" => "busy closing an agreement",
+        "prescan" => "busy pre-scanning a payment's wallet",
+        _ => "busy",
+    }
+}
+
+/// How old a health answered from the observer's cache may be before its
+/// row says "(as of HH:MM)" (design 3.6).
+pub const AS_OF_STALE_SECS: u64 = 120;
+
+/// Design 3.6: "busy checking the payment (since 18:58)", and "(as of
+/// 18:57)" when the cached health is older than two minutes at `now`
+/// (unix seconds). Times are this computer's local time.
+pub fn busy_words(what: &str, since: u64, as_of: Option<u64>, now: u64) -> String {
+    let mut s = format!("{} (since {})", busy_doing(what), clock(since));
+    if let Some(t) = as_of.filter(|t| now.saturating_sub(*t) > AS_OF_STALE_SECS) {
+        s.push_str(&format!(" (as of {})", clock(t)));
+    }
+    s
+}
+
+/// Design 1.6: "waiting: the certificate of N changed" ("the certificates
+/// of A and B changed" for two).
+pub fn waiting_words(nodes: &[String]) -> String {
+    match nodes {
+        [] => "waiting".into(),
+        [n] => format!("waiting: the certificate of {n} changed"),
+        _ => format!("waiting: the certificates of {} changed", crate::pins::and_list(nodes)),
+    }
+}
+
+/// `unix` as this computer's local time, "HH:MM".
+pub fn clock(unix: u64) -> String {
+    let Ok(t) = libc::time_t::try_from(unix) else { return "--:--".into() };
+    // SAFETY: localtime_r writes only into `tm`, which outlives the call;
+    // both pointers are valid.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return "--:--".into();
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 /// Words for an observer's health ("ok", "retryable StaleTip",
-/// "rejected WrongNetwork", "unreachable", "starting", "stopped").
+/// "rejected WrongNetwork", "unreachable", "starting", "stopped",
+/// "waiting", "busy <what> <since>").
 pub fn health_words(health: &str) -> String {
     match health {
         "ok" => "ok".into(),
         "stopped" => "not running".into(),
         "starting" => "starting".into(),
+        "waiting" => "waiting for an answer about a node's certificate".into(),
         h if h.starts_with("unreachable") => "not answering".into(),
+        h if h.starts_with("busy ") => {
+            let mut parts = h.split(' ').skip(1);
+            match (parts.next(), parts.next().and_then(|s| s.parse::<u64>().ok())) {
+                (Some(what), Some(since)) => format!("{} (since {})", busy_doing(what), clock(since)),
+                (Some(what), None) => busy_doing(what).into(),
+                _ => "busy".into(),
+            }
+        }
         h => match h.split_once(' ') {
             Some(("retryable" | "rejected", reason)) => match kind(reason) {
                 Kind::Misconfigured => MISCONFIGURED.into(),
@@ -393,6 +497,23 @@ pub fn create_refusal(code_name: &str) -> Words {
     }
 }
 
+/// A Dev chain made by an earlier version of the app (0.2.1 design 5.2,
+/// D17): the setup's detail and the notice at each start.
+pub const OLDER_DEV_CHAIN: &str =
+    "This Dev chain was made by an earlier version of the app. Press Start dev over to make a new one (Dev holds test data only).";
+
+/// A stagenet chain made by an earlier version (design 5.2): no button,
+/// since the app never deletes a stagenet chain.
+pub const OLDER_STAGENET_CHAIN: &str = "This stagenet chain was made by an earlier version of the app. The app does not delete stagenet chains, which hold keys and may hold coins; see the README, 'A stagenet chain from an earlier version'.";
+
+/// The message for an older chain of `mode` (D17).
+pub fn older_chain(mode: crate::protocol::Mode) -> &'static str {
+    match mode {
+        crate::protocol::Mode::Dev => OLDER_DEV_CHAIN,
+        crate::protocol::Mode::Stagenet => OLDER_STAGENET_CHAIN,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,9 +530,10 @@ mod tests {
         for r in [
             "DaemonUnreachable", "DaemonError", "DaemonUntrusted", "DaemonNotSynced", "StaleTip", "DaemonBehind", "WalletSyncing",
             "WalletDaemonMismatch", "WalletUnavailable", "DaemonDisagreement", "CrossCheckUnavailable", "DepositBlockMismatch",
-            "DepositViewMismatch", "OutputLocked", "StorageError", "SigningFailed", "RandomnessUnavailable",
+            "DepositViewMismatch", "OutputLocked", "StorageError", "SigningFailed", "RandomnessUnavailable", "AmountDisagreement",
         ] {
             assert_eq!(words(&format!("retryable {r}")), CANT_CHECK, "{r}");
+            assert!(reply_words("observer-1", &format!("retryable {r}"), None, 3, 10).alert.is_none(), "{r}");
         }
         for r in [
             "NotPaidToAgreement", "WrongAmount", "AmbiguousOutputs", "Coinbase", "NonZeroUnlockTime", "OutputIndexOutOfRange",
@@ -590,5 +712,47 @@ mod tests {
         assert_eq!(health_words("unreachable"), "not answering");
         assert_eq!(health_words("stopped"), "not running");
         assert!(suspect_alert("observer-5").text.contains("SUSPECT_REORG"));
+    }
+
+    /// 0.2.1 (design 1.6, 3.5, 3.6): waiting and busy observers.
+    #[test]
+    fn waiting_and_busy_words() {
+        assert_eq!(waiting_words(&["monerodevs-2".into()]), "waiting: the certificate of monerodevs-2 changed");
+        assert_eq!(waiting_words(&["monerodevs-2".into(), "kernal".into()]), "waiting: the certificates of monerodevs-2 and kernal changed");
+        assert_eq!(health_words("waiting"), "waiting for an answer about a node's certificate");
+        assert_eq!(health_words("starting"), "starting");
+        // The request lines of the observer's busy (shared input HEALTH_BUSY).
+        for (req, what) in [
+            ("POST /v1/agreements/66b1bdb1…/attest", Some("attest")),
+            (&format!("POST /v1/agreements/{}/attest", "ab".repeat(32)), Some("attest")),
+            ("POST /v1/agreements/66b1bdb1…/candidate", Some("candidate")),
+            ("POST /v1/agreements/66b1bdb1…/close", Some("close")),
+            ("POST /v1/agreements", Some("bootstrap")),
+            ("prescan 66b1bdb1", Some("prescan")),
+            ("recheck", None),
+            ("GET /v1/agreements/66b1bdb1…", None),
+            ("POST /v1/agreements/../attest", None),
+            ("POST /v1/shutdown", None),
+            ("prescan /Users/x", None),
+        ] {
+            assert_eq!(busy_what(req), what, "{req}");
+        }
+        assert_eq!(busy_doing("attest"), "busy checking the payment");
+        assert_eq!(busy_doing("candidate"), "busy checking the payment");
+        assert_eq!(busy_doing("bootstrap"), "busy setting up an agreement");
+        assert_eq!(busy_doing("close"), "busy closing an agreement");
+        assert_eq!(busy_doing("prescan"), "busy pre-scanning a payment's wallet");
+        // Local time, HH:MM; "(as of …)" only past two minutes.
+        let since = 1_796_823_000;
+        let c = clock(since);
+        assert!(c.len() == 5 && c.as_bytes()[2] == b':' && c.bytes().filter(u8::is_ascii_digit).count() == 4, "{c}");
+        assert_eq!(busy_words("attest", since, Some(since - 10), since + 60), format!("busy checking the payment (since {c})"));
+        assert_eq!(
+            busy_words("close", since, Some(since - 60), since + 61),
+            format!("busy closing an agreement (since {c}) (as of {})", clock(since - 60))
+        );
+        assert_eq!(busy_words("prescan", since, None, since + 9999), format!("busy pre-scanning a payment's wallet (since {c})"));
+        assert_eq!(health_words(&format!("busy attest {since}")), format!("busy checking the payment (since {c})"));
+        assert!(!health_words("busy attest").contains("since"));
     }
 }

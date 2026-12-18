@@ -1,0 +1,19 @@
+{
+  "format": "xmr-pilot-state/v1",
+  "mode": "dev",
+  "lez_setup": {
+    "done": [
+      "init",
+      "build-programs",
+      "deploy",
+      "register-set",
+      "allow-set",
+      "consumer-config",
+      "consumer-unpause",
+      "show"
+    ],
+    "init_retried": false,
+    "failed": null,
+    "ledger": "before_send"
+  }
+}

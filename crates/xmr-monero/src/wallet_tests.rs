@@ -135,6 +135,56 @@ fn the_command_line_shows_the_args_marker_and_no_other_dir_or_port_matches() {
     }
 }
 
+/// 0.2.1 (design D8, outcome B): wallet-rpc always gets a pin for a daemon
+/// off loopback, never a CA file and never `--daemon-ssl disabled`; a start
+/// without one, or one that trusts such a daemon, is refused before
+/// anything is written. Binds no port.
+#[test]
+fn a_daemon_off_loopback_always_gets_a_pin_and_is_never_trusted() {
+    let dir = scratch("daemon-check");
+    let cfg = |address: &str, pin: Option<[u8; 32]>, trusted| WalletRpcConfig {
+        binary: "/opt/monero/monero-wallet-rpc".into(),
+        network: WalletNetwork::Stagenet,
+        daemon_address: address.into(),
+        daemon_tls_pin: pin,
+        trusted_daemon: trusted,
+        wallet_dir: dir.join("wallets"),
+        port: 47901,
+        log_file: dir.join("wallet-rpc.log"),
+    };
+    let start = |c: &WalletRpcConfig| prepare_start(c, Some(&dir.join("run")), &dir.join("ringdb"), |_| Ok(())).map(|(_, _, cmd)| cmd);
+
+    // A CA node's verified fingerprint is an ordinary pin on the command line.
+    let cmd = start(&cfg("stagenet.xmr.kernal.eu:38089", Some([9; 32]), false)).expect("pinned start");
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let joined = args.join(" ");
+    assert!(joined.contains(&format!("--daemon-ssl enabled --daemon-ssl-allowed-fingerprints {}", "09".repeat(32))), "{joined}");
+    assert!(joined.contains("--untrusted-daemon"), "{joined}");
+    for absent in ["--daemon-ssl-ca-certificates", "--daemon-ssl-allow-chained", "--daemon-ssl-allow-any-cert", "disabled"] {
+        assert!(!args.iter().any(|a| a == absent), "{absent} in {joined}");
+    }
+    drop(cmd);
+    let _ = fs::remove_dir_all(dir.join("run"));
+
+    for (address, pin, trusted) in [
+        ("stagenet.xmr.kernal.eu:38089", None, false),
+        ("node.example:38081", None, true),
+        ("node.example:38081", Some([9; 32]), true),
+        ("localhost:18081", None, true),
+        ("127.0.0.1:18081@node.example:1", None, true),
+        ("127.0.0.10:18081", None, false),
+    ] {
+        let e = start(&cfg(address, pin, trusted)).err().unwrap_or_else(|| panic!("{address} {pin:?} {trusted} must be refused"));
+        assert!(matches!(&e, WalletError::Spawn(m) if m.contains("loopback")), "{e:?}");
+        assert!(!dir.join("run").exists(), "nothing is written for a refused start");
+    }
+    // A loopback daemon the observer runs itself: trusted, no TLS.
+    let cmd = start(&cfg("127.0.0.1:18081", None, true)).expect("loopback start");
+    let joined = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+    assert!(joined.contains("--trusted-daemon --daemon-ssl disabled"), "{joined}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// The names of the files in `dir`, sorted.
 fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> =

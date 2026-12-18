@@ -8,16 +8,26 @@
 
 Thanks to [spirobel](https://github.com/spirobel) for the recommendations on attesting Monero (XMR) payments.
 
-## Install the app (0.2.0)
+<a name="install-the-app-020"></a>
+## Install the app (0.2.1)
 
-Version 0.2.0 is the first one you can install from inside Basecamp. You need nothing else: every program the app runs is in the package, and it needs no Rust, Python, compiler or copy of this repository.
+Versions 0.2.0 and later install from inside Basecamp, and 0.2.1 is the current one. You need nothing else: every program the app runs is in the package, and it needs no Rust, Python, compiler or copy of this repository. An installed 0.2.0 upgrades to 0.2.1 from the same catalogue (see **Upgrading from 0.2.0** below).
+
+**What changed in 0.2.1**
+
+- A stagenet node that shows a new certificate no longer stops the stack: only the observers that use that node wait until you trust it, and the stack runs while at least three observers can.
+- kernal's and boldsuck's certificates are checked by their certificate authority and host name, so a routine renewal of either passes on its own. The three monerodevs nodes, which make their own certificates, stay pinned.
+- One slow public node no longer delays the attestation itself: it is attested as soon as three observers have signed. Setting an agreement up and publishing or consuming it on LEZ still wait for each of its observers, so a slow node can still add a few minutes there. An observer that is busy with a long check says so, with what it is doing and since when, instead of "not answering".
+- A smaller download: LEZ's sequencer and wallet in the package leave out RISC Zero's proving data, which the app never uses.
+- A Dev chain made by an earlier, pre-release version of the app gets a plain message and **Start dev over**, instead of a LEZ side that stays off without a reason. The sequencer line says why the sequencer is not running.
+- Each observer also checks the payment's amount against its second stagenet node, so one node operator can no longer change the amount an observer sees.
 
 **What you need**
 
-- Logos Basecamp **0.4.0** or newer.
+- Logos Basecamp **0.4.0** or **0.4.2**, the versions this release was tested with. In 0.4.2 the app loads, runs, and upgrades from 0.2.0 with its data kept; installing it through 0.4.2's own package manager has not been tested yet. Later versions have not been tested.
 - macOS on an Apple chip, or 64-bit Linux (x86_64 or ARM64) with **glibc 2.39 or later**: Ubuntu 24.04 or newer, Debian 13 or newer, Fedora 40 or newer. Not Windows, not Intel Macs, not older Linux releases.
-- **A download of about 375 MB.** Basecamp downloads the package for all three platforms in one file and gives up after 10 minutes, so you need a connection of about **6 Mbit/s** or faster. Installed, the app takes about 225 MB, and Basecamp needs about 0.7 GB of memory while it installs.
-- Free disk space for the local chains the app runs. Each mode's first start adds about 190 MB to `<data>` (see **Disk** below), so about 0.5-0.6 GB once both modes have run, and the chains then grow while the app runs.
+- **A download of about [CI1: merged package size] MB.** Basecamp downloads the package for all three platforms in one file and gives up after 10 minutes, so you need a connection of about **[CI1: size in MB × 8 ÷ 600] Mbit/s** or faster. Installed, the app takes about [CI1: installed variant size] MB (138.5 MB for a local macOS build), and Basecamp needed about 0.7 GB of memory while it installed 0.2.0.
+- Free disk space for the local chains the app runs. Each mode's first start adds about 110 MB to `<data>` (see **Disk** below), so about 0.4-0.5 GB once both modes have run, and the chains then grow while the app runs.
 
 **Steps**
 
@@ -31,7 +41,16 @@ The signature says who published the package. It does not say that the app is sa
 **What it runs.** Nothing runs until you press Start for a mode. Then, on this computer:
 
 - **Dev** (no network): a private Monero regtest chain, five observers, a coordinator and a private LEZ chain. The first start creates their keys and sets the LEZ chain up, in about a minute.
-- **Stagenet**: five observers that talk to five public Monero stagenet nodes, a coordinator, a funder wallet that you fund with stagenet coins (they have no value), and the app's own private LEZ chain. The first stagenet start sets that chain up, which takes about 4 to 5 minutes. The app connects only to those five nodes; every other connection stays on this computer. It ships the fingerprints of the five nodes' TLS certificates and checks each node's certificate at every stagenet start, before the node is used, against those fingerprints and any you accepted. If a node shows a different certificate, the start stops with a warning, and nothing is pinned. The app then shows the node, the pinned fingerprint and the new one, and says that this may be a routine renewal or an attack. It trusts the new certificate only if you confirm, and the next start pins it.
+- **Stagenet**: five observers that talk to five public Monero stagenet nodes, a coordinator, a funder wallet that you fund with stagenet coins (they have no value), and the app's own private LEZ chain. The first stagenet start sets that chain up, which takes about 4 to 5 minutes. The app connects only to those five nodes; every other connection stays on this computer.
+
+**Node certificates.** The five stagenet nodes are run by three operators: monerodevs (three nodes), boldsuck and kernal. Each observer reads from one node and cross-checks against a node of another operator. The app ships the fingerprints of the five nodes' TLS certificates. kernal and boldsuck are also checked by their certificate authority and host name; their roots are compiled into the programs, and each wallet RPC is pinned to the certificate that passed that check at that start. The monerodevs nodes, which make their own certificates, are pinned. At every stagenet start each node is checked on its own, before it is used: it passes with its shipped certificate, one you accepted, or, for kernal and boldsuck, a certificate its authority vouches for. If a node shows another certificate, nothing is pinned, and the observers that use that node wait until you trust it; the stack runs while at least three observers can. The app shows the node, the pinned fingerprint and the new one, and says that this may be a routine renewal or an attack. It trusts the new certificate only if you confirm. The observers that waited only for that node then start at once, or at the next start if the stack is not running.
+
+**A slow node.** An observer handles one request at a time, and a first check of a payment on a slow node can take many minutes. The coordinator asks the observers in parallel and stops as soon as three have signed, so one slow node no longer holds up the attestation itself: in a test with one node taking 3.3 s per request, a payment was attested as fast as with no slow node. Two steps still wait for every observer of the agreement, slow or not: setting the agreement up, and the check just before each LEZ publish or consume (every observer that has the agreement must answer, so that none has marked it). In that test they added about two minutes in all. On stagenet the setup waits at most 2 minutes for an observer, and the check before a publish or consume at most about 2.5 minutes; if an observer still has not answered, that publish or consume is held, and you ask again. While an observer is busy, its row says what it is doing and since when ("busy checking the payment (since 18:58)"), not "not answering".
+
+**A Dev chain from an earlier version.** A Dev chain made by a pre-release version of the app (before 0.2.0) cannot be used by this one. The app says so and starts nothing on its LEZ side; the Monero side still runs. Press **Start dev over** to make a new Dev chain: Dev holds test data only.
+
+<a name="a-stagenet-chain-from-an-earlier-version"></a>
+**A stagenet chain from an earlier version.** The same check runs for stagenet, but the app never deletes a stagenet chain: `<data>/stagenet` holds keys, and its funder and agreement wallets may hold stagenet coins. No 0.2.x install should have one (a pre-release chain lived outside `<data>`). If the app shows this message, the Monero side still runs and the LEZ side stays off. Move any coins you want out of those wallets first; then, with the app closed, you can move `<data>/stagenet` aside, and the next stagenet start sets up a new chain with new keys.
 
 **Where your data is.** The app keeps everything it creates in one folder, called `<data>` in the specs:
 
@@ -43,9 +62,13 @@ On macOS, Basecamp's data folder is `~/Library/Application Support/Logos/LogosBa
 
 **Uninstalling does not delete `<data>`.** After an uninstall, or an upgrade, your keys and any stagenet coins in the funder wallet or in an agreement wallet stay in that folder. Move the coins out first if you want them, then delete the folder yourself. An upgrade replaces only the app's programs: the data, the keys and both local chains carry on.
 
+**Keep `<data>` where it is.** The local LEZ chains record absolute paths, so moving, copying or restoring `<data>` to another path is not supported: the app then reads the chain as one from an earlier version and starts nothing on its LEZ side. For Dev, press **Start dev over**; for stagenet, move the folder back.
+
+**Upgrading from 0.2.0.** The upgrade keeps your data, keys, open agreements, the certificates you accepted and both local chains. A chain made by 0.2.0 keeps running on its own copy of LEZ's sequencer and wallet, checked against the sha256s it recorded when it was set up; new chains use the smaller programs of 0.2.1. Going back from 0.2.1 to 0.2.0 is not supported: 0.2.0 may refuse a stagenet setup that 0.2.1 wrote while a node was waiting.
+
 **If the app's background control program is killed** (its supervisor, `xmr-pilot`, ended with SIGKILL), the programs it started keep running until the app opens again, which stops them. Uninstalling does not stop them: log out or restart to stop them. This was seen on macOS; Linux has not been checked yet, and a crash or force quit of Basecamp itself has not been tested.
 
-**Disk.** Each mode's first start adds about 190 MB to `<data>`: the mode's own copy of LEZ's sequencer and wallet (about 140 MB) plus its chain. With the write-ahead log at its bound and the capped info logs below, that is up to about 0.3 GB per mode, so about 0.5-0.6 GB for both modes, before growth. The local chains grow while the app runs. The LEZ build in the package caps its write-ahead log at 64 MiB, so the log stays under about 80 MB, and keeps at most 3 info log files of up to 8 MiB each; the rest of each chain grows with its blocks. Dev makes a LEZ block every 2 seconds, and in a 40-minute test of idle dev `<data>` grew by about 13 MB per hour (measured before the info log cap: about 4.5 MB per hour of that was the info log, which now stops growing at about 24 MiB). Dev mode can be started over from inside the app ("Start dev over"), which deletes all of `<data>/dev`. There is no reset for stagenet in 0.2.0, because its wallets can hold coins.
+**Disk.** Each mode's first start adds about 110 MB to `<data>`: the mode's own copy of LEZ's sequencer and wallet (about 60 MB; a chain made by 0.2.0 keeps its 0.2.0 copy of about 140 MB) plus its chain. With the write-ahead log at its bound and the capped info logs below, that is up to about 0.2 GB per mode, so about 0.4-0.5 GB for both modes, before growth. The local chains grow while the app runs. The LEZ build in the package caps its write-ahead log at 64 MiB, so the log stays under about 80 MB, and keeps at most 3 info log files of up to 8 MiB each; the rest of each chain grows with its blocks. Dev makes a LEZ block every 2 seconds, and in a 40-minute test of idle dev `<data>` grew by about 13 MB per hour (measured before the info log cap: about 4.5 MB per hour of that was the info log, which now stops growing at about 24 MiB). Dev mode can be started over from inside the app ("Start dev over"), which deletes all of `<data>/dev`. There is no reset for stagenet, because its wallets can hold coins.
 
 ## What this is
 
@@ -54,15 +77,15 @@ An alpha of a threshold attestation of Monero payments, checked by programs on L
 | Step | What the alpha does |
 |---|---|
 | Agreement | A fresh Monero stagenet wallet per agreement. Its address, view key and restore height go to the observers; the spend key never leaves the coordinator. |
-| Observe | Five observer services, each with its own view-only `monero-wallet-rpc` wallets and its own stagenet node reached over pinned TLS, check the exact output, amount, chain, unlock time and a 10-block depth. |
+| Observe | Five observer services, each with its own view-only `monero-wallet-rpc` wallets and its own stagenet node reached over TLS (a pinned certificate, or for kernal and boldsuck their certificate authority), check the exact output, amount, chain, unlock time and a 10-block depth, and cross-check the deposit and its amount against a node of another operator. |
 | Attest | Each observer signs one canonical statement with its own BIP-340 key; the coordinator collects a 3-of-5 package. |
 | Publish | The attestation program on a standalone LEZ v0.4.1 sequencer checks the registered observer set, three distinct signatures, the policy and the expiry, then writes the verified payment once. |
 | Consume | A separate consumer program reads that record, rechecks the statement and acts once. A replay fails. |
-| Basecamp | The app `xmr_attestation_alpha` (Basecamp 0.4.0) runs the flow through a supervisor, `xmr-pilot`, and shows only state it has read back. |
+| Basecamp | The app `xmr_attestation_alpha` (tested in Basecamp 0.4.0 and 0.4.2) runs the flow through a supervisor, `xmr-pilot`, and shows only state it has read back. |
 
 The design and its reasoning are in [PLAN.md](PLAN.md) and the specs below.
 
-## Status (12 December 2026) and limits
+## Status (18 December 2026) and limits
 
 | Phase | State |
 |---|---|
@@ -72,7 +95,7 @@ The design and its reasoning are in [PLAN.md](PLAN.md) and the specs below.
 | D. LEZ programs | Done. 54 test cases on a throwaway standalone chain; deployed on the alpha's own standalone LEZ sequencer. |
 | E. Basecamp app | Done. The full dev flow runs through the app (create, pay, attest, publish, consume), with UI tests at phone, tablet and desktop widths. |
 | F | Not started. |
-| G. Installable app (0.2.0) | In progress. One signed package per version from the thehat catalogue, with every program inside it; each install runs its own LEZ chains with programs v2 (each program's own header account is its admin), shipped prebuilt; builds for macOS and Linux in CI. The v1 programs deployed in phase D stay as they are (tag `v1-alpha`). |
+| G. Installable app (0.2.0, 0.2.1) | Done for 0.2.0; 0.2.1 adds the changes listed under "Install the app". One signed package per version from the thehat catalogue, with every program inside it; each install runs its own LEZ chains with programs v2 (each program's own header account is its admin), shipped prebuilt; builds for macOS and Linux in CI. The v1 programs deployed in phase D stay as they are (tag `v1-alpha`). |
 
 What the alpha does not claim (the app says so on screen):
 
@@ -82,7 +105,7 @@ What the alpha does not claim (the app says so on screen):
 - Stagenet's 10 confirmations are not reorg-safe: the whole network's hash rate is small enough for a few desktop CPUs to rewrite that depth.
 - The standalone LEZ is one sequencer on one machine. It executes the programs for real, but nobody else re-executes or proves them, and LEZ execution is public.
 - Keys are files readable by your user only, not encrypted. Any program running as your user can read them.
-- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The 0.2.0 package is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.39 or later), and CI also runs the unit tests on Linux x86_64.
+- Phases A to F were built and tested on macOS on Apple silicon only, and the developer paths and toolchains below are for that platform. The package (0.2.0 and later) is built in CI for macOS (Apple silicon) and Linux (x86_64 and ARM64, glibc 2.39 or later), and CI also runs the unit tests on Linux x86_64.
 
 ## Directory map
 
@@ -90,7 +113,7 @@ What the alpha does not claim (the app says so on screen):
 |---|---|
 | `Cargo.toml`, `Cargo.lock` | The Rust workspace (eleven crates) and the exact versions and checksums of every crate it uses |
 | `crates/xmr-attest-protocol` | Canonical statement, observer registry, recipient commitment and BIP-340 rules (`no_std`) |
-| `crates/xmr-monero` | Monero keys, addresses and the daemon and wallet RPC clients (pinned TLS) |
+| `crates/xmr-monero` | Monero keys, addresses and the daemon and wallet RPC clients (pinned TLS, or for a daemon a certificate-authority check with compiled-in roots) |
 | `crates/xmr-pilot-json` | Strict JSON, agreement fields and observer sets for the off-chain services |
 | `crates/xmr-observer` | The observer service |
 | `crates/xmr-coordinator` | The coordinator: agreements, bootstrap, candidate, attestation package |
@@ -210,7 +233,7 @@ The root flake builds the installable package for the platform it runs on (sandb
 nix build .#lgx-portable        # xmr_attestation_alpha-<platform>.lgx
 ```
 
-It puts the five programs, LEZ's `sequencer_service` and `wallet` (built from LEZ v0.4.1 `3478211` with the patches in `nix/lez/patches/`: no funded test accounts, a capped write-ahead log, capped info logs, and the vendored `rust-rapidsnark` patched to link no native library, so no rapidsnark, ffiasm or GMP code is linked), the official Monero v0.18.5.5 `monerod` and `monero-wallet-rpc` (checked against the signed hash list), the prebuilt guests (`programs/`), the licences and `THIRD-PARTY-NOTICES.txt` flat beside the plugin. On macOS the platform file is about 129 MB, and its unpacked variant about 222 MB. The build fails a platform file above 150 MB and a variant above 300 MB. CI builds the three platform files for a draft release; the publisher merges and signs them for the catalogue (spec/APP-v1-alpha.md, section 9, D17-D19).
+It puts the five programs, LEZ's `sequencer_service` and `wallet` (built from LEZ v0.4.1 `3478211` with the patches in `nix/lez/patches/`: no funded test accounts, a capped write-ahead log, capped info logs, the vendored `rust-rapidsnark` patched to link no native library, so no rapidsnark, ffiasm or GMP code is linked, and, since 0.2.1, the vendored RISC Zero recursion crates patched to carry no recursion programs and `risc0-zkvm` patched so that local proving returns an error; the app never proves), the official Monero v0.18.5.5 `monerod` and `monero-wallet-rpc` (checked against the signed hash list), the prebuilt guests (`programs/`), the licences and `THIRD-PARTY-NOTICES.txt` flat beside the plugin. On macOS the platform file is about [CI1: darwin-arm64 .lgx size] MB, and its unpacked variant about [CI1: darwin-arm64 variant size] MB (a local build of 17 December 2026: 51.2 MB and 138.5 MB; 0.2.0's were 128.8 MB and 222.0 MB). The build fails a platform file above [CI1: platform fail gate] MB and a variant above [CI1: variant fail gate] MB (until CI1 sets them from its sizes, 60 MB and 160 MB, with warnings above 55 MB and 145 MB). CI builds the three platform files for a draft release; the publisher merges and signs them for the catalogue (spec/APP-v1-alpha.md, section 9, D17-D19).
 
 ## Run the Basecamp app from source (developers)
 
@@ -235,9 +258,9 @@ XMR_LEZ_BIN_DIR=$TMPDIR/lez-standalone-d/target-prove/release \
 
 - [spec/ADDENDUM-v1-alpha.md](spec/ADDENDUM-v1-alpha.md): the protocol (statement, registry, recipient commitment, BIP-340 approvals, strict JSON).
 - [spec/VECTORS-FORMAT.md](spec/VECTORS-FORMAT.md): the shared test-vector format.
-- [spec/OBSERVER-v1-alpha.md](spec/OBSERVER-v1-alpha.md): the observers and the coordinator.
-- [spec/LEZ-PROGRAMS-v1-alpha.md](spec/LEZ-PROGRAMS-v1-alpha.md): the LEZ programs, the relayer and the admin tool. Revision 4 describes the v2 programs of 0.2.0; the v1 text is in the tag `v1-alpha`.
-- [spec/APP-v1-alpha.md](spec/APP-v1-alpha.md): the Basecamp app and its supervisor. Draft 4 describes the installable 0.2.0; the file keeps its name so that links stay valid.
+- [spec/OBSERVER-v1-alpha.md](spec/OBSERVER-v1-alpha.md): the observers and the coordinator. Revision 4 adds 0.2.1's changes (certificate-authority checks, health while busy, parallel asks).
+- [spec/LEZ-PROGRAMS-v1-alpha.md](spec/LEZ-PROGRAMS-v1-alpha.md): the LEZ programs, the relayer and the admin tool. Revision 4 describes the v2 programs of 0.2.0, and revision 5 the LEZ build and wording changes of 0.2.1; the v1 text is in the tag `v1-alpha`.
+- [spec/APP-v1-alpha.md](spec/APP-v1-alpha.md): the Basecamp app and its supervisor. Draft 4 describes the installable 0.2.0, and draft 5 the changes of 0.2.1; the file keeps its name so that links stay valid.
 - [spec/grounding/](spec/grounding/): upstream behaviour checked by hand (LEZ v0.4.1's programs, Monero v0.18.5.5 on regtest).
 - [spec/evidence/](spec/evidence/): what each phase's runs produced.
 

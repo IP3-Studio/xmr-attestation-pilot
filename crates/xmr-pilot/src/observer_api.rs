@@ -106,13 +106,45 @@ fn short_error(e: &ureq::Error) -> String {
     }
 }
 
-/// An observer's health, as the state shows it: "ok", or "status reason".
+/// An observer's health, as the state shows it: "ok", "status reason",
+/// "starting" (no health computed yet, shared input HEALTH_BUSY), or
+/// "busy <what> <since>" while its thread works on a request it names
+/// (design 3.5).
 pub fn health_line(answer: &Answer) -> String {
+    if let Some(b) = health_busy(answer) {
+        return format!("busy {} {}", b.what, b.since);
+    }
     match (answer.body["status"].as_str(), answer.body["reason"].as_str()) {
         (Some("ok"), _) => "ok".into(),
+        (Some("starting"), None) => "starting".into(),
         (Some(s), Some(r)) => format!("{s} {r}"),
         _ => "unexpected reply".into(),
     }
+}
+
+/// A unix time as the observer writes it: a decimal string (or a number).
+fn unix_of(v: &Value) -> Option<u64> {
+    match v {
+        Value::String(s) => xmr_pilot_json::strict_json::dec_u64(s),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    }
+}
+
+/// What the observer's thread is busy with, from a health answered from its
+/// cache (`"busy": {"request", "since"}`): only the requests the state
+/// names (`attest`, `candidate`, `bootstrap`, `close`, `prescan`); the
+/// recheck tick and the gate's read are not shown as busy.
+pub fn health_busy(answer: &Answer) -> Option<crate::state::Busy> {
+    let b = answer.body.get("busy")?;
+    let what = crate::wording::busy_what(b["request"].as_str()?)?;
+    Some(crate::state::Busy { what: what.to_string(), since: unix_of(&b["since"])? })
+}
+
+/// When the observer computed the health it answered (`as_of`); `None`
+/// before its first health, or from an observer older than 0.2.1.
+pub fn health_as_of(answer: &Answer) -> Option<u64> {
+    unix_of(answer.body.get("as_of")?)
 }
 
 fn is_hex64(s: &str) -> bool {
@@ -259,6 +291,29 @@ mod tests {
         b["phase"] = json!("attested");
         assert_eq!(agreement_view(&Answer { status: 200, body: b }, "observer-1", AGR), Err(ObserverMiss::Unexpected));
         assert_eq!(agreement_view(&Answer { status: 401, body: json!({}) }, "observer-1", AGR), Err(ObserverMiss::Unexpected));
+    }
+
+    /// 0.2.1 (shared input HEALTH_BUSY, design 3.5): a health answered from
+    /// the observer's cache while it is busy, and before its first health.
+    #[test]
+    fn busy_and_starting_health() {
+        let ans = |body: Value| Answer { status: 200, body };
+        let busy = ans(json!({"status": "ok", "observer_id": "observer-4", "as_of": "1796822990",
+            "busy": {"request": "POST /v1/agreements/66b1bdb1…/attest", "since": "1796823000"}}));
+        assert_eq!(health_line(&busy), "busy attest 1796823000");
+        assert_eq!(health_busy(&busy), Some(crate::state::Busy { what: "attest".into(), since: 1_796_823_000 }));
+        assert_eq!(health_as_of(&busy), Some(1_796_822_990));
+        // The recheck tick is not shown as busy: the cached health stands.
+        let tick = ans(json!({"status": "retryable", "reason": "StaleTip", "as_of": "5", "busy": {"request": "recheck", "since": "6"}}));
+        assert_eq!((health_line(&tick), health_busy(&tick), health_as_of(&tick)), ("retryable StaleTip".to_string(), None, Some(5)));
+        let starting = ans(json!({"status": "starting", "as_of": null}));
+        assert_eq!((health_line(&starting), health_as_of(&starting)), ("starting".to_string(), None));
+        // A 0.2.0 observer: no as_of, no busy.
+        let old = ans(json!({"status": "ok"}));
+        assert_eq!((health_line(&old), health_busy(&old), health_as_of(&old)), ("ok".to_string(), None, None));
+        // A busy without a readable time is not shown as busy.
+        let bad = ans(json!({"status": "ok", "busy": {"request": "POST /v1/agreements", "since": "soon"}}));
+        assert_eq!(health_line(&bad), "ok");
     }
 
     // ----- a pinned-TLS stub on the task's port block (19300-19399) -----
